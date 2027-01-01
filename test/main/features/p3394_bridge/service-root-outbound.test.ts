@@ -195,13 +195,28 @@ it('serializes simultaneous same-call sends around the real retained outbox snap
   const answers = await Promise.all([send(), send()]); expect(state.sends).toHaveLength(1);
   expect(answers.filter(a => !a.isError)).toHaveLength(1); expect(answers.filter(a => body(a).status === 'unknown')).toHaveLength(1);
 });
-it('allocates an opaque random wire session through the existing scoped session store', async () => {
-  await send(); const wire = state.sends[0].envelope;
+it('reuses an opaque service session for the same assistant, workspace, peer and grant across distinct calls', async () => {
+  expect((await send()).isError).not.toBe(true);
+  const wire = state.sends[0].envelope;
   expect(wire.session_id).toMatch(/^ses-[A-Za-z0-9]{12}$/);
   expect(wire.extensions).not.toHaveProperty('goal');
+  const next = { ...f.invocation, toolUseId: 'second-workspace-call' };
+  fs.appendFileSync(f.sdkFile, JSON.stringify({
+    role: 'assistant', turnId: next.turnId,
+    content: [{ type: 'tool_use', id: next.toolUseId, name: next.toolName, input: {} }],
+  }) + '\n');
+  expect((await send({ message: 'Check the previous summary' }, f.host, next)).isError).not.toBe(true);
+  expect(state.sends).toHaveLength(2);
+  expect(state.sends[1].envelope.message_id).not.toBe(wire.message_id);
+  expect(state.sends[1].envelope.session_id).toBe(wire.session_id);
   const store = await import('../../../../src/main/features/p3394_bridge/session-store');
-  const caller = wire.sender.agent_id;
-  expect(store.listSessions(JSON.stringify(['service', uid, f.host.cid, caller, f.refs[0].grantId, f.refs[0].scopeDigest]))).toMatchObject([{ session_id: wire.session_id, goal: '' }]);
+  const workspace = JSON.stringify(['bot-workspace', uid, f.host.actorId, null]);
+  const { grantId, scopeDigest } = f.refs[0];
+  const sessions = (scope: string) => store.listSessions(JSON.stringify([
+    'service', uid, scope, wire.sender.agent_id, grantId, scopeDigest,
+  ]));
+  expect(sessions(workspace)).toMatchObject([{ session_id: wire.session_id, peer: state.sends[0].peer, goal: '' }]);
+  expect(sessions(f.host.cid)).toEqual([]);
 });
 it('does not consult or repair a changed session store for a retained uncertain original call', async () => {
   state.mode = 'unknown'; await send();

@@ -44,7 +44,15 @@ export function startHost(repo: string, name: string, args: string[], receiptDir
     expect.soft(fs.existsSync(errors) ? fs.readFileSync(errors, 'utf8') : '').toBe('');
     expect.soft(exit?.error).toBeUndefined();
     if (expectedExit === 'SIGKILL') {
-      expect.soft(exit?.signal).toBe('SIGKILL');
+      // Node reports a forced child termination on Windows as exit code 1
+      // with no signal. Preserve the same killed-process assertion while
+      // accepting the platform's process model.
+      if (process.platform === 'win32') {
+        expect.soft(exit?.signal === null || exit?.signal === 'SIGKILL').toBe(true);
+        if (exit?.signal === null) expect.soft(exit?.code).not.toBe(0);
+      } else {
+        expect.soft(exit?.signal).toBe('SIGKILL');
+      }
     } else {
       expect.soft(exit?.signal).toBeNull();
       expect.soft(exit?.code).toBe(expectedExit);

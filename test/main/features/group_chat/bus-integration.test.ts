@@ -1,4 +1,3 @@
-import { createNightlyCandidateFixture } from '../../../helpers/nightly-formation-fixture';
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -56,10 +55,8 @@ vi.mock("../../../../src/main/features/cogseed_backend/p3394-wake-dispatcher", (
       if (!Array.isArray(admitted.to) || !admitted.to.includes(request.agent_id)) {
         throw new Error("wake enqueue did not admit the target agent");
       }
-      if (request.source === "hand_off_to" && request.resume_instruction && context?.targetInteractive) {
-        await state.setActiveRecipient(uid, request.conversation_id, request.agent_id);
-      }
-      if (request.source === "dispatch_to" || request.source === "run_worker" || (request.source === "hand_off_to" && request.resume_instruction && context?.targetInteractive)) {
+      // Routing is committed by the actual Wake controller, never by this executor.
+      if (request.source === "dispatch_to" || request.source === "run_worker") {
         await state.setOrchestrationLedger(uid, request.conversation_id, {
           status: "waiting_for_agent",
           blocked_on: "agent_handoff",
@@ -97,6 +94,8 @@ vi.mock("../../../../src/main/features/p3394_bridge/p3394-gateway-turn", () => (
           });
           input.onProcess?.({ type: "event", event: { stream: "cli", data: event } });
         } else if (event?.type === "process-info") {
+          // Gateway hello signals activity before setting the in-memory PID.
+          input.onCoordinatorActivity?.({ kind: "activity" });
           input.onProcessInfo?.((event as any).pid);
           input.onProcess?.({ type: "event", event: { stream: "cli", data: { type: "process-info" } } });
         } else if (event?.type === "delta") {
@@ -125,7 +124,7 @@ vi.mock("../../../../src/main/features/p3394_bridge/p3394-gateway-turn", () => (
           ...(terminal?.infrastructureFailure ? { infrastructureFailure: true } : {}),
         };
       }
-      return { text };
+      return { text, ...(terminal?.metrics ? { metrics: terminal.metrics } : {}), ...(terminal?.produced ? { produced: terminal.produced } : {}) };
     }
     const text = input.agent?.agent_id === "gateway-workbuddy"
       ? "WorkBuddy product analysis: map Excel columns, stages, tasks, owners, and dates before creation."
@@ -142,7 +141,7 @@ vi.mock("../../../../src/main/features/p3394_bridge/p3394-gateway-turn", () => (
 // assert the bus refuses the dispatch (message not sent to the external CLI).
 const launchConfirmMock = vi.hoisted(() => ({
   result: true,
-  requestLaunchConfirm: vi.fn(async () => launchConfirmMock.result),
+  requestLaunchConfirm: vi.fn(async (_opts: { signal: AbortSignal }) => launchConfirmMock.result),
 }));
 vi.mock("../../../../src/main/features/local_agents/launch_confirm", () => ({
   requestLaunchConfirm: launchConfirmMock.requestLaunchConfirm,
@@ -187,6 +186,8 @@ const _recordedCalls = vi.hoisted(
   () =>
     [] as Array<{
       sid: string;
+      actorSkills?: string[];
+      actorId?: string;
       message: string;
       systemPrompt?: string;
       sourceMessageText?: string;
@@ -227,6 +228,7 @@ vi.mock("../../../../src/main/model/client", () => ({
     const sid = opts.sessionId || "";
     _recordedCalls.push({
       sid,
+      ...(sid.includes('main-bot-') && { actorId: opts.agentId, actorSkills: opts.skillList }),
       message: String(opts.message || ""),
       suppliedAbilityAssets: opts.suppliedAbilityAssets,
       ...(opts.workingDir ? { workingDir: String(opts.workingDir) } : {}),
@@ -238,7 +240,9 @@ vi.mock("../../../../src/main/model/client", () => ({
     // `gworker-*` script slot.
     const scriptKey = sid.startsWith("gworker-") ? "gworker-*" : sid;
     const queue = _scripts.get(scriptKey) || [];
-    const events = queue.shift() || [{ type: "final", text: "" }];
+    const events = queue.shift() || (sid.includes("main-bot-") && String(opts.message).includes("HAND_BACK_DRAFT_FIXTURE")
+      ? [{ type: "final", text: "HAND_BACK_FINAL_FIXTURE" }]
+      : [{ type: "final", text: "" }]);
     _scripts.set(scriptKey, queue);
     for (const ev of events) {
       if (ev?.type === '__wait_for_fixture__') { await ev.wait; continue; }
@@ -346,6 +350,7 @@ vi.mock("../../../../src/main/model/client", () => ({
           });
         }
         if (typeof ev.afterAbort === "function") await ev.afterAbort();
+        if (ev.closeSilently) return;
         yield { type: "error", text: "aborted", aborted: true };
         continue;
       }
@@ -405,148 +410,6 @@ function newCid(): string {
   cidsToDrop.add(cid);
   return cid;
 }
-
-type DelegatedAssetSurface = "dispatch_to" | "hand_off_to" | "run_worker_anonymous" | "run_worker_named";
-
-async function createDelegatedAbilityAsset(
-  label: string,
-  scopePolicy?: { purposeTags?: string[] },
-) {
-  const candidates = await import("../../../../src/main/features/recall/candidate-service");
-  const promoted = await createNightlyCandidateFixture(TEST_UID, {
-    judgment: `Use the confirmed delegated asset for ${label}.`,
-    summary: `Delegated asset ${label}`,
-    suggestedType: "rule",
-    suggestedScope: "review",
-    sourceRefs: [{ kind: "execution", id: `exec-${label}` }],
-  });
-  const asset = (await candidates.promoteRecallCandidate(TEST_UID, promoted.id, {
-    actor: "user",
-    // 同模板夹具的语义相似度会触发防分裂闸门；这里显式模拟用户已确认新建。
-    forceCreateSimilar: true,
-    ...(scopePolicy ? { scopePolicy } : {}),
-  })).asset;
-  // Explicit grants are an active runtime path, so the fixture must be above
-  // the existing maturity gate. This is not the Projection authorization under
-  // test; it keeps the positive and rejection cases focused on that boundary.
-  return (await (await import("../../../../src/main/features/recall/asset-service"))
-    .setAbilityAssetMaturity(TEST_UID, asset.id, "transfer_validated"));
-}
-
-async function seedDelegatedProjection(
-  cid: string,
-  asset: Awaited<ReturnType<typeof createDelegatedAbilityAsset>>,
-  status: "preview" | "confirmed" = "confirmed",
-) {
-  const store = await import("../../../../src/main/features/kstar/requirement-store");
-  const projections = await import("../../../../src/main/features/recall/context-projection");
-  const task = store.createKstarTaskRecord(TEST_UID, {
-    conversationId: cid,
-    title: "Delegated asset task",
-  });
-  const preview = await projections.previewContextProjection(TEST_UID, {
-    taskRunId: task.id,
-    purpose: "review",
-  });
-  if (!preview.assetIds.includes(asset.id)) {
-    throw new Error("test fixture failed to place the asset in the Projection");
-  }
-  const projection = status === "confirmed"
-    ? await projections.confirmContextProjection(TEST_UID, preview.id)
-    : preview;
-  const requirement = store.createKstarRequirementRecord(TEST_UID, {
-    taskId: task.id,
-    conversationId: cid,
-    userMessageIds: ["msg-delegated-asset"],
-    title: "Delegated asset requirement",
-    goalText: "Review the delegated task",
-  });
-  requirement.projectionId = projection.id;
-  requirement.projectionIds = [projection.id];
-  task.requirementIds = [requirement.id];
-  task.currentRequirementId = requirement.id;
-  await store.replaceKstarTask(TEST_UID, task);
-  await store.replaceKstarRequirement(TEST_UID, requirement);
-  await store.writeConversationTaskState(TEST_UID, {
-    ...store.createInitialConversationTaskState(TEST_UID, cid),
-    currentTaskId: task.id,
-    currentRequirementId: requirement.id,
-    taskComplete: false,
-  });
-  return { asset, task, requirement, projection };
-}
-
-function delegatedToolInput(
-  surface: DelegatedAssetSurface,
-  assetIds: string[] | undefined,
-  task = "review the delegated task",
-): { name: string; input: Record<string, unknown>; targetSessionKey: string } {
-  const grant = assetIds === undefined ? {} : { ability_assets: assetIds };
-  if (surface === "dispatch_to") {
-    return {
-      name: "dispatch_to",
-      input: { to: AGENT_NAME, message: task, ...grant },
-      targetSessionKey: "agent",
-    };
-  }
-  if (surface === "hand_off_to") {
-    return {
-      name: "hand_off_to",
-      input: { to: AGENT_NAME, message: task, ...grant },
-      targetSessionKey: "agent",
-    };
-  }
-  if (surface === "run_worker_named") {
-    return {
-      name: "run_worker",
-      input: { to: AGENT_NAME, task, ...grant },
-      targetSessionKey: "agent",
-    };
-  }
-  return {
-    name: "run_worker",
-    input: { task, ...grant },
-    targetSessionKey: "anonymous",
-  };
-}
-
-async function runDelegatedSurface(
-  cid: string,
-  surface: DelegatedAssetSurface,
-  assetIds: string[] | undefined,
-  task = "review the delegated task",
-) {
-  const state = await import("../../../../src/main/features/group_chat/state");
-  const bus = await import("../../../../src/main/features/group_chat/bus");
-  const tool = delegatedToolInput(surface, assetIds, task);
-  _setScript(state.buildGconvSessionId(cid), [
-    { type: "__call_tool__", name: tool.name, input: tool.input },
-    { type: "final", text: "commander follow-up" },
-  ]);
-  if (tool.targetSessionKey === "agent") {
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "delegated agent result" },
-    ]);
-  } else {
-    _setScript("gworker-*", [{ type: "final", text: "delegated worker result" }]);
-  }
-  await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: task });
-  await waitForQuiescent(TEST_UID, cid);
-  const results = _recordedToolResults.filter((result) => result.name === tool.name);
-  return {
-    result: results[results.length - 1],
-    targetSessionId: tool.targetSessionKey === "agent"
-      ? state.buildGmemberSessionId(cid, AGENT_ID)
-      : undefined,
-  };
-}
-
-const delegatedAssetSurfaces: DelegatedAssetSurface[] = [
-  "dispatch_to",
-  "hand_off_to",
-  "run_worker_anonymous",
-  "run_worker_named",
-];
 
 beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cogseed-int-"));
@@ -653,21 +516,6 @@ async function waitForQuiescent(uid: string, cid: string, timeoutMs = BUS_QUIESC
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error(`bus did not quiesce within ${timeoutMs}ms`);
-}
-
-async function confirmKstarWakeForTest(cid: string, requestId: string): Promise<void> {
-  const store = await import('../../../../src/main/features/kstar/requirement-store');
-  const state = await store.readConversationTaskState(TEST_UID, cid);
-  if (!state?.currentRequirementId) throw new Error(`missing KSTAR requirement for ${cid}`);
-  const requirement = await store.readKstarRequirement(TEST_UID, state.currentRequirementId);
-  if (!requirement?.projectionId) throw new Error(`missing KSTAR projection for ${cid}`);
-  const projection = await import('../../../../src/main/features/recall/context-projection');
-  const result = await projection.confirmAndApproveWake(TEST_UID, {
-    cid,
-    projectionId: requirement.projectionId,
-    wakeRequestId: requestId,
-  });
-  if (!result.ok) throw new Error(result.error);
 }
 
 async function waitUntil(
@@ -816,10 +664,161 @@ describe('personal assistant financial collaboration through real bus tools', ()
     const store = await import('../../../../src/main/features/group_chat/run_store');
     return { cid, state, facade, store, input: {
       userId: TEST_UID, cid, text: '核对合成报销材料，由原助手交付结果。', recipient_agent_id: AGENT_ID,
-      member_agent_ids: ['finance-policy', 'finance-codex'], mention_agent_ids: ['finance-policy', 'finance-codex'],
+      member_agent_ids: ['finance-policy', 'finance-codex'],
       submit_request_id: 'finance-collaboration-one',
     } };
   }
+
+  it('keeps reciprocal owners and separate histories when two assistants use the same space', async () => {
+    const { cid: defaultCid, state, facade, store } = await financeFixture();
+    const spaces = await import('../../../../src/main/features/spaces');
+    const pins = await import('../../../../src/main/features/personal_bot_thread_submission');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const peer = 'finance-policy';
+    const { space } = await spaces.createSpace(TEST_UID, { name: 'Shared studio', extra_agents: [AGENT_ID, peer] });
+    const turn = async (owner: string, other: string, requestId: string, text: string, mention: boolean, delegate: boolean) => {
+      const target = { kind: 'new-work' as const, assistantId: owner, spaceId: space.space_id };
+      const mentions = mention ? [other] : [];
+      const input = { requestId, target, content: text, memberAgentIds: [other], mentionAgentIds: mentions };
+      const { cid } = await pins.pinPersonalBotThreadSubmission(TEST_UID, input);
+      cidsToDrop.add(cid);
+      const payload = { cid, text, member_agent_ids: [other], mention_agent_ids: mentions };
+      const isCurrent = await pins.capturePersonalBotThreadDispatch(TEST_UID, requestId, payload);
+      const rootSid = state.buildGmemberSessionId(cid, owner);
+      const childSid = state.buildGmemberSessionId(cid, other);
+      const calls = _recordedCalls.length;
+      _setScript(delegate ? childSid : rootSid, [{ type: 'final', text: requestId + ' delivered' }]);
+      const sent = await facade.send({ ...payload, userId: TEST_UID, submit_request_id: requestId, isCurrent });
+      expect(sent.ok, sent.error).toBe(true);
+      await settleConversationRuns(cid);
+      expect(sent.msg?.to).toEqual([delegate ? other : owner]);
+      const run = await store.readRun(TEST_UID, cid, sent.msg!.run_id!);
+      expect(run?.input_snapshot).toMatchObject({ personal_bot_root: true, personal_bot_owner_id: owner,
+        mention_agent_ids: delegate ? [other] : [owner] });
+      expect(run?.status).toBe('completed');
+      const records = (await tasks.listCogSeedTasks(TEST_UID)).filter(t => t.groupChatRunId === run!.run_id && !t.parentTaskId);
+      expect(records.map(t => t.agentId)).toEqual([owner]);
+      const messages = await readConversationMessages(cid);
+      const delivery = messages.find(m => m.run_id === run?.run_id && m.turn_end);
+      expect(delivery).toMatchObject({ from: delegate ? other : owner, turn_end: true });
+      if (delegate) expect(run?.owner_final_delivery_step_id).toBeUndefined();
+      else expect(delivery.id).toBe(run?.owner_final_delivery_step_id);
+      expect(_recordedCalls.slice(calls).map(c => c.sid)).toEqual([delegate ? childSid : rootSid]);
+      expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(owner);
+      return cid;
+    };
+    const a = await turn(AGENT_ID, peer, 'studio-a1', '接下来由 @Policy 和我沟通', true, true);
+    const b = await turn(peer, AGENT_ID, 'studio-b1', '@Writer 帮我核对摘要', true, true);
+    expect(new Set([a, b, defaultCid]).size).toBe(3);
+    expect(await turn(peer, AGENT_ID, 'studio-b2', '整理预算口径', false, false)).toBe(b);
+    expect(await turn(AGENT_ID, peer, 'studio-a2', '继续上次的核对', false, true)).toBe(a);
+    expect(await turn(AGENT_ID, peer, 'studio-a3', '结束接管', false, false)).toBe(a);
+    expect(JSON.stringify(await readConversationMessages(a))).not.toContain('studio-b');
+    expect(JSON.stringify(await readConversationMessages(b))).not.toContain('studio-a');
+    expect(_recordedToolErrors).toEqual([]);
+  }, BUS_TEST_TIMEOUT_MS);
+
+  it.each([
+    ['finance-policy', 'finance-policy', true, true],
+    ['Policy', 'Policy', true, false],
+    ['Policy', 'Policy', false, true],
+  ] as const)('scopes a personal dispatch with alias %s, target %s, duplicate in roster %s', async (alias, to, inRoster, allowed) => {
+    const { cid, state, facade, store } = await financeFixture();
+    const shadow = 'aaa-alternate';
+    await seedAgent({ id: shadow, name: alias, workflow: 'Different assistant.' });
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: '__call_tool__', name: 'dispatch_to', input: { to, message: 'Check the selected policy', kstar: 'skip' } },
+      { type: 'final', text: allowed ? 'Owner review.' : 'Ambiguous collaborator. <agent-result status="failure" />' },
+    ]);
+    for (const id of [shadow, 'finance-policy']) {
+      _setScript(state.buildGmemberSessionId(cid, id), [{ type: 'final', text: 'Evidence.' }]);
+    }
+    const sent = await facade.send({ userId: TEST_UID, cid, text: '@Policy 核对规则', submit_request_id: 'selector-test',
+      member_agent_ids: inRoster ? ['finance-policy', shadow] : ['finance-policy'] });
+    expect(sent.ok, sent.error).toBe(true);
+    await settleConversationRuns(cid);
+    expect(_recordedCalls.some(c => c.sid === state.buildGmemberSessionId(cid, shadow))).toBe(false);
+    expect(_recordedCalls.some(c => c.sid === state.buildGmemberSessionId(cid, 'finance-policy'))).toBe(allowed);
+    const run = await store.readRun(TEST_UID, cid, sent.msg!.run_id!);
+    if (allowed) expect(run?.status).toBe('completed');
+    else {
+      expect(_recordedToolResults.find(r => r.name === 'dispatch_to' && r.isError)?.content).toContain('agent_id');
+      expect(run?.owner_final_delivery_step_id).toBeUndefined();
+    }
+  }, BUS_TEST_TIMEOUT_MS);
+
+  it("keeps an explicit responder local to its space, across one-off mentions, until handback", async () => {
+    const { cid, state, facade, store } = await financeFixture();
+    const spaces = await import("../../../../src/main/features/spaces");
+    const personal = await import("../../../../src/main/features/personal_bot");
+    const created = await spaces.createSpace(TEST_UID, { name: "Second space", extra_agents: [AGENT_ID, "finance-policy"] });
+    const other = (await personal.openPersonalBotConversation(TEST_UID, { agentId: AGENT_ID, spaceId: created.space.space_id })).conversation_id;
+    cidsToDrop.add(other);
+    await addAgentMember(cid, "finance-policy", "Policy");
+    await addAgentMember(other, "finance-policy", "Policy");
+    const send = async (id: string, text: string, required: boolean, mention?: string, handback = false) => {
+      const target = mention || "finance-policy";
+      const sid = state.buildGmemberSessionId(id, AGENT_ID);
+      if (required) _setScript(state.buildGmemberSessionId(id, target), [{ type: "final", text: handback ? "Reviewed.\n<handback />" : "Reviewed." }]);
+      else _setScript(sid, [{ type: "final", text: "Verified." }]);
+      const args = { userId: TEST_UID, cid: id, text, submit_request_id: "focus-" + genRequestId++,
+        ...(mention ? { member_agent_ids: [mention], mention_agent_ids: [mention] } : {}) };
+      const sent = await facade.send(args);
+      expect(sent.ok, sent.error).toBe(true);
+      await settleConversationRuns(id);
+      const run = await store.readRun(TEST_UID, id, sent.msg!.run_id!);
+      expect(run?.input_snapshot.personal_bot_owner_id).toBe(AGENT_ID);
+      expect(run?.input_snapshot.mention_agent_ids).toEqual(required ? [target] : [AGENT_ID]);
+      expect(run?.status, JSON.stringify({ text, actors: run?.actors, errors: _recordedToolErrors })).toBe("completed");
+      expect((await state.readState(TEST_UID, id)).active_recipient).toBe(AGENT_ID);
+      return args;
+    };
+    let genRequestId = 1;
+    await send(cid, "@Policy 核对发票", true, "finance-policy");
+    await send(cid, "项目开发进度怎么样", false);
+    await send(cid, "不要让 Policy 接管对话", false);
+    await send(cid, "接下来由 @Policy 和我沟通", false);
+    const start = await send(cid, "接下来由 @Policy 和我沟通", true, "finance-policy");
+    await send(other, "查看开发进度", false);
+    expect((await personal.openPersonalBotConversation(TEST_UID, { agentId: AGENT_ID, mode: "latest" })).conversation_id).toBe(cid);
+    await send(cid, "接下来由陌生人和我沟通", false);
+    await send(cid, "继续刚才的核对", true);
+    expect(_recordedCalls.at(-1)?.sid).toBe(state.buildGmemberSessionId(cid, 'finance-policy'));
+    await seedAgent({ id: "helper-aside", name: "Aside", workflow: "Check one item." });
+    await send(cid, "@Aside 单独查这条", true, "helper-aside");
+    await send(cid, "@Writer 请单独确认", false, AGENT_ID);
+    await send(cid, "把那两张列出来", true);
+    await send(cid, "回到主助手", false);
+    await send(cid, "接下来由Policy和我沟通", true);
+    const reset = await send(cid, "结束接管", false);
+    await send(cid, "再核对一次", false);
+    expect((await facade.send(reset)).ok).toBe(true);
+    expect((await facade.send(start)).ok).toBe(true);
+    expect((await state.readState(TEST_UID, cid)).personal_responder).toBeUndefined();
+    await send(cid, "让Policy接管对话", true);
+    await send(cid, "核对完请交还", true, undefined, true);
+    expect((await state.readState(TEST_UID, cid)).personal_responder).toBeUndefined();
+    expect(_recordedToolErrors).toEqual([]);
+  }, BUS_TEST_TIMEOUT_MS);
+
+  it('delivers a native and gateway mention once each with no parent model relay', async () => {
+    const { cid, state, facade, store, input } = await financeFixture();
+    const direct = { ...input, text: '分别核验合成材料', mention_agent_ids: ['finance-policy', 'finance-codex', 'finance-policy'] };
+    _setScript(state.buildGmemberSessionId(cid, 'finance-policy'), [{ type: 'final', text: 'Policy checked.' }]);
+    localRunnerScripts.push([{ type: '__return__', status: 'completed', output: 'Code checked.' }]);
+    const sent = await facade.send(direct);
+    expect(sent.ok, sent.error).toBe(true);
+    await settleConversationRuns(cid);
+    const run = await store.readRun(TEST_UID, cid, sent.msg!.run_id!);
+    expect(run?.status, JSON.stringify(run?.actors)).toBe('completed');
+    expect(run?.actors.map(a => a.agent_id)).toEqual(['finance-policy', 'finance-codex']);
+    expect(run?.owner_final_delivery_step_id).toBeUndefined();
+    expect((await facade.send(direct)).msg?.id).toBe(sent.msg?.id);
+    expect(p3394GatewayCalls).toHaveLength(1);
+    expect(_recordedCalls.map(row => row.sid)).toEqual([state.buildGmemberSessionId(cid, 'finance-policy')]);
+    expect((await readConversationMessages(cid)).filter(row => row.from !== 'user').map(row => row.from).sort())
+      .toEqual(['finance-codex', 'finance-policy']);
+  }, BUS_TEST_TIMEOUT_MS);
 
   it('returns policy and gateway work to the original assistant with a host final receipt and idempotent replay', async () => {
     const { cid, state, facade, store, input } = await financeFixture();
@@ -928,7 +927,7 @@ describe('personal assistant financial collaboration through real bus tools', ()
     _setScript(state.buildGconvSessionId(cid), [
       { type: '__call_tool__', name: 'hand_off_to', input: { to: 'Codex', message: '错误地要求协作方最终交付', kstar: 'skip' } },
       { type: '__call_tool__', name: 'hand_off_to', input: { to: AGENT_NAME, message: '尚未执行协作就尝试交付', kstar: 'skip' } },
-      { type: 'final', text: '此文本不能替代原助手最终交付。' },
+      { type: 'final', text: '无法完成自我委派。<agent-result status="failure" />' },
     ]);
     const runId = await startLegacyPersonalRun(cid, input.text, true);
     await settleConversationRuns(cid);
@@ -954,7 +953,7 @@ describe('personal assistant financial collaboration through real bus tools', ()
     ]);
     _setScript(state.buildGmemberSessionId(cid, 'finance-policy'), [{ type: 'final', text: 'Policy contribution.' }]);
     localRunnerScripts.push([{ type: '__return__', status: 'completed', output: 'Gateway contribution.' }]);
-    const sent = await facade.send(withGateway ? input : { ...input, member_agent_ids: [AGENT_ID, 'finance-policy'], mention_agent_ids: [AGENT_ID, 'finance-policy'] });
+    const sent = await facade.send(withGateway ? input : { ...input, member_agent_ids: [AGENT_ID, 'finance-policy'] });
     expect(sent.ok).toBe(true);
     await settleConversationRuns(cid);
     expect(_recordedToolErrors).toEqual([]);
@@ -988,7 +987,7 @@ describe('personal assistant financial collaboration through real bus tools', ()
       { type: '__capture_tool_definitions__' },
       { type: '__call_tool__', name: 'dispatch_to', input: { to: AGENT_NAME, message: '不得给自己派发', kstar: 'skip' } },
       { type: '__call_tool__', name: 'hand_off_to', input: { to: AGENT_NAME, message: '尚未执行协作就尝试交付', kstar: 'skip' } },
-      { type: 'final', text: '此文本不能替代原助手最终交付。' },
+      { type: 'final', text: '无法完成自我委派。<agent-result status="failure" />' },
     ]);
     const sent = await facade.send(input);
     await settleConversationRuns(cid);
@@ -1551,7 +1550,8 @@ ${JSON.stringify({ fields: [{ id: 'period', label: 'Period', type: 'text' }] })}
     expect(observations).toEqual([false]);
     const stopped = await read();
     expect(stopped?.status).toBe('stopped');
-    expect(stopped?.actors.map(a => a.reason)).toEqual(['user_stopped', 'user_stopped', 'user_stopped']);
+    expect(stopped?.actors.map(a => a.agent_id)).toEqual([AGENT_ID, 'finance-policy']);
+    expect(stopped?.actors.map(a => a.reason)).toEqual(['user_stopped', 'user_stopped']);
     expect(stopped?.owner_final_delivery_step_id).toBeUndefined();
     expect(p3394GatewayCalls).toHaveLength(0);
   }, BUS_TEST_TIMEOUT_MS);
@@ -2419,6 +2419,41 @@ describe("group_chat bus integration › structured user recipient", () => {
     }
   });
 
+  it("keeps the gateway reported model without a configured override", async () => {
+    const cid = newCid();
+    const id = "gateway-auto-model";
+    await seedAgent({ id, name: "Gateway", runtime: { kind: "p3394-gateway", cli: "claude" } });
+    await addAgentMember(cid, id, "Gateway");
+    localRunnerScripts.push([{ type: "__return__", status: "completed", output: "核对完成",
+      metrics: { model: "synthetic-peer", startedAt: 1, firstTokenAt: null, completedAt: 124 } }]);
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "核对材料", forceTo: [id] });
+    await waitForQuiescent(TEST_UID, cid);
+    const replies = (await readConversationMessages(cid)).filter(row => row.from === id && row.turn_end);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toMatchObject({ text: "核对完成", exec_meta: { cli: "claude", model: "synthetic-peer" } });
+  });
+
+  it("does not report a launch denial when stopped during gateway consent", async () => {
+    const cid = newCid();
+    const id = "gateway-stop-before-launch";
+    await seedAgent({ id, name: "Gateway", runtime: { kind: "p3394-gateway", cli: "claude" } });
+    await addAgentMember(cid, id, "Gateway");
+    let pending = false;
+    launchConfirmMock.requestLaunchConfirm.mockImplementationOnce(({ signal }: { signal: AbortSignal }) =>
+      new Promise<boolean>(resolve => {
+        signal.addEventListener("abort", () => resolve(false), { once: true });
+        pending = true;
+      }));
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "核对材料", forceTo: [id] });
+    expect(await waitUntil(() => pending)).toBe(true);
+    await bus.abort(TEST_UID, cid);
+    await waitForQuiescent(TEST_UID, cid);
+    expect(p3394GatewayCalls.some(call => call.agent?.agent_id === id)).toBe(false);
+    expect((await readConversationMessages(cid)).some(row => row.failure_code === "launch_denied")).toBe(false);
+  });
+
   it("refuses to launch the external Agent when the user denies the confirm dialog", async () => {
     const cid = newCid();
     const gatewayAgentId = "gateway-denied";
@@ -2528,10 +2563,26 @@ describe("group_chat bus integration › teaching receipts", () => {
       expect(reply?.text.includes(answer)).toBe(toolName === "report_ability_asset_usage");
       expect(reply?.text).not.toContain("采用登记未生成回执");
       expect(reply?.text).not.toContain("commander-result");
-      const { listAssetUsageReceipts } = await import("../../../../src/main/features/recall/asset-usage-receipt");
+      const { listAssetUsageReceipts } = await import("../../../../src/main/features/cognition/asset-usage-receipt");
       expect(await listAssetUsageReceipts(TEST_UID)).toEqual([]);
     },
   );
+
+  it.each([
+    ['<table><tr><td>86.', '<table><tr><td>86.50</td></tr></table>', '<table><tr><td>86.50</td></tr></table>'],
+    ['原始结论 578 元', '过时的终帧 568 元', '原始结论 578 元'],
+  ])('reconciles a partial plain reply with its terminal frame for %s', async (delta, final, expected) => {
+    const cid = newCid();
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: 'delta', text: delta }, { type: 'final', text: final },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '核对金额。' });
+    await waitForQuiescent(TEST_UID, cid);
+    const replies = (await readConversationMessages(cid)).filter(message => message.from === 'commander' && message.turn_end);
+    expect(replies.map(message => message.text)).toEqual([expected]);
+  });
 
   it('keeps the current business answer through report, thinking and a nonempty closing without duplicating process text', async () => {
     const cid = newCid();
@@ -2806,6 +2857,278 @@ describe("group_chat bus integration › failure taxonomy", () => {
 });
 
 describe("group_chat bus integration › abort sticky across worker post-cleanup", () => {
+  it("treats a provider closing without an abort frame as cancelled and keeps only the visible partial", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    let entered = false;
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "delta", text: "已读取两行", afterYield: () => { entered = true; } },
+      { type: "__wait_for_abort__", closeSilently: true },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 阅读合成表格` });
+    expect(await waitUntil(() => entered)).toBe(true);
+    await bus.abort(TEST_UID, cid);
+    await waitForQuiescent(TEST_UID, cid);
+    const replies = (await readConversationMessages(cid)).filter(row => row.from === AGENT_ID && row.turn_end);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toMatchObject({ terminal_status: "cancelled", text: expect.stringContaining("已读取两行") });
+  });
+
+  it.each(["completed", "failed"] as const)("stores one %s process terminal with the original message", async status => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "progress", origin: "thinking", text: "正在核对" },
+      { type: "event", event: { stream: "tool", data: { phase: "start", name: "read_file", id: "read1" } } },
+      status === "completed" ? { type: "final", text: "已完成核对" }
+        : { type: "error", text: "fixture fault", failureCode: "fixture_fault" },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 核对合成文件` });
+    await waitForQuiescent(TEST_UID, cid);
+    const reply = (await readConversationMessages(cid)).find(row => row.from === AGENT_ID && row.turn_end);
+    const terminal = reply?.process?.filter((entry: any) => entry.type === "turn");
+    expect(terminal).toEqual([expect.objectContaining({
+      turn: expect.objectContaining({ type: "chat.turn.completed", turnId: reply.turn_id, status, durationMs: expect.any(Number) }),
+    })]);
+  });
+
+  it.each(["complete", "partial", "interleaved"])("never opens a %s form from an interrupted reply", async shape => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const body = '<agent-input-form>\n{"fields":[{"id":"period","label":"Period","type":"text"}]}';
+    const text = "已核对两项。\n" + (shape === "complete" ? body + "\n</agent-input-form>\n已读。" : body.slice(0, -4));
+    let entered = false;
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "delta", text, afterYield: () => { if (shape !== "interleaved") entered = true; } },
+      ...(shape === "interleaved" ? [
+        { type: "progress", text: "正在核对", afterYield: () => { entered = true; } },
+      ] : []),
+      { type: "__wait_for_abort__", closeSilently: true },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 核对材料` });
+    expect(await waitUntil(() => entered)).toBe(true);
+    await bus.abort(TEST_UID, cid);
+    await waitForQuiescent(TEST_UID, cid);
+    const replies = (await readConversationMessages(cid)).filter(row => row.from !== "user" && row.turn_end);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toMatchObject({ terminal_status: "cancelled", text: expect.stringContaining("已核对两项。") });
+    expect(replies[0].form).toBeUndefined();
+    expect(JSON.stringify(replies)).not.toMatch(/agent-input-form|period/);
+    if (shape === "complete") expect(replies[0].text).toContain("已读。");
+    if (shape === "interleaved") expect(JSON.stringify(replies[0].process)).toContain("正在核对");
+  });
+
+  it("ignores gateway text returned after a user stop even if transport reports success", async () => {
+    const cid = newCid();
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    await makeSeedAgentCli();
+    let entered = false;
+    let stopped = false;
+    const { createSegmentOutputs } = await import("../../../../src/main/features/group_chat/segment-outputs");
+    const file = path.join(tmpDir, "late-result.md");
+    fs.writeFileSync(file, "synthetic output");
+    const publication = await createSegmentOutputs(TEST_UID, cid, [tmpDir]).capture([file]);
+    const snapshot = publication?.sourceVersions?.get(file);
+    expect(snapshot).toBeTruthy();
+    localRunnerScripts.push([
+      { type: "delta", text: "early gateway text" },
+      { type: "__owned_post_wire_stop__", afterWire: async (input: any) => {
+        entered = true;
+        if (!input.signal.aborted) await new Promise<void>(resolve =>
+          input.signal.addEventListener('abort', () => resolve(), { once: true }));
+        stopped = input.signal.aborted;
+      } },
+      { type: "__return__", output: "late gateway success", produced: [snapshot] },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 停止后丢弃结果` });
+    expect(await waitUntil(() => entered)).toBe(true);
+    await bus.abort(TEST_UID, cid);
+    await waitForQuiescent(TEST_UID, cid);
+    expect(stopped).toBe(true);
+    const messages = (await readConversationMessages(cid)).filter(row => row.from === AGENT_ID);
+    expect(JSON.stringify(messages)).not.toContain("late gateway success");
+    expect(messages.flatMap(row => row.produced || [])).toEqual([]);
+    expect(messages.filter(row => row.turn_end)).toMatchObject([{
+      terminal_status: "cancelled", text: expect.stringContaining("early gateway text"),
+      process: expect.arrayContaining([expect.objectContaining({
+        type: "turn", turn: expect.objectContaining({ status: "cancelled" }),
+      })]),
+    }]);
+  });
+
+  it("limits native writable roots to the resolved workspace and current workflow grants", async () => {
+    const chats = await import("../../../../src/main/features/chats");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const cid = (await chats.createConversation(TEST_UID, { title: "Workspace transition" })).conversation_id;
+    cidsToDrop.add(cid);
+    const previous = path.join(tmpDir, "previous-coding-root");
+    const granted = path.join(tmpDir, "workflow-root");
+    fs.mkdirSync(previous, { recursive: true });
+    fs.mkdirSync(granted, { recursive: true });
+    await state.setCodingProjectDir(TEST_UID, cid, previous, { explicit: false });
+    const launches: Array<{ dir: string; roots: string[] }> = [];
+    for (const grant of [[granted], []]) {
+      await state.setToolExtraRoots(TEST_UID, cid, grant);
+      _setScript(state.buildGconvSessionId(cid), [
+        { type: "__a2_host_fixture__", run: (opts: any) => {
+          launches.push({ dir: opts.workingDir, roots: opts.extraRoots });
+        } },
+        { type: "final", text: "已核对工作目录" },
+      ]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "核对当前目录" });
+      await waitForQuiescent(TEST_UID, cid);
+    }
+    expect(launches).toHaveLength(2);
+    const current = launches[0].dir;
+    expect(current).not.toBe(previous);
+    expect(launches).toEqual([
+      { dir: current, roots: [granted, current] },
+      { dir: current, roots: [current] },
+    ]);
+  });
+
+  it("drains native cancellation telemetry without accepting late text or artifacts", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const emitted: any[] = [];
+    bus.subscribe(TEST_UID, cid, event => emitted.push(event));
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "delta", text: "停止前可见内容" },
+      { type: "error", text: "aborted", aborted: true },
+      { type: "__a2_host_fixture__", run: (opts: any) => {
+        opts.onArtifactCreated({ id: "late-output", title: "取消后产物" });
+      } },
+      { type: "delta", text: "取消后增量" },
+      { type: "progress", text: "取消后进度" },
+      { type: "final", text: "取消后终稿" },
+      { type: "event", event: { stream: "agent_run_result", data: { status: "aborted", duration_ms: 123 } } },
+    ]);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 核对材料` });
+    await waitForQuiescent(TEST_UID, cid);
+    const replies = (await readConversationMessages(cid)).filter(row => row.from === AGENT_ID && row.turn_end);
+    expect(replies).toMatchObject([{ terminal_status: "cancelled", text: expect.stringContaining("停止前可见内容") }]);
+    expect(emitted.filter(event => event.type === "agent_run_result" && event.actor === AGENT_ID))
+      .toMatchObject([{ data: { status: "aborted", duration_ms: 123 } }]);
+    expect(JSON.stringify([emitted, replies])).not.toMatch(/取消后|late-output/);
+  });
+
+  it("keeps selected and resolved models distinct across native turns, live and on disk", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const sid = state.buildGmemberSessionId(cid, AGENT_ID);
+    const launches: Array<{ turnId: string; modelOverride: unknown; thinkingLevel: unknown }> = [];
+    const configs: Array<{ turnId: string; meta: unknown }> = [];
+    bus.subscribe(TEST_UID, cid, event => {
+      if (event.type !== "process" || event.actor !== AGENT_ID) return;
+      const frame = event.data.event as { stream?: string; data?: unknown } | undefined;
+      if (frame?.stream === "execution") configs.push({ turnId: event.turn_id, meta: frame.data });
+    });
+    const rounds = [
+      { provider: "provider-a", model: "requested-a", effort: "off" },
+      { provider: "provider-b", model: "requested-b", effort: "high" },
+    ] as const;
+    for (const executionConfig of rounds) {
+      _setScript(sid, [
+        { type: "__a2_host_fixture__", run: (opts: any) => {
+          launches.push({ turnId: opts.turnId, modelOverride: opts.modelOverride, thinkingLevel: opts.thinkingLevel });
+          opts.onResolvedRuntime({
+            providerId: "resolved-" + executionConfig.provider,
+            modelId: "resolved-" + executionConfig.model,
+            toolNames: [],
+          });
+        } },
+        { type: "progress", text: "正在核对" },
+        { type: "final", text: "核对完毕 " + executionConfig.model },
+      ]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 核对材料`, executionConfig });
+      await waitForQuiescent(TEST_UID, cid);
+    }
+
+    const replies = (await readConversationMessages(cid)).filter(row => row.from === AGENT_ID && row.turn_end);
+    expect(launches).toHaveLength(2);
+    expect(new Set(launches.map(row => row.turnId)).size).toBe(2);
+    expect(configs).toHaveLength(2);
+    expect(replies).toHaveLength(2);
+    for (const [index, { provider, model, effort }] of rounds.entries()) {
+      const { turnId } = launches[index];
+      expect(turnId).toBeTruthy();
+      expect(launches[index]).toMatchObject({ modelOverride: { provider, model }, thinkingLevel: effort });
+      const actual = { provider: "resolved-" + provider, model: "resolved-" + model, effort };
+      expect(configs[index]).toMatchObject({ turnId, meta: { ...actual, phase: "config", runtime: "model" } });
+      expect(replies[index]).toMatchObject({ turn_id: turnId, exec_meta: actual, text: "核对完毕 " + model });
+      expect(replies[index].process.filter((entry: any) => entry.type === "turn")).toMatchObject([
+        { turn: { turnId, status: "completed" } },
+      ]);
+    }
+  });
+
+  it("drops late native artifact and model callbacks when the worker starts another turn", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const emitted: any[] = [];
+    bus.subscribe(TEST_UID, cid, event => emitted.push(event));
+    const sid = state.buildGmemberSessionId(cid, AGENT_ID);
+    const send = async () => {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 复查合成输入` });
+      await waitForQuiescent(TEST_UID, cid);
+    };
+    let stale: any;
+    _setScript(sid, [
+      { type: "__a2_host_fixture__", run: (opts: any) => { stale = opts; } },
+      { type: "final", text: "第一次核查结束" },
+    ]);
+    await send();
+    expect(stale?.onArtifactCreated).toBeTypeOf("function");
+    _setScript(sid, [
+      { type: "__a2_host_fixture__", run: async (opts: any) => {
+        const file = path.join(tmpDir, "withdrawn.md");
+        fs.writeFileSync(file, "synthetic");
+        await stale.onFileWritten(file);
+        expect(opts.hasProducedPath(file)).toBe(false);
+        expect(await stale.onOutputsPublished([file])).toEqual([]);
+        stale.onResolvedRuntime({ providerId: "old-provider", modelId: "stale-model" });
+        stale.onArtifactCreated({ id: "stale-artifact", title: "old" });
+        opts.onArtifactCreated({ id: "current-artifact", title: "new" });
+      } },
+      { type: "final", text: "第二次核查结束" },
+    ]);
+    await send();
+    expect(emitted.filter(event => event.type === "artifact_created").map(event => event.artifact.id))
+      .toEqual(["current-artifact"]);
+    expect(JSON.stringify(emitted)).not.toContain("stale-model");
+  });
+
+  it("drops stale gateway callbacks after settlement even when the next turn reuses the worker", async () => {
+    const cid = newCid();
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    await makeSeedAgentCli();
+    const emitted: any[] = [];
+    bus.subscribe(TEST_UID, cid, event => emitted.push(event));
+    const send = async () => {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: `@${AGENT_NAME} 检查合成输入` });
+      await waitForQuiescent(TEST_UID, cid);
+    };
+    await send();
+    const original = p3394GatewayCalls.at(-1);
+    expect(original?.cid).toBe(cid);
+    original.onProcess({ type: "progress", text: "stale-after-settlement" });
+    localRunnerScripts.push([
+      { type: '__owned_post_wire_stop__', afterWire: () => original.onProcess({ type: "delta", text: "stale-during-next" }) },
+      { type: "delta", text: "current-frame" },
+      { type: "__return__", output: "current-frame" },
+    ]);
+    await send();
+    expect(emitted.filter(event => event.type === "process").map(event => event.data.text).filter(Boolean))
+      .toEqual(["current-frame"]);
+  });
+
   it("abort also targets active core-agent sessions by conversation id", async () => {
     const cid = newCid();
     const bus = await import("../../../../src/main/features/group_chat/bus");
@@ -3090,8 +3413,7 @@ describe("group_chat bus integration › abort sticky across worker post-cleanup
       groupChatRunId: runB!.run_id,
       initialStatus: "created",
     });
-    const cancel = vi.spyOn(runtime.cogseedRuntimeController, "cancelCogSeedTask")
-      .mockResolvedValue(undefined as any);
+    const cancel = vi.spyOn(runtime.cogseedRuntimeController, "cancelCogSeedTask");
     try {
       await bus.abort(TEST_UID, cid, {
         runId: runA!.run_id,
@@ -3101,6 +3423,8 @@ describe("group_chat bus integration › abort sticky across worker post-cleanup
       expect(cancel).toHaveBeenCalledTimes(1);
       expect(cancel).toHaveBeenCalledWith(TEST_UID, taskA.task.taskId);
       expect(cancel).not.toHaveBeenCalledWith(TEST_UID, taskB.task.taskId);
+      expect((await taskStore.readCogSeedTask(TEST_UID, taskA.task.taskId))?.status).toBe('cancelled');
+      expect((await taskStore.readCogSeedTask(TEST_UID, taskB.task.taskId))?.status).toBe('created');
     } finally {
       cancel.mockRestore();
     }
@@ -3307,8 +3631,7 @@ describe("group_chat bus integration › abort sticky across worker post-cleanup
       initialStatus: "created",
     });
     fs.writeFileSync(store.runFileOf(TEST_UID, cid, run!.run_id), "{corrupt");
-    const cancel = vi.spyOn(runtime.cogseedRuntimeController, "cancelCogSeedTask")
-      .mockResolvedValue(undefined as any);
+    const cancel = vi.spyOn(runtime.cogseedRuntimeController, "cancelCogSeedTask");
     try {
       await expect(bus.abort(TEST_UID, cid, {
         runId: run!.run_id,
@@ -3600,10 +3923,12 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'inspect strict worker' });
       await waitForQuiescent(TEST_UID, cid);
       const tool = _recordedToolDefinitions.find((candidate) => candidate.name === 'run_worker');
-      expect(tool?.inputSchema.properties.to).toBeTruthy(); // backward-compat schema field
-      expect(tool?.inputSchema.properties.access_mode.enum).toContain('read');
-      expect(tool?.inputSchema.properties.access_mode.enum).toContain('write');
-      // Runtime enforcement, not schema: named/write run_worker is rejected in strict mode
+      expect(tool?.inputSchema.properties.access_mode.enum).toEqual(['read']);
+      expect(tool?.inputSchema.properties).not.toHaveProperty('to');
+      expect(tool?.inputSchema.properties).not.toHaveProperty('resume');
+      expect(tool?.inputSchema.properties).not.toHaveProperty('write_scopes');
+      expect(tool?.description).toContain('read-only');
+      expect(tool?.description).not.toContain('defaults to `write`');
     } finally {
       if (previous === undefined) delete process.env.COGSEED_LEGACY_RUN_WORKER_TEST;
       else process.env.COGSEED_LEGACY_RUN_WORKER_TEST = previous;
@@ -3660,7 +3985,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     }
   });
 
-  it('defaults an anonymous run_worker workflow step to read access', async () => {
+  it.each([undefined, '  '])('defaults an anonymous run_worker workflow step to read access with target %s', async (to) => {
     const cid = newCid();
     const state = await import('../../../../src/main/features/group_chat/state');
     const bus = await import('../../../../src/main/features/group_chat/bus');
@@ -3669,10 +3994,14 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     delete process.env.COGSEED_LEGACY_RUN_WORKER_TEST;
     try {
       _setScript(state.buildGconvSessionId(cid), [
-        { type: '__call_tool__', name: 'run_worker', input: { task: 'count records only' } },
+        { type: '__call_tool__', name: 'run_worker', input: { task: 'count records only', ...(to === undefined ? {} : { to }) } },
         { type: 'final', text: 'counted' },
       ]);
-      _setScript('gworker-*', [{ type: 'final', text: '42' }]);
+      const launches: unknown[] = [];
+      _setScript('gworker-*', [
+        { type: '__a2_host_fixture__', run: (options: any) => { launches.push(options.toolAccess); } },
+        { type: 'final', text: '42' },
+      ]);
       await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'count records' });
       await waitForQuiescent(TEST_UID, cid);
       const run = await collaboration.readActiveWorkflowRun(TEST_UID, cid);
@@ -3680,7 +4009,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       expect(step).toBeTruthy();
       expect(step?.actor_kind).toBe('anonymous_worker');
       expect(step?.access_mode).toBe('read');
-      // write_scopes absent for anonymous without explicit scopes
+      expect(launches).toEqual(['read-only']);
     } finally {
       if (previous === undefined) delete process.env.COGSEED_LEGACY_RUN_WORKER_TEST;
       else process.env.COGSEED_LEGACY_RUN_WORKER_TEST = previous;
@@ -4173,8 +4502,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
   });
 
 
-  // 该直连 PID 探活契约在网关模式下暂不启用；恢复条件见 skip-allowlist。
-  it.skip("CLI process-info accepts only a positive integer number as the in-memory PID", async () => {
+  it("gateway process-info accepts only a positive integer number as the in-memory PID", async () => {
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
@@ -4620,9 +4948,8 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       failure_kind: "model",
       failure_code: "model_stream_exception",
     });
-    expect(String(persisted?.text || "")).toContain(
-      "Model stream failed unexpectedly.",
-    );
+    expect(String(persisted?.text || "")).toContain((await import("../../../../src/main/i18n")).t("model.stream_interrupted"));
+    expect(String(persisted?.text || "")).not.toContain("<span");
     expect(String(persisted?.text || "")).not.toContain(
       "forced direct stream rejection",
     );
@@ -6066,6 +6393,27 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     await expectNoLifecycleSecretLeak(cid, secret);
   });
 
+  it("routes an exact Commander tool target to its owner even if a second Agent has that display name", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const namesake = "dispatch-namesake";
+    await seedAgent({ id: namesake, name: AGENT_ID });
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_ID, message: "check the draft" } },
+      { type: "final", text: "Reviewed." },
+    ]);
+    const expected = state.buildGmemberSessionId(cid, AGENT_ID);
+    const wrong = state.buildGmemberSessionId(cid, namesake);
+    _setScript(expected, [{ type: "final", text: "Checked." }]);
+    _setScript(wrong, [{ type: "final", text: "Wrong." }]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "review a draft" });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(_recordedCalls.filter(call => call.sid === expected)).toHaveLength(1);
+    expect(_recordedCalls.some(call => call.sid === wrong)).toBe(false);
+  });
+
   it("dispatch_to (named) runs the agent IN-PROCESS, keeps the agent's visible bubble, and the commander synthesises — no re-wake", async () => {
     const cid = newCid();
     const state =
@@ -6745,9 +7093,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     ).toBeUndefined();
   }, BUS_TEST_TIMEOUT_MS);
 
-  // hand_off_to an INTERACTIVE agent: the agent answers the user, the commander
-  // does NOT synthesize (no second commander bubble), and the floor moves to the
-  // agent so the user's next no-@ message routes to it.
+  // The user explicitly chooses the tutor. Interaction mode alone is insufficient.
   it("hand_off_to interactive agent: agent answers user, commander does not synthesize, floor moves to agent", async () => {
     const cid = newCid();
     const state =
@@ -6801,7 +7147,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "teach me this paper",
+      text: "Let LearningTutor take over this conversation",
     });
     await waitForQuiescent(TEST_UID, cid);
 
@@ -7077,7 +7423,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     ).toEqual([]);
   }, BUS_TEST_TIMEOUT_MS);
 
-  it("manual @ to another agent while handed off makes that agent the sticky floor", async () => {
+  it("manual @ to another agent is one turn and preserves the selected responder", async () => {
     const cid = newCid();
     const state =
       await import("../../../../src/main/features/group_chat/state");
@@ -7118,7 +7464,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "teach me",
+      text: "接下来让TutorA接管对话",
     });
     await waitForQuiescent(TEST_UID, cid);
     expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(
@@ -7136,7 +7482,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     });
     await waitForQuiescent(TEST_UID, cid);
     expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(
-      AGENT_ID,
+      tutorId,
     );
 
     const tutorCallsBefore = _recordedCalls.filter(
@@ -7145,8 +7491,8 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     const writerCallsBefore = _recordedCalls.filter(
       (c) => c.sid === state.buildGmemberSessionId(cid, AGENT_ID),
     ).length;
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "Writer: still here." },
+    _setScript(state.buildGmemberSessionId(cid, tutorId), [
+      { type: "final", text: "Tutor: still here." },
     ]);
     await bus.enqueue({
       uid: TEST_UID,
@@ -7164,12 +7510,12 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     ).length;
     expect(
       writerCallsAfter,
-      "no-@ follow-up should stay with the manually selected agent",
-    ).toBe(writerCallsBefore + 1);
+      "one-off agent must not get the next message",
+    ).toBe(writerCallsBefore);
     expect(
       tutorCallsAfter,
-      "no-@ follow-up must not snap back to the previous hand-off agent",
-    ).toBe(tutorCallsBefore);
+      "the explicit responder gets the next message",
+    ).toBe(tutorCallsBefore + 1);
   }, BUS_TEST_TIMEOUT_MS);
 
   // hand_off_to a NON-interactive agent: it answers the user (one-shot, saving the
@@ -7271,7 +7617,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "coach me",
+      text: "接下来由CoachBot和我沟通",
     });
     await waitForQuiescent(TEST_UID, cid);
     expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(
@@ -7362,7 +7708,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "帮我优化这个多 agent 调度，但先确认场景",
+      text: "接下来由ScenarioCoach和我沟通",
     });
     await waitForQuiescent(TEST_UID, cid);
 
@@ -7489,7 +7835,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "Research then write this paper.",
+      text: "接下来由ResearchGateAgent和我沟通",
     });
     await waitForQuiescent(TEST_UID, cid);
 
@@ -7619,7 +7965,7 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
       uid: TEST_UID,
       cid,
       fromActorId: "user",
-      text: "先让 coach 了解一下背景，然后你继续",
+      text: "接下来由InterruptCoach和我沟通",
     });
     await waitForQuiescent(TEST_UID, cid);
     expect(
@@ -7787,331 +8133,6 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
 
 
 
-describe("group_chat bus integration › model-judged task routing (kstar_task in the turn)", () => {
-  it.each(['switch', 'clarification', 'abandon', 'multiple', 'defer'])(
-    'Task2D real enqueue/factory/drain source ownership: %s', async (scenario) => {
-      const cid = newCid();
-      const state = await import("../../../../src/main/features/group_chat/state");
-      const bus = await import("../../../../src/main/features/group_chat/bus");
-      const store = await import("../../../../src/main/features/kstar/requirement-store");
-      const sid = state.buildGconvSessionId(cid);
-      let firstRequirementId = '';
-      let sourceB = '';
-      let sourceC = '';
-      const openCall = (goal: string) => ({ type: '__call_tool__', name: 'kstar_task', input: { action: 'open', goal } });
-      const events: any[] = [
-        openCall('研究 A'),
-        { type: '__drain_steer__', async beforeDrain() {
-          firstRequirementId = (await store.readConversationTaskState(TEST_UID, cid))!.currentRequirementId!;
-          sourceB = (await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
-            forceTo: ['commander'], text: scenario === 'clarification' ? '补充：只看本地文件' : '研究 B' })).id;
-          if (scenario === 'multiple') {
-            sourceC = (await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
-              forceTo: ['commander'], text: '研究 C' })).id;
-          }
-          if (scenario === 'defer') {
-            // Invalidate the active source binding; B must remain on enqueue's
-            // original FIFO and execute with a genuine next-turn factory.
-            const runtime = (bus._cidStateForTest(TEST_UID, cid) as any).workers.get('__runtime__');
-            runtime.currentRunId = 'stale-run';
-          }
-        } },
-      ];
-      if (scenario === 'switch' || scenario === 'multiple') {
-        const goal = scenario === 'multiple' ? '研究 C' : '研究 B';
-        events.push(openCall(goal), openCall(goal)); // replay in the same actor turn
-      } else if (scenario === 'abandon') {
-        events.push({ type: '__call_tool__', name: 'kstar_task', input: { action: 'abandon', reason: '用户放弃研究' } });
-      }
-      events.push({ type: 'final', text: 'Local scripted reply' });
-      _setScript(sid, events);
-      if (scenario === 'defer') _setScript(sid, [openCall('研究 B'), { type: 'final', text: 'Deferred local reply' }]);
-      const sourceA = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: ['commander'], text: '研究 A' });
-      await waitForQuiescent(TEST_UID, cid);
-      const results = _recordedToolResults.filter(result => result.name === 'kstar_task');
-      expect(results.every(result => !result.isError), JSON.stringify(results)).toBe(true);
-      expect(_recordedCalls.filter(call => call.sid === sid)).toHaveLength(scenario === 'defer' ? 2 : 1);
-      expect(_recordedSteers[0]).toHaveLength(scenario === 'defer' ? 0 : scenario === 'multiple' ? 2 : 1);
-      const first = await store.readKstarRequirement(TEST_UID, firstRequirementId);
-      expect(first?.userMessageIds).toEqual([sourceA.id]);
-      const finalState = await store.readConversationTaskState(TEST_UID, cid);
-      const tasks = await store.listKstarTasksForConversation(TEST_UID, cid);
-      if (scenario === 'clarification') {
-        expect(tasks).toHaveLength(1);
-        expect(first?.status).toBe('open');
-        expect(finalState?.currentRequirementId).toBe(firstRequirementId);
-        expect(await store.listKstarRequirementsForTask(TEST_UID, tasks[0].id)).toHaveLength(1);
-      } else if (scenario === 'abandon') {
-        expect(tasks).toHaveLength(1);
-        expect(first?.status).toBe('abandoned');
-        expect(finalState?.routingDecisions?.at(-1)).toMatchObject({ kind: 'model_tool_abandon', sourceMessageId: sourceB });
-      } else {
-        expect(tasks).toHaveLength(2);
-        expect(first?.completionEvidence?.finalStatus).toBe('cancelled');
-        const current = await store.readKstarRequirement(TEST_UID, finalState!.currentRequirementId!);
-        expect(current?.userMessageIds).toEqual([sourceC || sourceB]);
-        expect(current?.goalText).toBe(scenario === 'multiple' ? '研究 C' : '研究 B');
-        expect(finalState?.routingDecisions?.filter(d => d.kind === 'model_tool_open' && d.sourceMessageId === (sourceC || sourceB))).toHaveLength(1);
-        if (scenario !== 'defer') expect(JSON.parse(results[1].content)).toEqual(JSON.parse(results[2].content));
-      }
-    }, BUS_TEST_TIMEOUT_MS,
-  );
-
-  it("opens a governed KStar task + confirmed projection in-turn via the kstar_task tool", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-
-    // 判定属于主回复：模型的第一条动作是 kstar_task open，然后正常回复。
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
-      { type: "final", text: "I will review it." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const taskState = await store.readConversationTaskState(TEST_UID, cid);
-    expect(taskState?.currentTaskId).toBeTruthy();
-    const requirement = await store.readKstarRequirement(TEST_UID, taskState!.currentRequirementId!);
-    expect(requirement?.projectionId).toBeTruthy();
-    const projections = await import("../../../../src/main/features/recall/context-projection");
-    const projection = await projections.readContextProjection(TEST_UID, requirement!.projectionId!);
-    expect(projection.status).toBe("confirmed");
-    expect(taskState?.routingDecisions?.some((d) => d.kind === "model_tool_open")).toBe(true);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("explicit continuation and a no-tool turn never disturb the open task", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
-      { type: "final", text: "I will review it." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
-    await waitForQuiescent(TEST_UID, cid);
-    const opened = await store.readConversationTaskState(TEST_UID, cid);
-    // 入口零宿主判断：「继续处理这个任务」直接交给模型；脚本不调工具，
-    // 模型延续当前任务，不再有任何确定性 explicit_continuation 路由记录。
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "Continuing." }]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "继续处理这个任务" });
-    await waitForQuiescent(TEST_UID, cid);
-    const after = await store.readConversationTaskState(TEST_UID, cid);
-    expect(after?.currentTaskId).toBe(opened?.currentTaskId);
-    expect(after?.routingDecisions?.some((d) => d.kind === 'explicit_continuation')).toBe(false);
-    // 模型自判不开新任务（脚本不调工具）：状态纹丝不动。
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "New task." }]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "继续开发另一个系统" });
-    await waitForQuiescent(TEST_UID, cid);
-    const final = await store.readConversationTaskState(TEST_UID, cid);
-    expect(final?.currentTaskId).toBe(opened?.currentTaskId);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("leaves greetings untouched — the trivial gate opens nothing and writes no task state", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "final", text: "hi" },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "你好" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const taskState = await store.readConversationTaskState(TEST_UID, cid);
-    expect(taskState?.currentTaskId).toBeFalsy();
-    // The gate now records its decision, but only once the conversation has
-    // state: a greeting must never be what brings KStar state into existence.
-    const paths = await import("../../../../src/main/features/kstar/paths");
-    expect(fs.existsSync(paths.kstarConversationTaskStatePath(TEST_UID, cid))).toBe(false);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("records an obviously trivial mid-task message without disturbing the open task", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-
-    // Open a governed task first: the scripted model calls kstar_task.
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
-      { type: "final", text: "I will review it." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
-    await waitForQuiescent(TEST_UID, cid);
-    const opened = await store.readConversationTaskState(TEST_UID, cid);
-    expect(opened?.currentTaskId).toBeTruthy();
-
-    // A greeting mid-task. The deterministic gate is gone: the message goes
-    // straight to the model (scripted to just reply), which opens nothing.
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "不客气。" }]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "谢谢" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const after = await store.readConversationTaskState(TEST_UID, cid);
-    const kinds = (after?.routingDecisions ?? []).map((decision) => decision.kind);
-    expect(kinds).not.toContain("obviously_trivial");
-    // The tracked task stays exactly as it was.
-    expect(after?.currentTaskId).toBe(opened?.currentTaskId);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("still governs a task-shaped request that merely mentions progress", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-
-    // The status pattern is unanchored, so "进度" matched anywhere in the
-    // message and this request was filtered as obvious trivia. It carries a
-    // goal verb, so the deterministic gate must pass it through to the model,
-    // which opens the task with kstar_task.
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "整理一下这个季度的进度报告" } },
-      { type: "final", text: "I will compile it." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "整理一下这个季度的进度报告" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const taskState = await store.readConversationTaskState(TEST_UID, cid);
-    expect(taskState?.currentTaskId).toBeTruthy();
-    const kinds = (taskState?.routingDecisions ?? []).map((decision) => decision.kind);
-    expect(kinds).not.toContain("obviously_trivial");
-  }, BUS_TEST_TIMEOUT_MS);
-});
-
-describe("group_chat bus integration › KStar privileged dispatch approval", () => {
-  async function seedKstarControlledConversation(cid: string, options: { projectionStatus: "preview" | "confirmed"; forecastId?: string }) {
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const projections = await import("../../../../src/main/features/recall/context-projection");
-    const task = store.createKstarTaskRecord(TEST_UID, {
-      conversationId: cid,
-      title: "Approved task",
-    });
-    const requirement = store.createKstarRequirementRecord(TEST_UID, {
-      taskId: task.id,
-      conversationId: cid,
-      userMessageIds: ["msg-a"],
-      title: "Approved task",
-      goalText: "Change files",
-    });
-    const preview = await projections.previewContextProjection(TEST_UID, {
-      taskRunId: task.id,
-      purpose: "Use frozen OAuth review knowledge",
-      taskText: "Change files",
-    });
-    const projection = options.projectionStatus === "confirmed"
-      ? await projections.confirmContextProjection(TEST_UID, preview.id)
-      : preview;
-    requirement.projectionId = projection.id;
-    requirement.projectionIds = [projection.id];
-    if (options.forecastId) requirement.forecastId = options.forecastId;
-    await store.replaceKstarTask(TEST_UID, {
-      ...task,
-      requirementIds: [requirement.id],
-      currentRequirementId: requirement.id,
-    });
-    await store.replaceKstarRequirement(TEST_UID, requirement);
-    await store.writeConversationTaskState(TEST_UID, {
-      ...store.createInitialConversationTaskState(TEST_UID, cid),
-      currentTaskId: task.id,
-      currentRequirementId: requirement.id,
-      taskComplete: false,
-    });
-    return { task, requirement, projection };
-  }
-
-  it("blocks privileged dispatch but preserves an ordinary reply while approval is pending", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const seeded = await seedKstarControlledConversation(cid, { projectionStatus: "preview" });
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_NAME, message: "change files" } },
-      { type: "final", text: "I need your approval before execution." },
-    ]);
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "MUST NOT RUN" },
-    ]);
-
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the approved task" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const result = _recordedToolResults.find((entry) => entry.name === "dispatch_to");
-    expect(JSON.parse(result!.content)).toMatchObject({
-      ok: false,
-      error_code: "kstar_projection_not_confirmed",
-    });
-    expect(_recordedCalls.filter((call) => call.sid === state.buildGmemberSessionId(cid, AGENT_ID))).toHaveLength(0);
-    const messages = await readConversationMessages(cid);
-    expect(messages).toContainEqual(expect.objectContaining({
-      from: "commander",
-      text: "I need your approval before execution.",
-    }));
-    expect(seeded.requirement.id).toBeTruthy();
-  });
-
-  it("stamps verified Projection and Forecast provenance after approval", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const seeded = await seedKstarControlledConversation(cid, { projectionStatus: "confirmed", forecastId: "wmf-a" });
-    const terminals: any[] = [];
-    const unsubscribe = bus.subscribeTaskTerminals((event) => terminals.push(event));
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_NAME, message: "perform approved work" } },
-      { type: "final", text: "approved work done" },
-    ]);
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "agent work complete" },
-    ]);
-
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "execute approved task" });
-    await waitForQuiescent(TEST_UID, cid);
-    expect(await waitUntil(() => terminals.length >= 1)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    expect(terminals[0]).toMatchObject({
-      logical_run_id: seeded.task.id,
-      projection_id: seeded.projection.id,
-      forecast_id: "wmf-a",
-    });
-    unsubscribe();
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("proceeds with a hand_off_to when no forecast exists (world model owns prediction; missing forecast is advisory, not a gate)", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    // Pre-existing task with confirmed projection but NO forecast: the world
-    // model generates forecasts automatically; when it could not (no model /
-    // no candidates), execution proceeds rather than demanding a kstar_control
-    // call the Commander no longer has.
-    await seedKstarControlledConversation(cid, { projectionStatus: "confirmed" });
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "__call_tool__", name: "hand_off_to", input: { to: AGENT_NAME, message: "deliver the report" } },
-      { type: "final", text: "handed off" },
-    ]);
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "delivered" },
-    ]);
-
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "deliver the report" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const toolResult = _recordedToolResults.find((r) => r.name === "hand_off_to");
-    expect(toolResult?.isError).toBeFalsy();
-    // The agent DID run.
-    expect(_recordedCalls.filter((c) => c.sid === state.buildGmemberSessionId(cid, AGENT_ID)).length).toBeGreaterThan(0);
-  }, BUS_TEST_TIMEOUT_MS);
-});
-
-
 describe("group_chat bus integration › task terminal boundary", () => {
   it("emits one completed event only after the whole user-triggered run is quiescent", async () => {
     const cid = newCid();
@@ -8185,210 +8206,20 @@ describe("group_chat bus integration › task terminal boundary", () => {
     unsubscribe();
   }, BUS_TEST_TIMEOUT_MS);
 
-  it("keeps the first resolved KSTAR run identity across later user messages (passive capture only fills absent fields)", async () => {
-    const cid = newCid();
-    const state =
-      await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const terminals: any[] = [];
-    const unsubscribe = bus.subscribeTaskTerminals((event) =>
-      terminals.push(event),
-    );
-
-    // Task A + requirement A are the conversation lifecycle when the aggregate
-    // run opens; the first user message's passive capture resolves A.
-    const taskA = store.createKstarTaskRecord(TEST_UID, { conversationId: cid, title: "First task" });
-    const reqA = store.createKstarRequirementRecord(TEST_UID, {
-      taskId: taskA.id,
-      conversationId: cid,
-      userMessageIds: ["msg-fix1-a"],
-      title: "First requirement",
-      goalText: "Produce A",
-    });
-    await store.replaceKstarTask(TEST_UID, { ...taskA, requirementIds: [reqA.id], currentRequirementId: reqA.id });
-    await store.replaceKstarRequirement(TEST_UID, reqA);
-    await store.writeConversationTaskState(TEST_UID, {
-      ...store.createInitialConversationTaskState(TEST_UID, cid),
-      currentTaskId: taskA.id,
-      currentRequirementId: reqA.id,
-      taskComplete: false,
-    });
-
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "__wait_for_abort__" },
-      { type: "__wait_for_abort__" },
-    ]);
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: `@${AGENT_NAME} first message of the run`,
-    });
-    let active = bus._cidStateForTest(TEST_UID, cid) as any;
-    expect(active.taskRun).toBeTruthy();
-    expect(active.taskRun.taskId).toBe(taskA.id);
-    expect(active.taskRun.requirementId).toBe(reqA.id);
-
-    // Before the SECOND user message of the same aggregate run, the
-    // conversation moves to task B + requirement B. Passive per-message
-    // provenance capture must NOT overwrite the identity already resolved for
-    // this run (authoritative task decisions are the only overwrite source).
-    const taskB = store.createKstarTaskRecord(TEST_UID, { conversationId: cid, title: "Second task" });
-    const reqB = store.createKstarRequirementRecord(TEST_UID, {
-      taskId: taskB.id,
-      conversationId: cid,
-      userMessageIds: ["msg-fix1-b"],
-      title: "Second requirement",
-      goalText: "Produce B",
-    });
-    await store.replaceKstarTask(TEST_UID, { ...taskB, requirementIds: [reqB.id], currentRequirementId: reqB.id });
-    await store.replaceKstarRequirement(TEST_UID, reqB);
-    const movedState = await store.readConversationTaskState(TEST_UID, cid);
-    await store.replaceConversationTaskState(TEST_UID, {
-      ...movedState!,
-      currentTaskId: taskB.id,
-      currentRequirementId: reqB.id,
-      taskComplete: false,
-    });
-
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: `@${AGENT_NAME} second message of the run`,
-    });
-    active = bus._cidStateForTest(TEST_UID, cid) as any;
-    expect(active.taskRun.runId).toBeTruthy();
-    expect(active.taskRun.taskId).toBe(taskA.id);
-    expect(active.taskRun.requirementId).toBe(reqA.id);
-
-    await bus.abort(TEST_UID, cid);
-    await waitForQuiescent(TEST_UID, cid);
-    expect(await waitUntil(() => terminals.length >= 1)).toBe(true);
-
-    expect(terminals[0]).toMatchObject({
-      task_id: taskA.id,
-      requirement_id: reqA.id,
-    });
-    expect(terminals[0].task_id).not.toBe(taskB.id);
-    unsubscribe();
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("never pairs an authoritatively frozen task with a later requirement from a moved lifecycle (passive fill skips cross-task provenance)", async () => {
-    const cid = newCid();
-    const state =
-      await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const terminals: any[] = [];
-    const unsubscribe = bus.subscribeTaskTerminals((event) =>
-      terminals.push(event),
-    );
-
-    // Task A + requirement A records exist (the frozen run's task), but the
-    // conversation lifecycle ALREADY resolves to a different task B +
-    // requirement B when the aggregate run opens.
-    const taskA = store.createKstarTaskRecord(TEST_UID, { conversationId: cid, title: "Frozen task" });
-    const reqA = store.createKstarRequirementRecord(TEST_UID, {
-      taskId: taskA.id,
-      conversationId: cid,
-      userMessageIds: ["msg-frozen-a"],
-      title: "Frozen requirement",
-      goalText: "Produce A",
-    });
-    await store.replaceKstarTask(TEST_UID, { ...taskA, requirementIds: [reqA.id], currentRequirementId: reqA.id });
-    await store.replaceKstarRequirement(TEST_UID, reqA);
-    const taskB = store.createKstarTaskRecord(TEST_UID, { conversationId: cid, title: "Moved lifecycle task" });
-    const reqB = store.createKstarRequirementRecord(TEST_UID, {
-      taskId: taskB.id,
-      conversationId: cid,
-      userMessageIds: ["msg-moved-b"],
-      title: "Moved requirement",
-      goalText: "Produce B",
-    });
-    await store.replaceKstarTask(TEST_UID, { ...taskB, requirementIds: [reqB.id], currentRequirementId: reqB.id });
-    await store.replaceKstarRequirement(TEST_UID, reqB);
-    await store.writeConversationTaskState(TEST_UID, {
-      ...store.createInitialConversationTaskState(TEST_UID, cid),
-      currentTaskId: taskB.id,
-      currentRequirementId: reqB.id,
-      taskComplete: false,
-    });
-
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "__wait_for_abort__" },
-      { type: "__wait_for_abort__" },
-    ]);
-    // The run opens behind an AUTHORITATIVE task decision for task A while
-    // requirementId is not yet known (enqueue seed before the requirement is
-    // resolved). The passive per-message capture on the same enqueue sees the
-    // moved lifecycle (B/requirement B) and must not pair frozen task A with
-    // requirement B.
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: `@${AGENT_NAME} first message of the run`,
-      kstarTerminalProvenance: { taskId: taskA.id },
-    });
-    let active = bus._cidStateForTest(TEST_UID, cid) as any;
-    expect(active.taskRun).toBeTruthy();
-    expect(active.taskRun.taskId).toBe(taskA.id);
-
-    // The SECOND user message of the same aggregate run runs the passive fill
-    // capture again while the lifecycle still resolves to task B. The frozen
-    // task A must not gain requirement B (or any requirement from another
-    // task's lifecycle).
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: `@${AGENT_NAME} second message of the run`,
-    });
-    active = bus._cidStateForTest(TEST_UID, cid) as any;
-    expect(active.taskRun.runId).toBeTruthy();
-    expect(active.taskRun.taskId).toBe(taskA.id);
-    expect(active.taskRun.requirementId).toBeUndefined();
-
-    await bus.abort(TEST_UID, cid);
-    await waitForQuiescent(TEST_UID, cid);
-    expect(await waitUntil(() => terminals.length >= 1)).toBe(true);
-
-    expect(terminals[0]).toMatchObject({ task_id: taskA.id });
-    expect(terminals[0].task_id).not.toBe(taskB.id);
-    expect(terminals[0].requirement_id).toBeUndefined();
-    expect(terminals[0].requirement_id).not.toBe(reqB.id);
-    unsubscribe();
-  }, BUS_TEST_TIMEOUT_MS);
-
   it("propagates reuse-turn truncation through a real aborted terminal cycle", async () => {
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
-    const {
-      KSTAR_MAX_REUSE_TURN_IDS,
-      retainKstarReuseTurnIds,
-    } = await import("../../../../src/main/features/kstar/reuse-turn-ids");
+    const KSTAR_MAX_REUSE_TURN_IDS = 200;
     const terminals: any[] = [];
     const unsubscribe = bus.subscribeTaskTerminals((event) =>
       terminals.push(event),
     );
 
-    // A run that records more than KSTAR_MAX_REUSE_TURN_IDS distinct receipts
-    // leaves the taskRun in exactly this shape: the newest
-    // KSTAR_MAX_REUSE_TURN_IDS ids retained by retainKstarReuseTurnIds plus
-    // the truncated marker. Re-derive that state with the production helper so
-    // the seeded list is the canonical post-recording suffix (the terminal
-    // emitter mirrors the taskRun list as-is; real recording never stores more
-    // than KSTAR_MAX_REUSE_TURN_IDS entries).
-    const overLimitTurns = Array.from(
-      { length: KSTAR_MAX_REUSE_TURN_IDS + 1 },
-      (_, index) => `turn-trunc-${String(index).padStart(3, "0")}`,
+    const retainedReuseTurnIds = Array.from(
+      { length: KSTAR_MAX_REUSE_TURN_IDS },
+      (_, index) => `turn-trunc-${String(index + 1).padStart(3, "0")}`,
     );
-    const retained = retainKstarReuseTurnIds(overLimitTurns);
-    expect(retained.truncated).toBe(true);
-    expect(retained.reuseTurnIds).toHaveLength(KSTAR_MAX_REUSE_TURN_IDS);
 
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
       { type: "__wait_for_abort__" },
@@ -8402,7 +8233,7 @@ describe("group_chat bus integration › task terminal boundary", () => {
     expect(await waitUntil(() => !bus.isQuiescent(TEST_UID, cid))).toBe(true);
     const active = bus._cidStateForTest(TEST_UID, cid) as any;
     Object.assign(active.taskRun, {
-      reuseTurnIds: retained.reuseTurnIds,
+      reuseTurnIds: retainedReuseTurnIds,
       reuseTurnIdsTruncated: true,
     });
 
@@ -8411,7 +8242,7 @@ describe("group_chat bus integration › task terminal boundary", () => {
     expect(await waitUntil(() => terminals.length === 1)).toBe(true);
 
     expect(terminals[0].reuse_turn_ids_truncated).toBe(true);
-    expect(terminals[0].reuse_turn_ids).toEqual(retained.reuseTurnIds);
+    expect(terminals[0].reuse_turn_ids).toEqual(retainedReuseTurnIds);
     expect(terminals[0].reuse_turn_ids.length).toBeLessThanOrEqual(
       KSTAR_MAX_REUSE_TURN_IDS,
     );
@@ -8464,6 +8295,7 @@ describe("group_chat bus integration › task terminal boundary", () => {
     };
 
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "progress", origin: "thinking", text: "核对字段" },
       {
         type: "final",
         text: `Need one detail.\n<agent-input-form>\n${JSON.stringify(formPayload)}\n</agent-input-form>`,
@@ -8479,6 +8311,11 @@ describe("group_chat bus integration › task terminal boundary", () => {
     expect(await waitUntil(() => terminals.length === 1)).toBe(true);
 
     expect(terminals[0].status).toBe("waiting_input");
+    const reply = (await readConversationMessages(cid)).find(row => row.from === AGENT_ID && row.form);
+    expect(reply).toMatchObject({ terminal_status: "waiting_input" });
+    expect(reply.process.filter((entry: any) => entry.type === "turn")).toMatchObject([
+      { turn: { status: "waiting_input" } },
+    ]);
     unsubscribe();
   }, BUS_TEST_TIMEOUT_MS);
 
@@ -8765,6 +8602,7 @@ describe("group_chat bus integration › task terminal boundary", () => {
 
     const messageFile = layout.conversationMessageFile(TEST_UID, cid);
     fs.mkdirSync(path.dirname(messageFile), { recursive: true });
+    fs.writeFileSync(messageFile, '{bad\n' + '{"id":"later","from":"user"}\n'.repeat(100001) + '{bad\n');
     await storage.appendJsonlAtomic(messageFile, {
       id: messageId,
       ts: new Date().toISOString(),
@@ -9380,6 +9218,44 @@ describe("group_chat bus integration › task terminal boundary", () => {
       actors: [],
     });
   });
+
+  it("requires a selection for a duplicate roster mention without defaulting or partially routing", async () => {
+    const cid = newCid();
+    const { resolveEnqueueRecipients } = await import("../../../../src/main/features/group_chat/enqueue-recipients");
+    const actors = ["aa", "bb"].map(id => ({ id, kind: "agent" as const, name: "复核", joined_at: "" }));
+    const input = { cid, text: "@复核 @commander", fromActorId: "user" };
+    for (const roster of [actors, [...actors].reverse()]) {
+      const members = { actors: roster, version: 1 as const };
+      await expect(resolveEnqueueRecipients(TEST_UID, input, members))
+        .rejects.toMatchObject({ code: "E_AMBIGUOUS_RECIPIENT" });
+      await expect(resolveEnqueueRecipients(TEST_UID, {
+        ...input, userRoute: { origin: "user_selection", agentId: "aa" },
+      }, members)).resolves.toMatchObject({ to: ["aa"] });
+    }
+  });
+
+  it("does not redispatch a completed turn buried beyond 100,000 rows or a tombstoned source", async () => {
+    const cid = newCid();
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const layout = await import("../../../../src/main/util/project-layout");
+    const input = { uid: TEST_UID, cid, recipientId: AGENT_ID, turnId: "past-turn",
+      messageId: "past-source", actionRequestId: "past-request" };
+    const file = layout.conversationMessageFile(TEST_UID, cid);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const source = { id: input.messageId, from: "user", to: [AGENT_ID], action_request_id: input.actionRequestId };
+    const end = { id: "past-answer", from: AGENT_ID, turn_id: input.turnId, turn_end: true };
+    for (const damaged of ['{bad\n', '{"turn_end":true,\n', '{"id":"past-source",\n']) {
+      fs.writeFileSync(file, JSON.stringify(source) + '\n' + damaged);
+      await expect(bus.recoverPersistedUserDispatch(input)).rejects.toThrow("invalid JSONL record");
+    }
+    fs.writeFileSync(file, '{"turn_end":true,\n' + JSON.stringify(source) + '\n');
+    await expect(bus.recoverPersistedUserDispatch(input)).rejects.toThrow("invalid JSONL record");
+    fs.writeFileSync(file, [end, source].map(row => JSON.stringify(row)).join("\n") + "\n" +
+      '{"id":"later","from":"user"}\n'.repeat(100001));
+    await expect(bus.recoverPersistedUserDispatch(input)).resolves.toMatchObject({ disposition: "already-completed" });
+    fs.appendFileSync(file, JSON.stringify({ ...source, deleted_at: "2026-01-01" }) + "\n");
+    await expect(bus.recoverPersistedUserDispatch(input)).rejects.toThrow("dispatch claim");
+  }, BUS_TEST_TIMEOUT_MS);
 
   it("recovers a persisted dispatch when the roster holds a member whose agent spec is gone", async () => {
     const cid = newCid();
@@ -10627,7 +10503,6 @@ describe("group_chat bus integration › Commander KSTAR dispatch narration", ()
 
     const [request] = await wakeService.listWakeRequests(TEST_UID, cid);
     expect(request).toMatchObject({ status: "pending", agent_id: AGENT_ID });
-    await confirmKstarWakeForTest(cid, request!.id);
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
       { type: "final", text: "HERMES-RESULT" },
     ]);
@@ -10656,7 +10531,6 @@ describe("group_chat bus integration › wake-gated dispatch continuation", () =
     const bus = await import("../../../../src/main/features/group_chat/bus");
     const wakeController = await import("../../../../src/main/features/p3394/wake-controller");
     const wakeService = await import("../../../../src/main/features/p3394/wake-service");
-    const lifecycle = await import("../../../../src/main/features/kstar/lifecycle-adapter");
 
     _setScript(state.buildGconvSessionId(cid), [
       {
@@ -10691,8 +10565,16 @@ describe("group_chat bus integration › wake-gated dispatch continuation", () =
       status: "pending",
       workflow_step_id: expect.stringMatching(/^wstep-/),
     });
-    await confirmKstarWakeForTest(cid, request!.id);
-    const lifecycleSnapshot = await lifecycle.readKstarTaskLifecycle(TEST_UID, cid);
+    const confirmationSnapshot = {
+      projection_id: "proj-wake-approved",
+      wake_request_id: request!.id,
+      projection_status: "confirmed" as const,
+      confirmed_at: new Date().toISOString(),
+      asset_ids: [],
+      asset_versions: {},
+      task_run_id: "task-wake-approved",
+      conversation_id: cid,
+    };
     const terminals: any[] = [];
     const unsubscribe = bus.subscribeTaskTerminals((event) => terminals.push(event));
 
@@ -10706,6 +10588,7 @@ describe("group_chat bus integration › wake-gated dispatch continuation", () =
     const approved = await wakeController.decideWakeRequest(TEST_UID, {
       requestId: request!.id,
       decision: "approve",
+      assetConfirmationSnapshot: confirmationSnapshot,
     });
     expect(approved).toMatchObject({ ok: true, dispatched: true });
     await waitForQuiescent(TEST_UID, cid);
@@ -10714,9 +10597,9 @@ describe("group_chat bus integration › wake-gated dispatch continuation", () =
     expect(terminals).toHaveLength(1);
     expect(terminals[0]).toMatchObject({
       status: "completed",
-      projection_id: lifecycleSnapshot.projection?.id,
+      projection_id: confirmationSnapshot.projection_id,
       wake_request_id: request!.id,
-      logical_run_id: lifecycleSnapshot.task?.id,
+      logical_run_id: confirmationSnapshot.task_run_id,
       execution_id: request!.id,
     });
     unsubscribe();
@@ -10763,7 +10646,6 @@ describe("group_chat bus integration › wake-gated dispatch continuation", () =
       status: "pending",
       workflow_step_id: expect.stringMatching(/^wstep-/),
     });
-    await confirmKstarWakeForTest(cid, request!.id);
 
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
       { type: "final", text: "HERMES-AUDIT-RESULT" },
@@ -11356,6 +11238,16 @@ describe("group_chat bus integration › coordinator access admission", () => {
     for (const name of ["dispatch_to", "hand_off_to", "run_worker"]) {
       const tool = _recordedToolDefinitions.find((candidate) => candidate.name === name);
       expect(tool).toBeTruthy();
+      if (name === "run_worker") {
+        expect(tool?.inputSchema.properties).toMatchObject({
+          depends_on: { type: "array", items: { type: "string" } },
+          required_capabilities: { type: "array", items: { type: "string" } },
+          access_mode: { type: "string", enum: ["read"] },
+        });
+        expect(tool?.description).toContain("access_mode: read");
+        expect(tool?.description).toContain("workflow step ids returned");
+        continue;
+      }
       expect(tool?.inputSchema.properties).toMatchObject({
         depends_on: { type: "array", items: { type: "string" } },
         required_capabilities: { type: "array", items: { type: "string" } },
@@ -12054,7 +11946,7 @@ describe("group_chat bus integration › transactional handoff finalization", ()
     return _recordedToolResults.find((result) => result.name === "hand_off_to");
   }
 
-  it("commits the recovered interactive fallback as the floor and waiting-ledger owner", async () => {
+  it("does not let a fallback inherit the originally requested responder role", async () => {
     const cid = newCid();
     const fallbackId = "a101a101a101";
     const fallbackName = "RecoveryGuide";
@@ -12078,18 +11970,13 @@ describe("group_chat bus integration › transactional handoff finalization", ()
     _setScript(state.buildGmemberSessionId(cid, fallbackId), [{ type: "final", text: "fallback delivered" }]);
 
     bus.subscribe(TEST_UID, cid, () => {});
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "deliver with recovery" });
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "接下来由Writer和我沟通" });
     await waitForQuiescent(TEST_UID, cid);
 
     const persisted = await state.readState(TEST_UID, cid);
-    expect(persisted.active_recipient).toBe(fallbackId);
-    expect(persisted.orchestration_ledger).toMatchObject({
-      status: "waiting_for_agent",
-      owner_agent_id: fallbackId,
-      owner_agent_name: fallbackName,
-      handoff_message: "recover final delivery",
-      resume_instruction: "Continue the original goal after the guide hands back.",
-    });
+    expect(persisted.active_recipient).toBeUndefined();
+    expect(persisted.orchestration_ledger).toBeUndefined();
+    expect((await readConversationMessages(cid)).some(row => row.from === fallbackId && row.text === "fallback delivered")).toBe(true);
     expect(handoffResult()?.endTurn).toBe(true);
     expect(handoffResult()?.isError).toBeUndefined();
   });
@@ -12145,7 +12032,7 @@ describe("group_chat bus integration › transactional handoff finalization", ()
     _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "durable reply" }]);
 
     bus.subscribe(TEST_UID, cid, () => {});
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "commit before terminal" });
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "接下来由Writer和我沟通" });
     await waitForQuiescent(TEST_UID, cid);
 
     expect(committedSnapshots).toHaveLength(1);
@@ -12207,11 +12094,12 @@ describe("group_chat bus integration › transactional handoff finalization", ()
     ).toHaveLength(0);
   });
 
-  it("restores Commander after successful final delivery by a noninteractive named Agent", async () => {
+  it.each([false, true])("finishes one-shot delivery without overriding a newer user selection (changed=%s)", async changed => {
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
-    (bus as any)._setBeforeVisibleDispatchForTest(async () => {
+    await state.setActiveRecipient(TEST_UID, cid, AGENT_ID);
+    if (changed) (bus as any)._setBeforeVisibleDispatchForTest(async () => {
       await state.setActiveRecipient(TEST_UID, cid, AGENT_ID);
     });
     _setScript(state.buildGconvSessionId(cid), [{
@@ -12231,7 +12119,7 @@ describe("group_chat bus integration › transactional handoff finalization", ()
     });
     await waitForQuiescent(TEST_UID, cid);
 
-    expect((await state.readState(TEST_UID, cid)).active_recipient).toBeUndefined();
+    expect((await state.readState(TEST_UID, cid)).active_recipient).toBe(changed ? AGENT_ID : undefined);
     expect(handoffResult()?.endTurn).toBe(true);
   });
 
@@ -12514,6 +12402,51 @@ describe("group_chat bus integration › handoff finalization races", () => {
     expect(resultForHandoff()?.endTurn).toBeUndefined();
     expect(terminalCalls).toBe(0);
   });
+
+  it("never queues a Commander resume after parent cancellation at enqueue", async () => {
+    const cid = newCid();
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    let terminalCalls = 0;
+    bus._setTerminalHandoffObserverForTest(() => { terminalCalls++; });
+    bus._setBeforeHandoffResumeEnqueueForTest(() => {
+      abortRaceProbe.parentController!.abort({ kind: "parent_abort" });
+    });
+    const sid = state.buildGconvSessionId(cid);
+    _setScript(sid, [
+      { type: "__call_tool_parent_abort_controlled__", name: "hand_off_to",
+        input: { to: AGENT_NAME, message: "noninteractive final", resume: "continue after final" } },
+      { type: "final", text: "Commander retained control" },
+    ]);
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "successful Agent result" }]);
+    bus.subscribe(TEST_UID, cid, () => {});
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "cancel before resume" });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(terminalCalls).toBe(0);
+    expect((await readConversationMessages(cid)).filter(row => row.text?.startsWith("Orchestration resume from @"))).toEqual([]);
+    await expectFailedFinalization(cid);
+  });
+
+  it.each(["请整理报告", "不要让 Writer 接管对话", "示例：接下来由Writer和我沟通", "接下来由其他助手和我沟通"])(
+    "keeps interactive delivery one-shot without a matching takeover request: %s", async text => {
+      const cid = newCid();
+      await makeInteractive();
+      const state = await import("../../../../src/main/features/group_chat/state");
+      const bus = await import("../../../../src/main/features/group_chat/bus");
+      const sid = state.buildGconvSessionId(cid);
+      _setScript(sid, [{ type: "__call_tool__", name: "hand_off_to",
+        input: { to: AGENT_NAME, message: "接下来由Writer和我沟通" } }]);
+      _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "已交付报告" }]);
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(resultForHandoff()?.endTurn).toBe(true);
+      expect((await state.readState(TEST_UID, cid)).active_recipient).toBeUndefined();
+      _setScript(sid, [{ type: "final", text: "项目进展正常" }]);
+      const next = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "查看项目进展" });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(next.to).toEqual(["commander"]);
+      expect((await readConversationMessages(cid)).filter(row => row.text === "已交付报告")).toHaveLength(1);
+    });
 
   it("rolls back an atomic commit and fails workflow when resume enqueue fails", async () => {
     const cid = newCid();
@@ -12907,5 +12840,140 @@ describe('A2 native foreground normal settlement', () => {
     expect(actual?.execution_ledger?.parentResults).toHaveLength(1);
     expect(actual?.actors.find(a => a.agent_id === AGENT_ID)?.produced?.messages).toBe(1);
     expect(_recordedCalls.filter(c => c.sid === state.buildGmemberSessionId(cid,AGENT_ID))).toHaveLength(1);
+  });
+});
+
+describe("Main BOT dispatch and handback", () => {
+  it("keeps group history separate and routes the next turn to its selected owner", async () => {
+    const bot = await import("../../../../src/main/features/main_bot");
+    const group = await import("../../../../src/main/features/group_chat");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const { conversation_id: cid } = await bot.createMainBotGroup(TEST_UID, "Writing", [AGENT_ID], "GROUP_PURPOSE", AGENT_ID);
+    cidsToDrop.add(cid);
+    expect(cid).not.toBe(bot.primaryMainBotConversationId());
+    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "GROUP_TITLE_FIXTURE" }]);
+    expect((await group.send({ userId: TEST_UID, cid, recipient_agent_id: "commander", recipient_origin: "user_selection", text: "Pick a title." })).ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    const sid = state.buildGmemberSessionId(cid, AGENT_ID);
+    _setScript(sid, [{ type: "final", text: "GROUP_DRAFT_FIXTURE" }]);
+    const receipt = await group.send({ userId: TEST_UID, cid, text: "Use that title." });
+    expect(receipt.ok, JSON.stringify(receipt)).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    const call = _recordedCalls.find(c => c.sid === sid);
+    expect(call?.message).toContain("GROUP_TITLE_FIXTURE");
+    expect(call?.message).toContain("GROUP_PURPOSE");
+    await bot.setMainBotGroupArchived(TEST_UID, cid, true);
+    expect((await group.send({ userId: TEST_UID, cid, text: "Try again" })).ok).toBe(false);
+  });
+
+  it("keeps a delegated group draft in the group without creating a private mirror", async () => {
+    const bot = await import("../../../../src/main/features/main_bot");
+    const group = await import("../../../../src/main/features/group_chat");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const { conversation_id: cid } = await bot.createMainBotGroup(TEST_UID, "Review", [AGENT_ID]);
+    cidsToDrop.add(cid);
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_ID, message: "要办成什么：写一篇作文。背景：群内写作。用户的要求：写作文。执行前确认：不用确认。", kstar: "skip" } },
+      { type: "final", text: "GROUP_FINAL" },
+    ]);
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "UNIQUE_GROUP_DRAFT" }]);
+    expect((await group.send({ userId: TEST_UID, cid, recipient_agent_id: "commander", recipient_origin: "user_selection", text: "Ask the writer for a draft." })).ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    const { conversationMessageFile } = await import("../../../../src/main/util/project-layout");
+    const rows = fs.readFileSync(conversationMessageFile(TEST_UID, cid), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(rows.some(r => r.from === AGENT_ID && r.text?.includes("UNIQUE_GROUP_DRAFT") && (r.delegation_result || r.to.includes("user")) && !r.dispatch)).toBe(true);
+    expect(rows.some(r => r.text === "GROUP_FINAL")).toBe(true);
+    const { readPersonalBotThreadPage } = await import("../../../../src/main/features/personal_bot_thread");
+    const page = await readPersonalBotThreadPage(TEST_UID, { assistantId: AGENT_ID, filter: { kind: "all-readable-spaces" } });
+    expect(JSON.stringify(page.items)).not.toContain("UNIQUE_GROUP_DRAFT");
+  });
+
+  it("dispatches a listed ID, records delegation status cards, mirrors the 4-section brief to the assistant timeline, and delivers final output", async () => {
+    const paths = await import("../../../../src/main/paths");
+    const privateSkill = path.join(paths.agentEvolvedSkillsDir(TEST_UID, AGENT_ID), 'draft-only');
+    fs.mkdirSync(privateSkill, { recursive: true });
+    fs.writeFileSync(path.join(privateSkill, 'SKILL.md'), '---\nname: draft-only\ndescription: Only for the delegated writer.\n---\nDraft.\n');
+    const mainBot = await import("../../../../src/main/features/main_bot");
+    const group = await import("../../../../src/main/features/group_chat");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const { readPersonalBotThreadPage } = await import("../../../../src/main/features/personal_bot_thread");
+    const { conversation_id: cid } = await mainBot.ensurePrimaryMainBotConversation(TEST_UID, "");
+    cidsToDrop.add(cid);
+    const brief = [
+      "要办成什么：写一篇爱国类记叙文《那面旗》，800字左右，完成后回传由我排成 Word。",
+      "背景：走具体人物小事路线，少喊口号。",
+      "用户的要求：题目由主BOT定，具体内容由助手写。",
+      "执行前确认：不用确认，直接写。",
+    ].join("\n\n");
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_NAME, message: brief, kstar: "skip" } },
+      { type: "__call_tool__", name: "dispatch_to", input: { to: AGENT_ID, message: brief, kstar: "skip" } },
+      { type: "final", text: "MAIN_BOT_FINAL_FIXTURE" },
+    ]);
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "MAIN_BOT_DRAFT_FIXTURE" }]);
+    const receipt = await group.send({ userId: TEST_UID, cid, recipient_agent_id: "commander",
+      recipient_origin: "user_selection", text: "Ask the writing assistant to make a draft and then finalize it." });
+    expect(receipt.ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    const worker = _recordedCalls.find(c => c.sid === state.buildGmemberSessionId(cid, AGENT_ID));
+    expect(worker?.actorId).toBe(AGENT_ID);
+    expect(worker?.actorSkills).toContain('draft-only');
+    expect(_recordedCalls.filter(c => c.sid === state.buildGconvSessionId(cid))
+      .every(c => !c.actorSkills?.includes('draft-only'))).toBe(true);
+    expect(_recordedToolResults[0]?.content).toContain("exact assistant ID");
+    expect(_recordedToolResults[1]?.content).toContain("MAIN_BOT_DRAFT_FIXTURE");
+    const { conversationMessageFile } = await import("../../../../src/main/util/project-layout");
+    const mainHistory = fs.readFileSync(conversationMessageFile(TEST_UID, cid), "utf8");
+    expect(mainHistory).toContain("MAIN_BOT_FINAL_FIXTURE");
+    expect(mainHistory).toContain("\"delegation_card\"");
+    expect(mainHistory).toContain("\"status\":\"running\"");
+    expect(mainHistory).toContain("\"status\":\"done\"");
+
+    // Verify the specialist's own personal timeline received the forwarded brief & its draft reply.
+    const threadPage = await readPersonalBotThreadPage(TEST_UID, {
+      assistantId: AGENT_ID,
+      filter: { kind: "all-readable-spaces" },
+    });
+    const texts = threadPage.items.map(item => String(item.message?.text || ""));
+    expect(texts.some(t => t.includes("要办成什么：写一篇爱国类记叙文《那面旗》"))).toBe(true);
+    expect(texts.some(t => t.includes("MAIN_BOT_DRAFT_FIXTURE"))).toBe(true);
+    for (const item of threadPage.items) {
+      if (item.origin.conversationId.startsWith("pbot-dg-")) {
+        cidsToDrop.add(item.origin.conversationId);
+        await waitForQuiescent(TEST_UID, item.origin.conversationId);
+      }
+    }
+  });
+
+  it("forwards a personal assistant's completed handback with reason into the primary Main BOT conversation", async () => {
+    const mainBot = await import("../../../../src/main/features/main_bot");
+    const { createConversation } = await import("../../../../src/main/features/chats");
+    const group = await import("../../../../src/main/features/group_chat");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const cid = newCid();
+    await createConversation(TEST_UID, { conversationId: cid, agentId: AGENT_ID,
+      personalBotAgentId: AGENT_ID, personalBotDefaultScope: true });
+    await state.setActiveRecipient(TEST_UID, cid, AGENT_ID);
+    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
+      { type: "final", text: "HAND_BACK_DRAFT_FIXTURE\n<handback reason=\"用户明确要求作文由我写、Word生成与交付归主BOT\" />" },
+    ]);
+    const receipt = await group.send({ userId: TEST_UID, cid, text: "Write a draft and hand it back to Main BOT." });
+    expect(receipt.ok).toBe(true);
+    await waitForQuiescent(TEST_UID, cid);
+    const sessions = await mainBot.listMainBotConversations(TEST_UID);
+    expect(sessions.length).toBeGreaterThanOrEqual(1);
+    const target = mainBot.primaryMainBotConversationId("");
+    expect(sessions.some(s => s.cid === target)).toBe(true);
+    cidsToDrop.add(target);
+    await waitForQuiescent(TEST_UID, target);
+    expect(_recordedCalls.some(call => call.sid === state.buildGconvSessionId(target)
+      && call.message.includes("HAND_BACK_DRAFT_FIXTURE"))).toBe(true);
+    const { conversationMessageFile } = await import("../../../../src/main/util/project-layout");
+    const sourceHistory = fs.readFileSync(conversationMessageFile(TEST_UID, cid), "utf8");
+    expect(sourceHistory).toContain("\"handback_note\"");
+    expect(sourceHistory).toContain("Word生成与交付归主BOT");
+    const history = fs.readFileSync(conversationMessageFile(TEST_UID, target), "utf8");
+    expect(history).toContain("forwarded_from");
+    expect(history).toContain("HAND_BACK_FINAL_FIXTURE");
   });
 });

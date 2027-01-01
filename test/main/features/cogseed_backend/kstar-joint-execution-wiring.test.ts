@@ -116,31 +116,6 @@ describe('joint-v1 host wiring', () => {
     } finally { start.mockRestore(); }
   });
 
-  it('hands a completed task to the production draft receiver under a separate source grant', async () => {
-    const { updateRecallCaptureSettings } = await import('../../../../src/main/features/recall/capture-settings');
-    await updateRecallCaptureSettings(USER, { kstarDraftsEnabled: true, kstarDraftDailyLimit: 20 });
-    const requestId = 'req-production-draft';
-    const runtime = {
-      async *run(_userId: string, input: any) {
-        yield { type: 'result', request_id: requestId, runtime_session_id: input.runtime_session_id, status: 'completed', text: 'Done.' };
-      }, async shutdown() {},
-    };
-    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
-    const controller = createCogSeedRuntimeController({ runtime, projectTaskEvent: vi.fn(async () => undefined) } as any);
-    controllers.push(controller);
-    const task = await controller.startCogSeedTask(USER, { requestId, task: 'Prepare a draft reference.', executionRoute: 'joint-v1' });
-    await controller.waitForTaskTurn(USER, task.taskId);
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
-    const day = new Date().toISOString().slice(0, 10);
-    const ledger = await readKstarJsonRecord(USER, 'formation-intake', `day-${day}`);
-    expect(ledger, 'production terminal hook must persist its draft and quota receipt').not.toBeNull();
-    expect((ledger?.drafts as any[])?.length).toBe(1);
-    expect((ledger?.drafts as any[])[0]).toMatchObject({ status: 'queued', writeLimit: 'draft_only',
-      referenceId: 'fref:inst-req-production-draft', receipt: { ownerId: USER } });
-    const { readCurrentAuthorization } = await import('../../../../src/main/features/kstar/authorization-adapter');
-    expect((await readCurrentAuthorization(USER, { source: 'kstar_formation' })).permanentWrite.allowed).toBe(false);
-  });
-
   it('ignores old stream forecasts and records actual tool observations', async () => {
     const runtime = runtimeFrom(jointEvents('req-joint-1'));
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
@@ -178,20 +153,7 @@ describe('joint-v1 host wiring', () => {
       expect(observations.summary.latestByAction['call-1']).toBeDefined();
     });
 
-    // P3 terminal hook: the durable formation reference exists, and no draft
-    // was started while the KSTAR source is still isolated (admission held).
-    const { formationRecordIdForInstance } = await import('../../../../src/main/features/kstar/formation-adapter');
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
-    await eventually(async () => {
-      const reference = await readKstarJsonRecord(
-        USER, 'formation-refs', formationRecordIdForInstance('inst-req-joint-1'),
-      );
-      expect(reference).not.toBeNull();
-      expect(reference).toMatchObject({ referenceId: 'fref:inst-req-joint-1', writeLimit: 'draft_only' });
-    });
-    await expect(readKstarJsonRecord(USER, 'formation-drafts', 'fdraft-inst-req-joint-1'))
-      .resolves.toBeNull();
-
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
     await controller.waitForTaskTurn(USER, task.taskId);
     await expect(readKstarJsonRecord(USER, 'forecasts', 'fcast-req-joint-1')).resolves.toBeNull();
     await expect(readKstarJsonRecord(USER, 'forecast-evaluations', 'feval-req-joint-1')).resolves.toBeNull();
@@ -241,7 +203,7 @@ describe('joint-v1 host wiring', () => {
     controllers.push(controller);
     const task = await controller.startCogSeedTask(USER, { requestId, task: 'Verify report', executionRoute: 'joint-v1', acceptance });
     await controller.waitForTaskTurn(USER, task.taskId);
-    const { listKstarJsonRecords } = await import('../../../../src/main/features/kstar/episode-store');
+    const { listKstarJsonRecords } = await import('../../../../src/main/features/kstar/record-store');
     const receipts = await listKstarJsonRecords(USER, 'action-snapshot-bindings');
     expect(receipts).toHaveLength(2);
     expect(receipts.flatMap(row => row.snapshotIds).sort()).toEqual(snapshots.sort());
@@ -298,7 +260,7 @@ describe('joint-v1 host wiring', () => {
       expect(await readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'failed',
         errorCode: failure === 'foreign-instance' ? 'kstar_execution_instance_unavailable' : 'kstar_acceptance_not_met' });
       if (failure !== 'write-failure') {
-        const { listKstarJsonRecords } = await import('../../../../src/main/features/kstar/episode-store');
+        const { listKstarJsonRecords } = await import('../../../../src/main/features/kstar/record-store');
         expect(await listKstarJsonRecords(USER, 'action-snapshot-bindings')).toEqual([]);
       } else {
         expect(fs.statSync(path.dirname(kstarRecordPath(USER, 'action-snapshot-bindings', 'placeholder'))).isFile()).toBe(true);

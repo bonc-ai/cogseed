@@ -353,10 +353,8 @@ export function createCreatorIpcHandlers(deps: CreatorIpcDependencies): {
   return { invokeHandlers };
 }
 
-const creatorAgentServiceModule = "../features/creator/creator-agent-service";
-
 const defaultRunAgent: CreatorAgentRunner = async (userId, input) => {
-  const service = (await import(creatorAgentServiceModule)) as {
+  const service = (await import("../features/creator/creator-agent-service")) as {
     runCreatorAgent?: CreatorAgentRunner;
   };
   if (!service.runCreatorAgent)

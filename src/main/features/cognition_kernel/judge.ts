@@ -84,8 +84,8 @@ function clip(value: unknown, max: number): string {
 export async function buildOntologyContext(uid: string): Promise<string> {
   try {
     const [{ loadOntologyTaxonomy }, { loadOntologyRules }] = await Promise.all([
-      import('../recall/ontology-taxonomy'),
-      import('../recall/ontology-rules'),
+      import('../cognition/ontology-taxonomy'),
+      import('../cognition/ontology-rules'),
     ]);
     const [taxonomy, rules] = await Promise.all([loadOntologyTaxonomy(uid), loadOntologyRules(uid)]);
     const lines: string[] = [];

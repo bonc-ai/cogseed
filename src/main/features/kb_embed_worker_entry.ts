@@ -21,6 +21,7 @@
  */
 
 import { createInterface } from 'node:readline';
+import path from 'node:path';
 
 import { installEmbedWorkerGuards, runEmbedWorkerMain } from './kb_embed_worker_guards';
 
@@ -48,10 +49,16 @@ async function initEmbedder(): Promise<void> {
   // 与主进程 kb_embed.ts 同口径：用 CJS 入口 require（fastembed 的 ESM
   // 入口在 tar@7 下会坏）。
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { FlagEmbedding, EmbeddingModel } = require('fastembed') as typeof import('fastembed');
+  const { FlagEmbedding, EmbeddingModel, Pooling } = require('fastembed') as typeof import('fastembed');
   embedder = await FlagEmbedding.init({
-    model: EmbeddingModel.BGESmallZH,
-    cacheDir: modelDir,
+    // Keep worker inference strictly offline. The packaged-resource contract
+    // uses the fastembed model id as its directory name, while fastembed's
+    // built-in cache lookup would derive a different Qdrant_* directory and
+    // attempt a network download on a fresh install.
+    model: EmbeddingModel.CUSTOM,
+    modelAbsoluteDirPath: path.join(modelDir, EmbeddingModel.BGESmallZH),
+    modelName: 'model_optimized.onnx',
+    pooling: Pooling.CLS,
     showDownloadProgress: false,
   });
 }

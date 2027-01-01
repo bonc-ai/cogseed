@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isAssetScopeAllowed } from '../../../../src/main/features/recall/scope-policy';
+import { isAssetScopeAllowed } from '../../../../src/main/features/cognition/scope-policy';
 
 describe('recall scope policy gate', () => {
   it('allows everything when no policy is present', () => {
@@ -91,7 +91,7 @@ describe('recall scope policy gate', () => {
 
 import {
   normalizeAbilityAssetScopePolicy,
-} from '../../../../src/main/features/recall/scope-policy';
+} from '../../../../src/main/features/cognition/scope-policy';
 
 describe('作用域白名单的三态', () => {
   it('缺失 = 没有限制', () => {
@@ -148,7 +148,7 @@ describe('作用域白名单的三态', () => {
   });
 });
 
-import { scopeIncludes } from '../../../../src/main/features/recall/scope-policy';
+import { scopeIncludes } from '../../../../src/main/features/cognition/scope-policy';
 
 describe('scopeIncludes general 通配（2026-08-17 KSTAR 收敛 spec P0）', () => {
   it('general scope 匹配任意 purpose——KSTAR purpose=review 不再排空 general 资产', () => {
@@ -169,7 +169,7 @@ describe('scopeIncludes general 通配（2026-08-17 KSTAR 收敛 spec P0）', ()
 
 describe('scope 受控词表与软归一（A 轨道 2026-09-13）', () => {
   it('词表五词精确识别（大小写不敏感）', async () => {
-    const { isRecallScopeTerm } = await import('../../../../src/main/features/recall/scope-policy');
+    const { isRecallScopeTerm } = await import('../../../../src/main/features/cognition/scope-policy');
     for (const term of ['general', 'report', 'code', 'review', 'product', 'Review', 'GENERAL']) {
       expect(isRecallScopeTerm(term)).toBe(true);
     }
@@ -179,7 +179,7 @@ describe('scope 受控词表与软归一（A 轨道 2026-09-13）', () => {
   });
 
   it('明确的全局语义归一为 general；词表词幂等返回；归不了的返回 null 保留原文', async () => {
-    const { normalizeAssetScopeValue } = await import('../../../../src/main/features/recall/scope-policy');
+    const { normalizeAssetScopeValue } = await import('../../../../src/main/features/cognition/scope-policy');
     // 实机存量两条病灶原文（proj-a3ae7e6a3646 omittedRefs=scope_mismatch）
     expect(normalizeAssetScopeValue('用户全局画像')).toBe('general');
     expect(normalizeAssetScopeValue('该用户的身份与沟通定位（跨会话稳定）')).toBe('general');
@@ -200,7 +200,7 @@ describe('scope 受控词表与软归一（A 轨道 2026-09-13）', () => {
 
 describe('原型任务范围的自由文本写入', () => {
   it('保留描述范围，只对明确的常用别名归一，禁止隐式扩展为全局', async () => {
-    const { resolveScopeForAsset, scopeIncludes } = await import('../../../../src/main/features/recall/scope-policy');
+    const { resolveScopeForAsset, scopeIncludes } = await import('../../../../src/main/features/cognition/scope-policy');
     const scope = '项目周报、风险核对与后续行动安排';
     expect(resolveScopeForAsset(scope)).toBe(scope);
     expect(resolveScopeForAsset('')).toBe('unspecified');

@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "docs",
+      "paths": ["**/*.md", "docs/**"],
+      "exclude": ["src/main/prompts/**", "docs/local-gate-baseline.json"],
+      "checks": ["readme:check"],
+      "zeroTestsOK": true,
+      "noTestReason": "仅文档改动：文档链接检查已运行，无需 Vitest 测试"
+    },
+    {
+      "id": "version-metadata",
+      "paths": ["package.json", "package-lock.json", "sbom.cdx.json", "publiccode.yml", "CHANGELOG.md"],
+      "checks": ["eduseed", "sbom:check", "reuse:check"],
+      "tests": ["test/scripts/release-version-consistency.test.ts"]
+    },
+    {
+      "id": "gate-scripts",
+      "paths": ["scripts/local-gate.cjs", "scripts/gate-impact.json", "scripts/gate-windows.mjs", ".githooks/pre-push", "scripts/install-git-hooks.mjs"],
+      "tests": ["test/private/local-gate.test.ts", "test/private/gate-windows.test.ts"]
+    },
+    {
+      "id": "workflows",
+      "paths": [".github/workflows/**"],
+      "checks": ["contracts"],
+      "tests": ["test/private/release-workflow-contract.test.ts"]
+    },
+    {
+      "id": "opensource-policy",
+      "paths": ["scripts/opensource/**"],
+      "checks": ["contracts"],
+      "zeroTestsOK": true,
+      "noTestReason": "opensource 契约测试（node --test）已运行"
+    },
+    {
+      "id": "p3394-gateway",
+      "paths": ["p3394-gateway/**"],
+      "checks": ["gateway-smoke"],
+      "directImporters": true,
+      "zeroTestsOK": true,
+      "noTestReason": "p3394 gateway smoke 已运行"
+    },
+    {
+      "id": "renderer-kb-page",
+      "paths": [
+        "src/renderer-next/src/components/KnowledgeRecycle.tsx",
+        "src/renderer-next/src/components/KnowledgeBatchBar.tsx",
+        "src/renderer-next/src/components/KnowledgeBaseDirectory.tsx",
+        "src/renderer-next/src/components/KnowledgeBasePage.tsx",
+        "src/renderer-next/src/components/knowledgeFeatureFlags.ts",
+        "src/renderer-next/src/components/knowledge-base.css",
+        "test/renderer/fixtures/react-kb.cjs"
+      ],
+      "tests": ["test/renderer/react-kb.test.ts", "test/renderer/kb-discover.test.ts", "test/renderer/kb-workbench-shell.test.ts"]
+    },
+    {
+      "id": "renderer-connections-catalog",
+      "paths": [
+        "src/renderer-next/src/components/ConnectionsCatalog.tsx",
+        "src/renderer-next/src/components/connections-subviews.css",
+        "test/renderer/fixtures/react-marketplace-catalog.cjs",
+        "test/renderer/fixtures/react-connections-toggle.cjs"
+      ],
+      "tests": [
+        "test/renderer/react-marketplace-catalog.test.ts",
+        "test/renderer/react-connections-toggle.test.ts"
+      ]
+    },
+    {
+      "id": "renderer-run-center",
+      "paths": [
+        "src/renderer-next/src/components/RunCenter*",
+        "src/renderer-next/src/components/runCenterCleanup.ts",
+        "src/renderer-next/src/api/runCenter.ts",
+        "test/renderer/fixtures/react-run-center.cjs"
+      ],
+      "tests": [
+        "test/renderer/react-run-center.test.ts",
+        "test/renderer/run-center-cleanup.test.ts",
+        "test/renderer/run-center-locales.test.ts",
+        "test/renderer/run-center-watch.test.ts"
+      ]
+    },
+    {
+      "id": "renderer-legacy-desktop-fixtures",
+      "paths": [
+        "test/renderer/fixtures/react-kstar.cjs",
+        "test/renderer/fixtures/react-bot-thread.cjs",
+        "test/renderer/fixtures/react-workspace-parity.cjs"
+      ],
+      "tests": [
+        "test/renderer/react-kstar.test.ts",
+        "test/renderer/react-bot-thread.test.ts",
+        "test/renderer/react-workspace-parity.test.ts"
+      ]
+    },
+    {
+      "id": "renderer-settings-controls",
+      "paths": [
+        "src/renderer-next/src/components/BotSettings.tsx",
+        "src/renderer-next/src/components/BotSettingsConfiguration.tsx",
+        "src/renderer-next/src/components/BotSettingsPanels.tsx",
+        "src/renderer-next/src/components/DesktopSettingsControls.tsx",
+        "src/renderer-next/src/components/SecuritySettings.tsx",
+        "src/renderer-next/src/components/SharedFormControls.tsx",
+        "src/renderer-next/src/components/bot-settings.css",
+        "test/renderer/fixtures/react-settings-parity.cjs"
+      ],
+      "tests": [
+        "test/renderer/react-settings-parity.test.ts",
+        "test/renderer/react-desktop-shell.test.ts",
+        "test/renderer/react-contacts.test.ts"
+      ]
+    },
+    {
+      "id": "renderer-next",
+      "paths": ["src/renderer-next/**"],
+      "checks": ["renderer-build", "tokens:check", "class-names:check"],
+      "directImporters": true,
+      "zeroTestsOK": true,
+      "noTestReason": "renderer-next 构建、tokens 与 class-names 检查已运行"
+    },
+    {
+      "id": "renderer-next-deps",
+      "paths": ["src/renderer-next/package.json", "src/renderer-next/package-lock.json"],
+      "checks": ["sbom:check", "renderer-build"],
+      "zeroTestsOK": true,
+      "noTestReason": "renderer-next 依赖清单只触发构建与 SBOM 检查"
+    },
+    {
+      "id": "renderer-legacy",
+      "paths": ["src/renderer/**"],
+      "checks": ["tokens:check", "class-names:check"],
+      "directImporters": true,
+      "zeroTestsOK": true,
+      "noTestReason": "renderer tokens 与 class-names 检查已运行"
+    },
+    {
+      "id": "builtin",
+      "paths": ["resources/builtin/**", "resources/builtin-packages/**"],
+      "checks": ["builtin:manifest:check", "template-refs:manifest:check", "plugin:validate", "resources"],
+      "directImporters": true,
+      "zeroTestsOK": true,
+      "noTestReason": "内置清单、模板引用、插件校验与 resources 测试已运行"
+    },
+    {
+      "id": "resources-guardrail",
+      "paths": ["resources/guardrail/**"],
+      "checks": ["security:pin:check", "resources"],
+      "zeroTestsOK": true,
+      "noTestReason": "guardrail pin 与 resources 测试已运行"
+    },
+    {
+      "id": "resources-general",
+      "paths": ["resources/**"],
+      "checks": ["resources"],
+      "zeroTestsOK": true,
+      "noTestReason": "resources Python 测试已运行"
+    },
+    {
+      "id": "community",
+      "paths": ["community/**"],
+      "checks": ["community:skills:check"],
+      "zeroTestsOK": true,
+      "noTestReason": "community skills 检查已运行"
+    },
+    {
+      "id": "renderer-locales",
+      "paths": ["src/renderer/locales/**"],
+      "tests": [
+        "test/renderer/kb-i18n-keys.test.ts",
+        "test/renderer/react-locale-coverage.test.ts"
+      ]
+    },
+    {
+      "id": "ipc-registry",
+      "paths": ["src/main/ipc/**"],
+      "tests": ["test/static/ipc-channel-guard.test.ts"]
+    },
+    {
+      "id": "prompts",
+      "paths": ["src/main/prompts/**"],
+      "tests": [
+        "test/main/prompts/contract.test.ts",
+        "test/main/prompts/extraction-prompt-rules.test.ts",
+        "test/main/prompts/loader.test.ts",
+        "test/main/prompts/space-builder-prompt.test.ts"
+      ],
+      "directImporters": true
+    },
+    {
+      "id": "path-sandbox-hub",
+      "paths": ["src/main/util/path-sandbox.ts"],
+      "tests": [
+        "test/main/features/cogseed_backend/host-tool-router.test.ts",
+        "test/main/features/cogseed_backend/office-result-authorization.test.ts",
+        "test/main/util/path-sandbox.test.ts"
+      ]
+    },
+    {
+      "id": "runtime-process-hubs",
+      "paths": [
+        "src/main/util/process-lifecycle.ts",
+        "src/main/util/process-tree.ts",
+        "src/main/features/cogseed_runtime/kernel/tools/shell-tools.ts",
+        "src/main/features/cogseed_runtime/kernel/tools/skill-tools.ts"
+      ],
+      "tests": [
+        "test/main/features/cogseed_runtime/kernel/process-root-tools.test.ts",
+        "test/main/features/cogseed_backend/office-result-authorization.test.ts",
+        "test/main/util/process-root-repairs.test.ts",
+        "test/main/util/source-evidence-seams.test.ts",
+        "test/main/features/cogseed_runtime/kernel/os-sandbox.test.ts"
+      ]
+    },
+    {
+      "id": "bin-run-skill",
+      "paths": ["bin/run-skill.cjs"],
+      "tests": [
+        "test/main/util/run-skill.test.ts",
+        "test/main/util/run-skill-packages.test.ts",
+        "test/main/features/skill_evolution/eval-runner.test.ts",
+        "test/main/features/skill_evolution/script-kstar-evolution.test.ts",
+        "test/main/features/cogseed_runtime/kernel/tool-runtime.test.ts"
+      ]
+    },
+    {
+      "id": "source-default",
+      "paths": ["src/**"],
+      "directImporters": true
+    },
+    {
+      "id": "scripts-default",
+      "paths": ["scripts/**"],
+      "directImporters": true
+    },
+    {
+      "id": "test-default",
+      "paths": ["test/**", "src/core-agent/test/**"],
+      "directImporters": true
+    }
+  ]
+}

@@ -13,19 +13,8 @@
 import type { GroupMessage } from './visibility';
 import { COMMANDER_ID } from './state';
 
-/**
- * 顺序意图的确定性检测（设计 §4.4）：保守命中——宁可漏判也不误判，因为误判会把
- * 合法的并行任务判成"必须串行"。命中即写入 run 快照，供主机侧校验与范围块使用。
- */
-const SEQUENTIAL_INTENT_RE = /先[^。；\n]{0,40}(再|然后|之后|而后)|(然后|之后|随后)[^。；\n]{0,40}(再|最后)|第一步|第二步|第三步|依次|逐个|按顺序|前一步|上一步|先[^。；\n]{0,30}后[^。；\n]{0,20}(再|验证|汇总|执行|处理)/;
-const SEQUENTIAL_NEGATION_RE = /先(不|别|无需|不用)/;
-
-export function detectSequentialIntent(text: string): boolean {
-  const t = String(text || '').trim();
-  if (!t) return false;
-  if (SEQUENTIAL_NEGATION_RE.test(t)) return false;
-  return SEQUENTIAL_INTENT_RE.test(t);
-}
+// 顺序意图检测与共享依赖规划同一份实现（dependency-plan 保持零依赖的纯模块）。
+export { detectSequentialIntent } from './dependency-plan';
 
 /** 模板里的运行期占位符（与 member_scope.md 的 Runtime injection 段一致）。 */
 export const MEMBER_SCOPE_TEMPLATE = 'member_scope';

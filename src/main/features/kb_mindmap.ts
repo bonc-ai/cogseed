@@ -1,3 +1,4 @@
+import { MINDMAP_ARCHIVE_MAX_NODES, mindmapSvg, mindmapMarkdown } from '../../shared/mindmap-view';
 /**
  * KB multi-level mind map (知识库多级脑图，本地化 notebooklm mind-map 协议).
  *
@@ -14,7 +15,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createLogger } from '../logger';
 import { maskId } from '../util/log-redact';
-import { WS_ROOT } from '../paths';
+import { userLocalRoot } from '../paths';
 import { collectReadyDocs } from './kb_summary';
 
 const log = createLogger('kb-mindmap');
@@ -85,52 +86,133 @@ export interface KbMindDeps {
   }) => Promise<{ ok: boolean; text: string; error: string }>;
 }
 
-/** 保存的脑图：库 key → 根节点 + 保存时间（用户数据目录 JSON）。 */
+/** 保存的脑图：作用域 key → 根节点 + 保存时间（用户 local 数据 JSON）。 */
 export interface SavedMind {
   root: KbMindNode;
   savedAt: number;
 }
 
-const MIND_STORE_FILE = path.join(WS_ROOT, 'kb-mindmaps.json');
+const MIND_STORE_MAX = CACHE_MAX;
+const MIND_KEY_MAX = 512;
+const MIND_LABEL_MAX = 1_000;
+const MIND_TREE_JSON_MAX = 2 * 1024 * 1024;
+const SAFE_SPACE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const SAFE_KEY_PATH = /^[^\u0000-\u001f]{1,500}$/;
 
-function readStore(): Record<string, SavedMind> {
-  try { return JSON.parse(fs.readFileSync(MIND_STORE_FILE, 'utf8')); } catch { return {}; }
+const mindStoreFile = (userId: string) => path.join(userLocalRoot(userId), 'kb-mindmaps.json');
+
+function readStore(userId: string): Record<string, SavedMind> {
+  try {
+    const store = JSON.parse(fs.readFileSync(mindStoreFile(userId), 'utf8'));
+    if (!store || typeof store !== 'object' || Array.isArray(store)) return {};
+    return Object.fromEntries(Object.entries(store as Record<string, unknown>)
+      .flatMap(([key, value]): Array<[string, SavedMind]> => {
+        if (!isValidMindKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) return [];
+        const item = value as SavedMind;
+        return typeof item.savedAt === 'number' && isMindNode(item.root) ? [[key, item]] : [];
+      })
+      .slice(0, MIND_STORE_MAX));
+  } catch { return {}; }
 }
-function writeStore(store: Record<string, SavedMind>): void {
-  try { fs.mkdirSync(path.dirname(MIND_STORE_FILE), { recursive: true }); } catch { /* ignore */ }
-  fs.writeFileSync(MIND_STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
+function writeStore(userId: string, store: Record<string, SavedMind>): void {
+  const file = mindStoreFile(userId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const rows = Object.entries(store)
+    .sort(([, left], [, right]) => right.savedAt - left.savedAt)
+    .slice(0, MIND_STORE_MAX);
+  const payload = JSON.stringify(Object.fromEntries(rows), null, 2);
+  if (payload.length > MIND_TREE_JSON_MAX * 4) throw new Error('mind map store too large');
+  fs.writeFileSync(file, payload, 'utf8');
 }
 
-/** 库 key：space:xxx / dir:xxx / doc:xxx（文档级脑图）。 */
-export function mindKey(spaceId?: string | null, dir?: string | null, doc?: string | null): string {
-  if (doc) return `doc:${doc}`;
-  return spaceId ? `space:${spaceId}` : `dir:${dir || 'global'}`;
+/** 作用域 key：`personal|doc:path` / `workspace:spaceId|doc:path`。分隔符固定两层，防止跨库歧义。 */
+export function mindKey(
+  scope?: { kind?: string; spaceId?: string | null } | null,
+  dir?: string | null,
+  doc?: string | null,
+): string {
+  const kind = scope?.kind === 'workspace' ? 'workspace' : 'personal';
+  if (kind === 'workspace') {
+    const spaceId = typeof scope?.spaceId === 'string' ? scope.spaceId : '';
+    if (!SAFE_SPACE_ID.test(spaceId)) throw new Error('invalid mind map space id');
+    return `workspace:${spaceId}|${targetKey(dir, doc)}`;
+  }
+  return `personal|${targetKey(dir, doc)}`;
 }
 
-export function saveMindmap(key: string, root: KbMindNode): void {
-  const store = readStore();
+function targetKey(dir?: string | null, doc?: string | null): string {
+  const value = doc || dir || 'root';
+  if (!SAFE_KEY_PATH.test(value)) throw new Error('invalid mind map key');
+  return doc ? `doc:${value}` : `dir:${value}`;
+}
+
+export function isValidMindKey(key: string): boolean {
+  if (typeof key !== 'string' || !key || key.length > MIND_KEY_MAX || key.includes('\0')) return false;
+  if (key.startsWith('personal|')) return validTargetKey(key.slice('personal|'.length));
+  if (key.startsWith('external|')) return validTargetKey(key.slice('external|'.length));
+  if (!key.startsWith('workspace:')) return false;
+  const separator = key.indexOf('|');
+  if (separator < 0) return false;
+  return SAFE_SPACE_ID.test(key.slice('workspace:'.length, separator))
+    && validTargetKey(key.slice(separator + 1));
+}
+
+function validTargetKey(value: string): boolean {
+  if (value === 'root') return true;
+  const type = value.startsWith('doc:') ? 'doc' : value.startsWith('dir:') ? 'dir' : null;
+  if (!type) return false;
+  return SAFE_KEY_PATH.test(value.slice(type.length + 1));
+}
+
+function isMindNode(value: unknown, depth = 0, counter = { count: 0 }): boolean {
+  if (depth > 8 || !value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const node = value as Record<string, unknown>;
+  if (typeof node.label !== 'string' || !node.label || node.label.length > MIND_LABEL_MAX) return false;
+  if (node.source !== undefined && (typeof node.source !== 'string' || node.source.length > MIND_LABEL_MAX)) return false;
+  if (!Array.isArray(node.children)) return false;
+  counter.count += 1;
+  if (counter.count > MINDMAP_ARCHIVE_MAX_NODES) return false;
+  return node.children.every(child => isMindNode(child, depth + 1, counter));
+}
+
+export function mindmapExportData(input: {root: unknown; layout: unknown; format: unknown; png?: unknown}) {
+  const {root, layout, format, png} = input;
+  if (!isMindNode(root) || (layout !== 'mind' && layout !== 'org')) throw new Error('invalid mind map');
+  if (format === 'svg') return { extension: 'svg', bytes: Buffer.from(mindmapSvg(root as KbMindNode, layout)) };
+  if (format === 'markdown') return { extension: 'md', bytes: Buffer.from(mindmapMarkdown(root as KbMindNode)) };
+  if (format === 'png' && png instanceof Uint8Array && png.byteLength <= 32 * 1024 * 1024
+    && Buffer.from(png.subarray(0,8)).toString('hex') === '89504e470d0a1a0a') {
+    return { extension: 'png', bytes: Buffer.from(png) };
+  }
+  throw new Error('invalid export format');
+}
+
+export function saveMindmap(userId: string, key: string, root: KbMindNode): void {
+  if (!isValidMindKey(key) || !isMindNode(root)) throw new Error('invalid mind map');
+  const store = readStore(userId);
   store[key] = { root, savedAt: Date.now() };
-  writeStore(store);
+  writeStore(userId, store);
 }
 
-export function listMindmaps(): Array<{ key: string; savedAt: number }> {
-  const store = readStore();
-  return Object.keys(store)
-    .map((k) => ({ key: k, savedAt: store[k].savedAt }))
+export function listMindmaps(userId: string): Array<{ key: string; savedAt: number }> {
+  return Object.entries(readStore(userId))
+    .map(([key, item]) => ({ key, savedAt: item.savedAt }))
     .sort((a, b) => b.savedAt - a.savedAt);
 }
 
-export function loadMindmap(key: string): KbMindNode | null {
-  const hit = readStore()[key];
-  return hit && hit.root ? hit.root : null;
+export function loadMindmap(userId: string, key: string): KbMindNode | null {
+  if (!isValidMindKey(key)) return null;
+  const hit = readStore(userId)[key];
+  return hit && isMindNode(hit.root) ? hit.root : null;
 }
 
 /** 删除一条存档（key 不存在返回 false）。会话历史删除时用于清理其脑图快照。 */
-export function deleteMindmap(key: string): boolean {
-  const store = readStore();
+export function deleteMindmap(userId: string, key: string): boolean {
+  if (!isValidMindKey(key)) return false;
+  const store = readStore(userId);
   if (!(key in store)) return false;
   delete store[key];
-  writeStore(store);
+  writeStore(userId, store);
   return true;
 }
 
@@ -140,7 +222,7 @@ const MIND_SYSTEM_PROMPT = `你是知识库结构整理助手。根据提供的�
 1. **必须有中心根主题**（root.label）：用一句话概括整个知识库/材料的主题，所有分支从根向外放射，严禁串成单链；
 2. **必须覆盖材料的全部内容，不得只整理开头**：要点里出现的每一个一级章节/主题，都要成为一级分支，一个都不能漏、不能合并（例如要点里有「一、二、三…」或若干并列主题时，一级分支就要对应它们）；
 3. 一级分支通常 **2–8 个**，按材料中实际存在的主题组织；短文档允许更少的分支；
-4. 材料细节充分时展开到 **3–4 层**，最多 120 个节点。材料不足时保持简洁，叶子节点使用 "children":[]；
+4. 材料细节充分时展开到 **3–4 层**，最多 ${MINDMAP_ARCHIVE_MAX_NODES} 个节点。材料不足时保持简洁，叶子节点使用 "children":[]；
 5. 节点 label 用**能独立看懂的中文短语**（建议 6–24 字，允许完整短语，但不要写成整段话）；完整的标题、文件路径、来源文档等信息放到该节点的 **source** 字段；
 6. 数字、指标、专业名词（如 2 万家企业、Skills、Ontology、MaaS、KSTAR）要保留在对应节点的 label 里，不要丢掉；
 7. 只输出一个合法 JSON 对象。键及字符串用双引号，末项后不能有逗号，不添加代码围栏或说明。`;

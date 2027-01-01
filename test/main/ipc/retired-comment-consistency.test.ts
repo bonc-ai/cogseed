@@ -52,13 +52,8 @@ describe('退役注释与代码事实一致', () => {
     expect(fs.existsSync(path.join(root, 'src/main/features/cognition/dashboard.ts'))).toBe(false);
   });
 
-  it('被声明保留的确实还在：listCognitionCandidates 定义仍在（仅测试直测的保留登记）', () => {
-    // skill-summary 与 assets-adapter 的运行时消费已删除，说明应为「运行时零消费、
-    // 仅测试直测」。这里钉住：定义仍在（cognition.test.ts 直测其读取映射
-    // 与排序），且 cognition 目录内对它的引用只出现在定义文件自身——
-    // 若将来出现新消费点，注释账本必须同步改写。
-    const hits = grepLines(path.join(root, 'src/main/features/cognition'), 'listCognitionCandidates');
-    expect(hits.length).toBeGreaterThan(0);
-    expect(hits.every((line) => line.startsWith('src/main/features/cognition/candidates-adapter.ts:'))).toBe(true);
+  it('candidates-adapter 已随单一 CognitionProposal 审批队列彻底退场', () => {
+    expect(fs.existsSync(path.join(root, 'src/main/features/cognition/candidates-adapter.ts'))).toBe(false);
+    expect(grepLines(path.join(root, 'src'), 'listCognitionCandidates')).toEqual([]);
   });
 });

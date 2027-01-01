@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 afterEach(() => vi.restoreAllMocks());
 
 it('FK-13 allows only one concurrent activation against the same predecessor', async () => {
-  const records = await import('../../../../src/main/features/kstar/episode-store');
+  const records = await import('../../../../src/main/features/kstar/record-store');
   const { startOrdinaryInstance } = await import('../../../../src/main/features/kstar/execution-instance-service');
   const { activateExecutionInstance } = await import('../../../../src/main/features/kstar/execution-instance-store');
   const user = 'delivery-cas';

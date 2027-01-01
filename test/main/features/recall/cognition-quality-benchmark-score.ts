@@ -1,4 +1,4 @@
-import { cognitionMessageSourceId } from '../../../../src/main/features/recall/source-identity';
+import { cognitionMessageSourceId } from '../../../../src/main/features/cognition/source-identity';
 import { FORMATION_CASES, type FormationQualityCase } from './cognition-quality-benchmark-fixture';
 
 /** Fixed semantic labels stay unchanged. A forbidden field is a prohibition,

@@ -3,7 +3,7 @@
  *  for privacy and runtime admission; embedding scores only reorder and recover
  *  paraphrases that lexical token matching misses. */
 
-import { cosineScore, embedForDedup } from '../../recall/similarity';
+import { cosineScore, embedForDedup } from '../../cognition/similarity';
 import { normalized } from '../graph/lightrag-mapper';
 
 export interface KstarSemanticCandidate {

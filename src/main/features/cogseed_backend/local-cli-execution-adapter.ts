@@ -92,6 +92,18 @@ async function resolveWorkingDirForAgent(input: Pick<CogSeedLocalCliExecutionInp
   const chats = await import('../chats');
   const conversation = await chats.getConversation(input.userId, input.conversationId);
   const projectId = conversation?.project_id || undefined;
+  if (conversation?.personal_bot_agent_id) {
+    const { getAgentRuntimeSpecForUser } = await import('../agents');
+    const agent = await getAgentRuntimeSpecForUser(input.userId, input.agentId);
+    if (agent?.runtime?.kind === 'p3394-gateway' && agent.runtime.cli === 'codex') {
+      // Wake and interactive Codex share the conversation's authorized cwd.
+      const { resolveTurnWorkspace } = await import('../group_chat/conv_workspace');
+      const scoped = await resolveTurnWorkspace(input.userId, input.conversationId);
+      if (scoped.conversation?.personal_bot_agent_id !== conversation.personal_bot_agent_id
+        || scoped.conversation.space_id !== conversation.space_id) throw new Error('p3394_workspace_scope_changed');
+      return scoped.workingDir;
+    }
+  }
   // 空间会话：cwd 进空间工作区（spaces/<sid>/workspace/<slug>），与内置
   // 智能体 / group_chat CLI 分支一致 —— 保证空间隔离 + 空间产物扫描
   // 能收到 CLI 产出。agent 详情页显式自定义目录仍优先。
@@ -322,7 +334,9 @@ async function* runViaP3394Gateway(
       uid: input.userId,
       cid: input.conversationId,
       agent: { agent_id: input.agentId, name: input.agentName || input.localCli.agentName || input.agentId },
-      ...(input.executionId ? { executionId: input.executionId } : {}),
+      // Local CLI Runtime tasks use the task as the turn. The execution id
+      // distinguishes attempts of that turn in the durable outbound binding.
+      ...(input.executionId ? { executionId: input.executionId, turnId: input.taskId, observedTaskId: input.taskId } : {}),
       cli: input.localCli.cli,
       prompt,
       ...(input.workingDir ? { workingDir: input.workingDir } : {}),

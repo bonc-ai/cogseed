@@ -15,7 +15,6 @@ vi.mock('../../../../../src/main/features/connectors/tools-adapter', () => ({ re
 vi.mock('../../../../../src/main/features/connectors/manager', () => ({ listInstances: () => [{ id: 'desktop' }] }));
 vi.mock('../../../../../src/main/features/connectors/catalog', () => ({ findCatalogEntry: () => undefined }));
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/metrics-store', () => ({ appendRuntimeRoundMetric: async () => {}, appendRuntimeToolMetric: async () => {} }));
-vi.mock('../../../../../src/main/features/kstar/step-comparison', () => ({ appendStepComparison: async () => {} }));
 let root: string;
 const uid = 'b2-fixture', sid = 'mruntime-b2';
 const request = (id: string): RuntimeKernelRequest => ({ userId: uid, runtimeSessionId: sid, requestId: `req-${id}`, task: `Continue ${id}`, context: [], attachments: [], readOnlyRoots: [], writableRoots: [], toolPolicy: DEFAULT_RUNTIME_TOOL_POLICY, capabilities: [], allowedSkillIds: [], skillVersionPins: [], executionKind: 'cogseed-native' });

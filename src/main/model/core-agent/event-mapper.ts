@@ -76,6 +76,9 @@ function modelFailureDetails(
     return { failureKind: 'runtime', failureCode: 'tool_execution_unknown', failurePhase: 'tool' };
   }
   const code = String(error.code || '').trim().toUpperCase();
+  if (code === 'WORK_PHASE_TEXT_LIMIT') {
+    return { failureKind: 'runtime', failureCode: 'work_phase_text_limit', failurePhase: 'model_text' };
+  }
   let failureCode = 'provider_error';
   let failurePhase: NonNullable<StreamEvent['failurePhase']> = hasVisibleText ? 'model_text' : 'provider_wait';
 
@@ -186,6 +189,9 @@ function localizeKnownRunnerText(text: string): string {
   if (trimmed === 'Run aborted') return t('model.run_aborted');
   if (trimmed === 'Max retries exceeded') return t('model.max_retries_exceeded');
   if (trimmed === 'empty response') return t('model.empty_response');
+  if (/^Task incomplete:\s*repeated work-phase text overruns before finish\b/i.test(trimmed)) {
+    return t('cogseed.runtime_failed');
+  }
   return text;
 }
 
@@ -350,22 +356,7 @@ export async function* mapCoreAgentEvents(
   let turnStarted = finalText.length > 0;
   let pendingSeparator = false;
 
-  // 思考流聚合缓冲（真机踩坑 2026-09-08 19:50）：逐 token 发 progress 会让
-  // 单回合 299 条思考洪泛，挤占 process 数组 300 条上限——工具 chatItem
-  // 被顶掉，历史面板只剩思考、写文件等工具记录全部丢失。聚合节流：
-  // 攒满 160 字符或思考结束（thinking_end/text 首达/工具开始）时整段
-  // 冲刷；渲染层思考行本来就按"最近未收行"续写，分段到达展示无差别。
-  let thinkBuf = '';
-  let thinkBufChars = 0;
-  const flushThink = function* (): Generator<StreamEvent> {
-    if (!thinkBuf) return;
-    const chunk = thinkBuf;
-    thinkBuf = '';
-    thinkBufChars = 0;
-    // origin:'thinking' 标记（PR209 评审 M9）：bus 旧格式 processItems
-    // 据此把同段思考续写到上一条，不逐条 append。
-    yield { type: 'progress', text: chunk, origin: 'thinking' };
-  };
+  const { append, flushThink } = createThinkingBuffer();
 
   for await (const ev of events) {
     // 思考结束边界：任何非 thinking 事件到达都先冲刷缓冲（保序：思考段
@@ -379,11 +370,7 @@ export async function* mapCoreAgentEvents(
         // thinking_delta 此前全链路（provider/runner/mapper）无转发被丢弃。
         // 转为 progress 事件（聚合节流后），渲染层思考行滚动展示，投影器
         // 落 reasoning 条目持久化，与工具调用平级交错。
-        const piece = ev.delta || '';
-        if (!piece) break;
-        thinkBuf += piece;
-        thinkBufChars += piece.length;
-        if (thinkBufChars >= 160) yield* flushThink();
+        yield* append(ev.delta || '');
         break;
       }
 
@@ -487,61 +474,10 @@ export async function* mapCoreAgentEvents(
       }
 
       case 'tool_end': {
-        const rawResult = ev.result || '';
-        const preview = resultPreview(rawResult);
-        earlyToolStarts.delete(ev.id);
-        toolDeltaNames.delete(ev.id);
-        toolDeltaInputPreviews.delete(ev.id);
-        const skillMeta = skillReadByToolId.get(ev.id) || null;
-        skillReadByToolId.delete(ev.id);
-        const agentMeta = agentReadByToolId.get(ev.id) || null;
-        agentReadByToolId.delete(ev.id);
-        // Two click-to-expand storage paths, decided here:
-        //   - oversized → util/tool-result-cap.ts already spilled to disk and
-        //     tool_end carries model-hidden persistedOutput metadata. Pass its
-        //     absolute path so the renderer reads back via
-        //     localAgents.readToolResult IPC.
-        //   - normal    → rawResult IS the full body (within its token budget).
-        //     Pass it inline so the renderer stashes on the row and
-        //     renders directly without IO. The model already saw this
-        //     same body — sending it twice (event + persistent session) stays
-        //     within the configured inline budget.
-        const spill = ev.persistedOutput
-          ? { path: ev.persistedOutput.path, size: ev.persistedOutput.size }
-          : extractPersistedOutputPath(rawResult);
-        const data: Record<string, unknown> = {
-          phase: 'end',
-          id: ev.id,
-          name: ev.name,
-          isError: !!ev.isError,
-          ...(ev.execution ? { execution: ev.execution } : {}),
-          result_preview: preview,
-          ...(Number.isFinite(ev.durationMs) ? { duration_ms: Math.max(0, Math.round(ev.durationMs!)) } : {}),
-          ...(ev.errorCode ? { errorCode: ev.errorCode } : {}),
-          ...(ev.errorSeverity ? { errorSeverity: ev.errorSeverity } : {}),
-          ...skillReadEventFields(skillMeta),
-          ...agentReadEventFields(agentMeta),
-        };
-        if (spill) {
-          data.result_path = spill.path;
-          data.result_size = spill.size;
-        } else if (rawResult) {
-          data.output = rawResult;
-        }
-        yield {
-          type: 'event',
-          event: {
-            stream: 'tool',
-            data,
-          },
-        };
-        // Same dedupe rationale as `tool_start`: the renderer renders the
-        // `tool` end event as `■ name · <phase_end> · preview` (or
-        // `✗ ...` on isError), where <phase_end> is i18n-resolved by
-        // `_formatEventLine::phaseCn`, so the parallel
-        // `✓ ${name} · ${preview}` progress yield was a duplicate. Removed.
-        // Next assistant text turn (if any) should be visually separated
-        // from the previous one — matches the old "join turns with \n\n" rule.
+        yield* mapToolEndEvent({
+          ev, earlyToolStarts, toolDeltaNames, toolDeltaInputPreviews, skillReadByToolId, agentReadByToolId
+        });
+        // Defer the separator until the next visible text delta.
         if (turnStarted) pendingSeparator = true;
         break;
       }
@@ -606,56 +542,7 @@ export async function* mapCoreAgentEvents(
         break;
 
       case 'done': {
-        const result = ev.result;
-        // Preserve authoritative totals and unknown cache buckets. Routing aliases
-        // and endpoint-reported identities are separate request observations.
-        if (result.meta.usage) {
-          yield {
-            type: 'event',
-            event: {
-              stream: 'usage',
-              // lastCallUsage（2026-09-11）：最后一次调用的 prompt 侧用量——
-              // "当前上下文占用"的权威口径。上方的累加 usage（每步重发历史
-              // 求和）只服务消耗/计费口径。
-              data: {
-                ...(result.meta.usage as unknown as Record<string, unknown>),
-                requestedModel: result.meta.model,
-                ...(/^[A-Za-z0-9._:/@+\-]{1,160}$/.test(result.meta.reportedModel || '')
-                  ? { reportedModel: result.meta.reportedModel } : {}),
-                ...(result.meta.lastCallUsage
-                  ? { lastCallUsage: result.meta.lastCallUsage as unknown as Record<string, unknown> }
-                  : {}),
-              },
-            },
-          };
-        }
-        if (result.meta.error) {
-          error = result.meta.error.kind === 'tool_execution' && result.meta.error.code === 'E_TOOL_EXECUTION_UNCONFIRMED'
-            ? t('model.tool_execution_unknown')
-            : localizeKnownRunnerText(result.meta.error.message || 'unknown error');
-          failureDetails = modelFailureDetails(result.meta.error, finalText.length > 0);
-          // meta.error is `{kind, message}` — cause/stack live on the
-          // ProviderError that runner.ts already logged via `log.warn(...)`
-          // on the retry path. Keep this line focused on what survives.
-          log.warn('core-agent done with error', {
-            error_chars: error.length,
-            kind: result.meta.error.kind,
-            model: result.meta.model,
-            provider: result.meta.provider,
-            durationMs: result.meta.durationMs,
-          });
-        } else {
-          // Prefer the explicit `result.text` over our accumulated delta —
-          // the runner may have trimmed trailing whitespace etc.
-          if (result.text) finalText = localizeKnownRunnerText(result.text);
-          const terminationReason = result.meta.terminationReason;
-          if (terminationReason === 'tool_call_limit' || terminationReason === 'read_only_limit') {
-            // Core owns this terminal decision. Prose/tags and tool errors may
-            // describe recovered failures and must never classify the run.
-            error = finalText || t('model.tool_loop_limit_reached');
-            failureDetails = { failureKind: 'runtime', failureCode: terminationReason, failurePhase: 'tool' };
-          }
-        }
+        ({ error, failureDetails, finalText } = yield* mapDoneEvent(ev, error, failureDetails, finalText));
         break;
       }
 
@@ -681,4 +568,153 @@ export async function* mapCoreAgentEvents(
   }
 
   return { finalText, error };
+}
+
+function createThinkingBuffer() {
+  // 思考流聚合缓冲（真机踩坑 2026-09-08 19:50）：逐 token 发 progress 会让
+  // 单回合 299 条思考洪泛，挤占 process 数组 300 条上限——工具 chatItem
+  // 被顶掉，历史面板只剩思考、写文件等工具记录全部丢失。聚合节流：
+  // 攒满 160 字符或思考结束（thinking_end/text 首达/工具开始）时整段
+  // 冲刷；渲染层思考行本来就按"最近未收行"续写，分段到达展示无差别。
+  let thinkBuf = '';
+  let thinkBufChars = 0;
+  const flushThink = function* (): Generator<StreamEvent> {
+    if (!thinkBuf) return;
+    const chunk = thinkBuf;
+    thinkBuf = '';
+    thinkBufChars = 0;
+    // origin:'thinking' 标记（PR209 评审 M9）：bus 旧格式 processItems
+    // 据此把同段思考续写到上一条，不逐条 append。
+    yield { type: 'progress', text: chunk, origin: 'thinking' };
+  };
+  function* append(piece: string): Generator<StreamEvent> {
+    if (!piece) return;
+    thinkBuf += piece;
+    thinkBufChars += piece.length;
+    if (thinkBufChars >= 160) yield* flushThink();
+  }
+  return { append, flushThink };
+}
+
+function* mapDoneEvent(ev: Extract<AgentRunEvent, { type: 'done' }>, error: string, failureDetails: Pick<StreamEvent, "failurePhase" | "failureKind" | "failureCode">, finalText: string): Generator<StreamEvent, { error: string | null; finalText: string; failureDetails: typeof failureDetails }> {
+  const result = ev.result;
+  // Preserve authoritative totals and unknown cache buckets. Routing aliases
+  // and endpoint-reported identities are separate request observations.
+  if (result.meta.usage) {
+    yield {
+      type: 'event',
+      event: {
+        stream: 'usage',
+        // lastCallUsage（2026-09-11）：最后一次调用的 prompt 侧用量——
+        // "当前上下文占用"的权威口径。上方的累加 usage（每步重发历史
+        // 求和）只服务消耗/计费口径。
+        data: {
+          ...(result.meta.usage as unknown as Record<string, unknown>),
+          requestedModel: result.meta.model,
+          ...(/^[A-Za-z0-9._:/@+\-]{1,160}$/.test(result.meta.reportedModel || '')
+            ? { reportedModel: result.meta.reportedModel } : {}),
+          ...(result.meta.lastCallUsage
+            ? { lastCallUsage: result.meta.lastCallUsage as unknown as Record<string, unknown> }
+            : {}),
+        },
+      },
+    };
+  }
+  if (result.meta.error) {
+    const errorCode = String(result.meta.error.code || '').trim().toUpperCase();
+    error = result.meta.error.kind === 'tool_execution' && errorCode === 'E_TOOL_EXECUTION_UNCONFIRMED'
+      ? t('model.tool_execution_unknown')
+      : errorCode === 'WORK_PHASE_TEXT_LIMIT'
+        ? t('cogseed.runtime_failed')
+        : localizeKnownRunnerText(result.meta.error.message || 'unknown error');
+    failureDetails = modelFailureDetails(result.meta.error, finalText.length > 0);
+    // meta.error is `{kind, message}` — cause/stack live on the
+    // ProviderError that runner.ts already logged via `log.warn(...)`
+    // on the retry path. Keep this line focused on what survives.
+    log.warn('core-agent done with error', {
+      error_chars: error.length,
+      kind: result.meta.error.kind,
+      ...(errorCode ? { code: errorCode } : {}),
+      model: result.meta.model,
+      provider: result.meta.provider,
+      durationMs: result.meta.durationMs,
+    });
+  } else {
+    // Prefer the explicit `result.text` over our accumulated delta —
+    // the runner may have trimmed trailing whitespace etc.
+    if (result.text) finalText = localizeKnownRunnerText(result.text);
+    const terminationReason = result.meta.terminationReason;
+    if (terminationReason === 'tool_call_limit' || terminationReason === 'read_only_limit') {
+      // Core owns this terminal decision. Prose/tags and tool errors may
+      // describe recovered failures and must never classify the run.
+      error = finalText || t('model.tool_loop_limit_reached');
+      failureDetails = { failureKind: 'runtime', failureCode: terminationReason, failurePhase: 'tool' };
+    }
+  }
+  return { error, failureDetails, finalText };
+}
+
+function* mapToolEndEvent({
+  ev, earlyToolStarts, toolDeltaNames, toolDeltaInputPreviews, skillReadByToolId, agentReadByToolId
+}: {
+  ev: Extract<AgentRunEvent, { type: 'tool_end' }>;
+  earlyToolStarts: Set<string>;
+  toolDeltaNames: Map<string, string>;
+  toolDeltaInputPreviews: Map<string, string>;
+  skillReadByToolId: Map<string, SkillReadEventMetadata>;
+  agentReadByToolId: Map<string, AgentReadEventMetadata>;
+}): Generator<StreamEvent> {
+  const rawResult = ev.result || '';
+  const preview = resultPreview(rawResult);
+  earlyToolStarts.delete(ev.id);
+  toolDeltaNames.delete(ev.id);
+  toolDeltaInputPreviews.delete(ev.id);
+  const skillMeta = skillReadByToolId.get(ev.id) || null;
+  skillReadByToolId.delete(ev.id);
+  const agentMeta = agentReadByToolId.get(ev.id) || null;
+  agentReadByToolId.delete(ev.id);
+  // Two click-to-expand storage paths, decided here:
+  //   - oversized → util/tool-result-cap.ts already spilled to disk and
+  //     tool_end carries model-hidden persistedOutput metadata. Pass its
+  //     absolute path so the renderer reads back via
+  //     localAgents.readToolResult IPC.
+  //   - normal    → rawResult IS the full body (within its token budget).
+  //     Pass it inline so the renderer stashes on the row and
+  //     renders directly without IO. The model already saw this
+  //     same body — sending it twice (event + persistent session) stays
+  //     within the configured inline budget.
+  const spill = ev.persistedOutput
+    ? { path: ev.persistedOutput.path, size: ev.persistedOutput.size }
+    : extractPersistedOutputPath(rawResult);
+  const data: Record<string, unknown> = {
+    phase: 'end',
+    id: ev.id,
+    name: ev.name,
+    isError: !!ev.isError,
+    ...(ev.execution ? { execution: ev.execution } : {}),
+    result_preview: preview,
+    ...(Number.isFinite(ev.durationMs) ? { duration_ms: Math.max(0, Math.round(ev.durationMs!)) } : {}),
+    ...(ev.errorCode ? { errorCode: ev.errorCode } : {}),
+    ...(ev.errorSeverity ? { errorSeverity: ev.errorSeverity } : {}),
+    ...skillReadEventFields(skillMeta),
+    ...agentReadEventFields(agentMeta),
+  };
+  if (spill) {
+    data.result_path = spill.path;
+    data.result_size = spill.size;
+  } else if (rawResult) {
+    data.output = rawResult;
+  }
+  yield {
+    type: 'event',
+    event: {
+      stream: 'tool',
+      data,
+    },
+  };
+  // Same dedupe rationale as `tool_start`: the renderer renders the
+  // `tool` end event as `■ name · <phase_end> · preview` (or
+  // `✗ ...` on isError), where <phase_end> is i18n-resolved by
+  // `_formatEventLine::phaseCn`, so the parallel
+  // `✓ ${name} · ${preview}` progress yield was a duplicate. Removed.
 }

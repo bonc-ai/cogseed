@@ -16,6 +16,7 @@ import type {
 export interface SemanticConversationEvidence {
   id: string;
   title: string;
+  spaceId?: string;
   messages: string[];
   sourceMessages?: CognitionScanMessageWitness[];
 }
@@ -30,7 +31,14 @@ export interface SemanticJudgeInput {
   /** Duplicate peer skills (same name+description); merge writes the patch into one of these. */
   skillMergeTargets?: Array<{ ref: CognitionAssetRef; bodyText?: string }>;
   /** The official original has advanced past this copy's fork baseline; draft an integration patch. */
-  upstreamUpdate?: { contentId: string; fromVersion: string; toVersion: string; upstreamBodyText: string };
+  upstreamUpdate?: {
+    contentId: string;
+    fromVersion: string;
+    toVersion: string;
+    upstreamBodyText: string;
+    upstreamScriptsChanged?: boolean;
+    upstreamChangedScriptFiles?: string[];
+  };
   existing: ReadonlyMap<string, CognitionProposal>;
   at: string;
   runTraceHint?: string;
@@ -389,6 +397,10 @@ export async function judgeCognitionAsset(
             fromVersion: input.upstreamUpdate.fromVersion,
             toVersion: input.upstreamUpdate.toVersion,
             body: input.upstreamUpdate.upstreamBodyText.slice(0, 8_000),
+            ...(input.upstreamUpdate.upstreamScriptsChanged ? {
+              scriptsChanged: true,
+              changedScriptFiles: input.upstreamUpdate.upstreamChangedScriptFiles || [],
+            } : {}),
           },
         } : {}),
       }
@@ -575,6 +587,10 @@ export async function judgeCognitionAsset(
         evidence: input.order.evidence,
         evidenceLabels: parsed.evidence,
         evidenceDetails: describeEvidenceDetails(parsed.evidence, input),
+        ...((() => {
+          const spaces = [...new Set(input.conversations.map(c => c.spaceId).filter((s): s is string => Boolean(s)))];
+          return spaces.length === 1 ? { sourceSpaceId: spaces[0] } : {};
+        })()),
         status: 'pending_review',
         createdAt: input.at,
       },
@@ -638,10 +654,11 @@ function skillItemFrom(raw: unknown): SkillCreateItem | null {
   const row = raw as Record<string, unknown>;
   if (row.kind !== 'skill') return null;
   const name = typeof row.name === 'string' ? row.name.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
-  const skillId = typeof row.skillId === 'string' ? row.skillId.trim().toLowerCase() : '';
+  let skillId = typeof row.skillId === 'string' ? row.skillId.trim().toLowerCase() : '';
+  if (/^[0-9]/.test(skillId)) skillId = `skill-${skillId}`.slice(0, 60).replace(/-+$/, '');
   const description = typeof row.description === 'string' ? row.description.replace(/\s+/g, ' ').trim().slice(0, 2_000) : '';
   const body = typeof row.body === 'string' ? row.body.trim().slice(0, 8_000) : '';
-  if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(skillId) || !name || !description || body.length < 40) return null;
+  if (!/^[a-z][a-z0-9-]{1,59}$/.test(skillId) || !name || !description || body.length < 40) return null;
   return { kind: 'skill', name, description, body, skillId };
 }
 
@@ -665,6 +682,8 @@ function buildOntologyMdCreateSystemPrompt(): string {
     '- For an ontology rule/entity/concept: {"decision":"create","reason":"...","evidence":["conversation:..."],"ontologyId":"personal","mutation":{...}}',
     '  Supported mutations: {"kind":"upsertRule","title":"...","condition":"可选适用场景，通用规则留空","body":"...","exception":""} | {"kind":"upsertEntity","name":"...","entityType":"...","summary":"...","relations":[...],"facts":[...]} | {"kind":"upsertConcept","name":"...","description":"...","boundary":"..."}',
     '- For a multi-step skill: {"decision":"create","reason":"...","evidence":["conversation:..."],"item":{"kind":"skill","skillId":"kebab-slug","name":"...","description":"...","body":"..."}}',
+    '- Skill body MUST use standard Markdown: divide sections with `##` headings (and `###` for subsections), format top metadata as bullet lines like `- **适用**：...`, and use Markdown lists/fenced code blocks. Never write plain-text section titles such as `一、...` or `1、...` without `#` heading syntax.',
+    '- When conversation.spaceId has a matching workspace ontology (preferredOntologyId), prefer that workspace ontologyId for workspace-specific knowledge to avoid cross-workspace leakage.',
     'Use ONLY the supplied evidence label and active ontologyId values. Never invent unstated facts.',
     REASON_LANGUAGE_RULE,
   ].join('\n');
@@ -676,9 +695,30 @@ async function extractOntologyMdKnowledgeFromConversation(
   conversationId: string,
   label: string,
 ): Promise<SemanticJudgeOutcome> {
+  const conversationSpaceId = typeof input.conversation.spaceId === 'string' && input.conversation.spaceId.trim()
+    ? input.conversation.spaceId.trim()
+    : undefined;
   const activeOntologies = listOntologiesMd(input.userId, { includeArchived: false })
-    .filter((o) => o.access === 'task' || (o.access === 'owner_only' && o.scope === 'personal'))
-    .map((o) => ({ id: o.id, title: o.title, description: o.description, scope: o.scope, version: o.version }));
+    .filter((o) => {
+      if (!(o.access === 'task' || (o.access === 'owner_only' && o.scope === 'personal'))) return false;
+      // Preserve workspace isolation: never route a conversation from one workspace
+      // into a different unrelated workspace's ONTOLOGY.md.
+      if (o.scope === 'workspace') {
+        return Boolean(conversationSpaceId && o.scopeId === conversationSpaceId);
+      }
+      return true;
+    })
+    .map((o) => ({
+      id: o.id,
+      title: o.title,
+      description: o.description,
+      scope: o.scope,
+      ...(o.scopeId ? { scopeId: o.scopeId } : {}),
+      version: o.version,
+    }));
+  const workspaceOntology = conversationSpaceId
+    ? activeOntologies.find((o) => o.scope === 'workspace' && o.scopeId === conversationSpaceId)
+    : undefined;
   const ontologyMap = new Map(activeOntologies.map((o) => [o.id, o]));
   const text = await runModel({
     systemPrompt: buildOntologyMdCreateSystemPrompt(),
@@ -686,10 +726,12 @@ async function extractOntologyMdKnowledgeFromConversation(
       conversation: {
         id: conversationId,
         title: input.conversation.title,
+        ...(conversationSpaceId ? { spaceId: conversationSpaceId } : {}),
         messages: input.conversation.messages.join(' / ').replace(/\s+/g, ' ').slice(0, 4_000),
       },
       evidence: [label],
       ontologies: activeOntologies,
+      ...(workspaceOntology ? { preferredOntologyId: workspaceOntology.id } : {}),
       ...(input.runTraceHint ? { executionTraceSignal: input.runTraceHint } : {}),
     }),
   });
@@ -747,6 +789,7 @@ async function extractOntologyMdKnowledgeFromConversation(
         evidence: input.order.evidence,
         evidenceLabels: [label],
         evidenceDetails,
+        ...(conversationSpaceId ? { sourceSpaceId: conversationSpaceId } : {}),
         createRecord: { kind: 'skill', skillId: sk.skillId, name: sk.name, description: sk.description, body: sk.body },
         status: 'pending_review',
         createdAt: input.at,
@@ -755,7 +798,7 @@ async function extractOntologyMdKnowledgeFromConversation(
   }
 
   // Native ONTOLOGY.md creation proposal.
-  const ontologyId = String(row.ontologyId || 'personal').trim();
+  const ontologyId = String(row.ontologyId || workspaceOntology?.id || 'personal').trim();
   const ont = ontologyMap.get(ontologyId);
   const mutRaw = row.mutation && typeof row.mutation === 'object' ? (row.mutation as Record<string, unknown>) : null;
   if (!ont || !mutRaw) return { order: { ...input.order, reason: 'semantic_invalid_create' } };
@@ -833,6 +876,7 @@ async function extractOntologyMdKnowledgeFromConversation(
       evidence: input.order.evidence,
       evidenceLabels: [label],
       evidenceDetails,
+      ...(conversationSpaceId ? { sourceSpaceId: conversationSpaceId } : {}),
       status: 'pending_review',
       createdAt: input.at,
     },
@@ -860,7 +904,7 @@ export function selectSemanticCreateOrders(
     && order.reason === 'conversation_pending_semantic_extraction'
     && order.evidence.conversationIds.length > 0);
 
-  if (options && isP3FeatureEnabled('localIntentRouter', options.p3Flags, { userId: options.userId })
+  if (options && isP3FeatureEnabled('scanVectorClustering', options.p3Flags, { userId: options.userId })
     && options.conversations?.length) {
     return rankCreateOrdersByInfoGain(candidates, options.conversations, {
       baseScores: conversationScores,

@@ -31,7 +31,8 @@ import { listOntologiesMd, ontologyMdFile, readOntologyMd } from '../ontology-md
 import { ensureOntologyMdMigrated } from '../ontology-md/migrate';
 import { ontologyMdVisibleToTask } from '../ontology-md/standing';
 import { readOntologyMdRecord } from '../ontology-md/query';
-import { composeAssetContextBlock, formatKnowledgePointerLines, type RecallPromptCitation } from '../../recall/prompt-injection';
+import { composeAssetContextBlock, formatKnowledgePointerLines, type KnowledgePointerCitation } from './context-block';
+import type { RecallPromptCitation } from '../asset-read-filter';
 import type { RecallMessageCitation } from '../../group_chat/visibility';
 import {
   collectLinkedSkillPointers,

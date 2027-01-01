@@ -9,7 +9,7 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { userLocalRoot } from '../paths';
 import { writeTextAtomicSync, safeId, nowIso, readJsonSync } from '../storage';
-import { notifyCognitionWrite } from './recall/store-events';
+import { notifyCognitionWrite } from './cognition/store-events';
 import { createLogger } from '../logger';
 import {
   CorruptFileError,

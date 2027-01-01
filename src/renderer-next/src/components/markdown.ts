@@ -1,3 +1,4 @@
+import { replyInline } from './assistantProse';
 import { documentIcon } from './documentControls';
 import { _parseDashboardSpec, _protectedDashboardPlaceholder, renderDashboard,
   _renderDashboardFromJsonBlock, _replaceStandaloneDashboardJsonBlocks } from './dashboard';
@@ -73,7 +74,11 @@ export function sanitizeMathExpressionForMathJax(expr: string) {
       return `${prefix}\\underline{\\hspace{${em}em}}`;
     });
 }
-export function renderMarkdown(markdown: string): string {
+export function renderMarkdown(markdown: string, mode?: 'reply'): string {
+  if (mode === 'reply') {
+    return replyInline(markdown).map(({ tag, text }) => tag
+      ? `<${tag}>${escapeHtml(text)}</${tag}>` : escapeHtml(text)).join('');
+  }
   return sanitizeHtml(formatDocument(markdown));
 }
 

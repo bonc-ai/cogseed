@@ -7,13 +7,12 @@
  * 来源、成熟度和治理状态相互独立；自动来源本身不构成带入或效果证据。
  */
 
-import type { RecallAbilityAssetLifecycleStatus } from '../recall/candidate-service';
+import type { FormalAssetMaturity, FormalAssetStatus, RecallAbilityAssetLifecycleStatus } from './asset-types';
 import {
   applyCrossScopeConfirmation,
   resolveDefaultUsePolicy,
   type AbilityAssetUsePolicy,
-} from '../recall/asset-semantics';
-import type { FormalAssetMaturity, FormalAssetStatus } from './candidate-inbox-types';
+} from './asset-semantics';
 
 /** 策略判断需要的最小资产形状。用结构类型而不是完整记录，
  *  这样 runtime / UI / 证明链都能直接喂进来。 */

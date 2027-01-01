@@ -68,6 +68,8 @@
 }
 
 .workspace-setup-fields details > summary { cursor: pointer; }
+.workspace-advanced > :not(summary) { margin-block-start: var(--space-3); }
+.workspace-advanced > summary { color: var(--bot-ink); font-weight: var(--font-weight-medium); }
 .workspace-setup-fields details > h3 { margin: var(--space-2) 0 var(--space-1); font-size: var(--font-size-meta); }
 
 .workspace-setup-fields .workspace-setup-resources {
@@ -89,14 +91,13 @@
   padding: 0;
   accent-color: var(--color-accent);
 }
-.workspace-setup-directory, .workspace-spaces-actions {
+.workspace-setup-directory {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
 }
 .workspace-setup-directory > span { overflow-wrap: anywhere; }
-.workspace-spaces-actions .ui-button,
 .bot-workspace-form .ui-button,
 .contacts-dialog-actions .ui-button {
   display: inline-flex;
@@ -109,7 +110,6 @@
   background: var(--surface-card);
   color: var(--text-body);
 }
-.workspace-spaces-actions .ui-button--primary,
 .contacts-dialog-actions .ui-button--primary {
   border-color: transparent;
   background: var(--control-primary-bg);
@@ -143,4 +143,3 @@
 .workspace-space-conversations .workspace-conversation-row { flex-wrap: wrap; }
 .workspace-space-conversations .workspace-conversation-row button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
 .workspace-space-conversations .workspace-conversation-row > span:first-child { min-width: 0; }
-.workspace-detail-tabs { margin-block-end: var(--space-2); }

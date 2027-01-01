@@ -269,6 +269,26 @@ describe('F3a bounded host executions', () => {
     await waitFrame(1); ac.abort();
     expect(await outcome).toMatchObject({ aborted: true, cancelDelivery: 'failed', deliveryPhase: 'uncertain' });
     expect(outbox.outboxFindHostExecution(binding)).toMatchObject({ status: 'cancelled', hostBinding: binding, envelope: request() });
+    // Unconfirmed cancellation must keep the peer workspace reserved: the
+    // previous CLI turn may still be running.
+    expect(hub.isPeerBusy('fake-peer')).toBe(true);
+    expect(hub.tryReservePeerWorkspaceChange('fake-peer')).toBeNull();
+  });
+
+  it('releases workspace admission after a delivered cancel', async () => {
+    const ac = new AbortController();
+    const outcome = hub.sendAndWait('fake-peer', request(), undefined, { signal: ac.signal, hostBinding: binding }).catch(e => e);
+    await waitFrame(1); ac.abort();
+    expect(await outcome).toMatchObject({ aborted: true, cancelDelivery: 'delivered', deliveryPhase: 'uncertain' });
+    await waitFrame(2);
+    expect(outbox.outboxFindHostExecution(binding)).toMatchObject({ status: 'cancelled' });
+    expect(outbox.outboxListRecords().some(record => record.cancelFor === 'm1' && record.status === 'completed')).toBe(true);
+    // The gateway accepted the cancel control frame, so the cancelled turn no
+    // longer wedges the shared workspace for the next turn.
+    expect(hub.isPeerBusy('fake-peer')).toBe(false);
+    const reservation = hub.tryReservePeerWorkspaceChange('fake-peer');
+    expect(reservation).not.toBeNull();
+    reservation?.release();
   });
 
   it('rechecks active account after negotiation and never sends using a switched account', async () => {

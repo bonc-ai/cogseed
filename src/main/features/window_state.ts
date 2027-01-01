@@ -149,6 +149,11 @@ export function saveWindowStateNow(win: WindowStateSource): void {
 }
 
 export function watchWindowState(win: BrowserWindow): void {
+  const notifyHidden = () => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('window:hidden', {});
+  };
+  win.on('minimize', notifyHidden);
+  win.on('hide', notifyHidden);
   let timer: NodeJS.Timeout | null = null;
   const scheduleSave = () => {
     if (timer) clearTimeout(timer);

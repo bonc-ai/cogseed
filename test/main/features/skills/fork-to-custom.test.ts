@@ -287,8 +287,8 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
         .map((f) => path.relative(SRC, f).split(path.sep).join('/'));
       expect(readers.sort()).toEqual([
         'main/features/contribution/declarations.ts',
+        'main/features/contribution/skill-contribution.ts',
         'main/features/skills.ts',
-        'main/ipc/contribution.ts',
       ]);
     });
   });
@@ -550,6 +550,41 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       expect(result.customId).toBe('fork-sys-cn-my-version');
       expect(fs.existsSync(customDir(result.customId))).toBe(true);
       expect(fs.existsSync(paths.userSystemSkillDir(UID, 'sys-cn'))).toBe(true);
+    });
+  });
+
+  describe('多用户隔离：非活跃用户上下文下的派生、恢复与列表版本读取', () => {
+    it('活跃用户切换为他人时，forkOfficial / forkSystem / recoverInterruptedForks / listSkillsForUser 仍严格落在目标 uid 下', async () => {
+      await landOfficialCopy('1.2.3');
+      await landSystemSkill('sys-multi', 200);
+      const otherUid = `u_other_${uidSeq}`;
+      users.activateUser(otherUid);
+
+      // 1. listSkillsForUser 读取目标用户的 installedVersion，而非 active user
+      skills.clearSkillListCacheForUser(UID);
+      const listed = await skills.listSkillsForUser(UID);
+      const officialRow = listed.find((s) => s.id === CONTENT_ID);
+      expect(officialRow?.version).toBe('1.2.3');
+
+      // 2. forkOfficialSkillToCustom 落盘在 UID 下，而非 active user (otherUid) 下
+      const officialFork = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
+      expect(fs.existsSync(path.join(paths.userSkillsDir(UID), officialFork.customId, 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(paths.userSkillsDir(otherUid), officialFork.customId))).toBe(false);
+
+      // 3. forkSystemSkillToCustom 落盘在 UID 下，而非 otherUid 下
+      const sysFork = await fork.forkSystemSkillToCustom(UID, 'sys-multi', { confirmed: true });
+      expect(fs.existsSync(path.join(paths.userSkillsDir(UID), sysFork.customId, 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(paths.userSkillsDir(otherUid), sysFork.customId))).toBe(false);
+
+      // 4. recoverInterruptedForks 针对 UID 恢复，既不被 otherUid 同名技能误判为已完成，也落盘到 UID 下
+      const recoverName = `${FORK_NAME}-recover`;
+      await skills.createCustomSkillForUser(otherUid, recoverName);
+      fs.writeFileSync(paths.userMarketplaceForkIntentFile(UID, CONTENT_ID), JSON.stringify({
+        content_id: CONTENT_ID, version: '1.2.3', name: recoverName, created_at: Date.now(),
+      }));
+      const report = await fork.recoverInterruptedForks(UID);
+      expect(report.completed).toEqual([CONTENT_ID]);
+      expect(fs.existsSync(path.join(paths.userSkillsDir(UID), recoverName, 'SKILL.md'))).toBe(true);
     });
   });
 });

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { listContactConversations, prepareContactConversation, readContactConversation, readContactConversationMarker, sendContactQuestion, type ConversationMessage } from '../api/a2a';
+import { listContactConversations, prepareContactConversation, readContactConversation, readContactConversationMarker, sendContactQuestion, type ConversationMarker, type ConversationMessage } from '../api/a2a';
 import type { ContactRecord } from '../api/contacts';
+import { a2aMessageMarks, confirmingHintKey } from './a2aMessageMarks';
 import type { useI18n } from '../i18n';
+import { ConsultationStrip } from './ConsultationStrip';
 import { Icon } from './Icon';
 
 type T = ReturnType<typeof useI18n>['t'];
@@ -36,6 +38,7 @@ export function ContactConversationWorkspace({ contact, initialConversationId, t
 }) {
   const [conversationId, setConversationId] = useState<string | null>(initialConversationId);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const [marker, setMarker] = useState<ConversationMarker>(null);
   const [loadState, setLoadState] = useState<LoadState>(initialConversationId ? 'loading' : 'ready');
   const [loadError, setLoadError] = useState('');
   const questionKey = JSON.stringify([contact.userId, conversationId]);
@@ -79,6 +82,7 @@ export function ContactConversationWorkspace({ contact, initialConversationId, t
         throw new Error(translate.current('rendererNext.contacts.conversationMismatch', '原会话归属已变化。'));
       }
       setMessages(history.history);
+      setMarker(marker);
       setLoadState(marker.state === 'ended' || history.conversation.a2a.state === 'ended' ? 'ended' : 'ready');
     } catch (cause) {
       if (!mounted.current || request !== conversationRequest.current || account !== accountGeneration.current) return;
@@ -90,7 +94,7 @@ export function ContactConversationWorkspace({ contact, initialConversationId, t
 
   useEffect(() => {
     if (conversationId) void loadConversation(conversationId);
-    else { setMessages([]); setLoadState('ready'); }
+    else { setMessages([]); setMarker(null); setLoadState('ready'); }
   }, [conversationId, loadConversation]);
 
   const refreshConversation = useCallback(() => {
@@ -199,11 +203,22 @@ export function ContactConversationWorkspace({ contact, initialConversationId, t
         </div>
       )}
       {loadState === 'ended' && <div className="state-card plugin-error" role="alert" data-contact-conversation-status="ended"><Icon name="x-circle" /><div><strong>{t('rendererNext.contacts.conversationEnded', '该会话已结束，不能继续发送。')}</strong></div></div>}
+      {loadState === 'ready' && marker?.state === 'confirming' && <p role="status" data-a2a-confirming>
+        {t(confirmingHintKey(marker.nudged), marker.nudged ? 'Waiting for their answer' : 'Assistant is checking')}
+      </p>}
+      {conversationId && <ConsultationStrip key={conversationId} conversationId={conversationId} t={t}
+        accountGeneration={accountGeneration} />}
       {conversationId && loadState === 'ready' && (
         <div className="contact-conversation-history" data-contact-conversation-history>
           {messages.length ? messages.filter(message => !message.deleted_at).map(message => (
             <article key={message.id} className={`contact-conversation-message is-${message.from === 'user' ? 'user' : 'peer'}`} data-contact-conversation-message-id={message.id}>
-              <div className="message-meta"><span>{message.from === 'user' ? t('rendererNext.contacts.you', '你') : contact.name}</span><time>{timeLabel(message.created_at || message.ts)}</time></div>
+              <div className="message-meta"><span>{message.from === 'user' ? t('rendererNext.contacts.you', '你') : contact.name}</span><time>{timeLabel(message.created_at || message.ts)}</time>
+                {(() => {
+                  const marks = a2aMessageMarks(message.a2a);
+                  return <>{marks.visibleToPeer && <span data-a2a-visible-to-peer>{t('a2a.visible_to_peer', 'Peer can see this')}</span>}
+                    {marks.recipientName && <span data-a2a-recipient>{t('a2a.sent_to_assistant', undefined, { name: marks.recipientName })}</span>}</>;
+                })()}
+              </div>
               <p>{message.text || ''}</p>
             </article>
           )) : <p className="section-empty">{t('contacts.history_empty', '还没有往来记录')}</p>}

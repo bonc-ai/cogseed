@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { invokeContract, streamChannel } from './bridge';
+import { IpcBridgeError, invokeContract, streamChannel } from './bridge';
 
 type ContextNode = {
   name: string;
@@ -76,6 +76,10 @@ export async function readKbStatus(spaceId?: string) {
 
 export async function openKbFile(path: string, spaceId?: string) {
   return invokeContract(openContract, { path, asText: true, ...(spaceId ? { spaceId } : {}) });
+}
+
+export function revealKbEntry(input: { path: string; spaceId?: string }) {
+  return invokeContract({ channel: 'kb.reveal', result: z.object({ ok: z.literal(true) }) }, input);
 }
 
 export function openKbExternal(path: string, spaceId?: string) {
@@ -205,4 +209,43 @@ export async function pickAndImportKbDirectory(targetDir: string, spaceId?: stri
   return spaceId
     ? invokeContract(spacePickDirContract, { spaceId, targetDir })
     : invokeContract(pickDirContract, { targetDir });
+}
+
+const localDropResult = z.object({
+  files: z.array(importItem),
+  scannedDirs: z.number().optional(),
+}).passthrough();
+
+const spaceDropResult = z.object({
+  files: z.array(z.discriminatedUnion('ok', [
+    z.object({ ok: z.literal(true), name: z.string(), info: z.object({ relPath: z.string().min(1) }) }).passthrough(),
+    z.object({ ok: z.literal(false), name: z.string(), error: z.string().optional(), reason: z.string().optional() }).passthrough(),
+  ]).transform((item): z.output<typeof importItem> => item.ok
+    ? { ok: true, name: item.name, target: item.info.relPath }
+    : { ok: false, name: item.name, error: item.error, reason: item.reason })),
+  scannedDirs: z.number().optional(),
+}).passthrough();
+
+export async function importDroppedKbFiles(
+  files: FileList | readonly File[],
+  targetDir: string,
+  spaceId?: string,
+) {
+  const bridge = window.cogseed;
+  if (!bridge?.importLocalFiles) {
+    throw new IpcBridgeError('Cogseed local file-import bridge unavailable; open the desktop app inside Electron with preload.');
+  }
+  const raw = await bridge.importLocalFiles(spaceId ? 'space' : 'contexts', files, {
+    targetDir,
+    ...(spaceId ? { spaceId } : {}),
+  });
+  if (raw && typeof raw === 'object' && 'ok' in raw && (raw as { ok?: unknown }).ok === false) {
+    const message = (raw as { error?: unknown }).error;
+    throw new IpcBridgeError(typeof message === 'string' && message ? message : 'cogseed.importLocalFiles rejected');
+  }
+  const parsed = (spaceId ? spaceDropResult : localDropResult).safeParse(raw);
+  if (!parsed.success) {
+    throw new IpcBridgeError('cogseed.importLocalFiles returned an invalid envelope');
+  }
+  return parsed.data;
 }

@@ -1,10 +1,25 @@
 import { describe, it, expect } from 'vitest';
 
 import {
-  parseMentions, resolveRecipients,
+  addRecipientAlias, resolveRosterDispatchTarget, parseMentions, resolveRecipients, startsWithProviderCalls, interruptedReplyText,
   extractFormFromFinal, computeFormId, decodeSubmission, encodeSubmission,
   extractPlanInteractionFromFinal, extractActorResultFromFinal, extractHandbackFromFinal,
 } from '../../../../src/main/features/group_chat/router';
+
+it('distinguishes raw provider envelopes from quoted examples and native controls', () => {
+  for (const raw of ['\n<｜｜DSML｜｜ calls>', '<||DSML|| function_calls>'])
+    expect(startsWithProviderCalls(raw)).toBe(true);
+  for (const text of ['Example: <｜｜DSML｜｜ calls>', '<agent-input-form>', '<｜｜DSML｜｜ callsheet>', '~~~\n<||DSML|| calls>\n~~~'])
+    expect(startsWithProviderCalls(text)).toBe(false);
+});
+
+it('cleans interrupted control blocks but keeps prose, examples and unrelated markup', () => {
+  const prose = '示例 <agent-input-form>\n```json\n{"test":true}\n```\n<agent-input-format>';
+  expect(interruptedReplyText(prose)).toBe(prose);
+  expect(interruptedReplyText(prose + '\n```agent-input-form\r\n{"private":')).toBe(prose);
+  expect(interruptedReplyText('正文\n<handback />\n<agent-result status="success" />\n<context-patch>{"key":')).toBe('正文');
+  expect(interruptedReplyText('前文\n<agent-input-form>\n{broken}\n</agent-input-form>\n后文')).toBe('前文\n后文');
+});
 
 describe('group_chat router › parseMentions', () => {
   it('finds @-tokens deduped in first-occurrence order', () => {
@@ -455,4 +470,28 @@ describe('group_chat router › form encoding', () => {
     expect(computeFormId('cid1', 'msg1', 'writer', fields))
       .toBe(computeFormId('cid1', 'msg1', 'writer', fields));
   });
+});
+
+it('resolves only a unique alias and never lets a display name shadow an exact or disabled ID', () => {
+  const roster = [{ id: 'audit_a', agent: { name: 'Review Bot' } },
+    { id: 'audit_b', agent: { name: 'audit_a' } }, { id: 'audit_c', agent: { name: 'reviewbot' } }];
+  for (const rows of [roster, [...roster].reverse()]) {
+    expect(resolveRosterDispatchTarget('audit_a', rows)).toBe('audit_a');
+    expect(resolveRosterDispatchTarget('REVIEW BOT', rows)).toBeNull();
+    expect(resolveRosterDispatchTarget('audit_a', [{ id: 'audit_a', agent: null }, roster[1]])).toBeNull();
+    expect(resolveRosterDispatchTarget('review bot', [roster[0]])).toBe('audit_a');
+  }
+});
+
+it('refuses ambiguous aliases without partial delivery, preserving explicit ids and unique local names', () => {
+  const registry = new Map<string, string | null>();
+  const actors = ['aa', 'bb'].map(id => ({ kind: 'agent' as const, id, name: id === 'aa' ? '复核' : '复 核', joined_at: '' }));
+  for (const actor of actors) addRecipientAlias(registry, actor.name, actor.id);
+  addRecipientAlias(registry, '复核', 'bb');
+  const opts = { fromKind: 'user' as const, fromId: 'user', text: '@复核 @commander', agentNameToId: registry };
+  for (const members of [actors, [...actors].reverse(), []]) {
+    expect(resolveRecipients({ ...opts, members })).toEqual({ to: [], unknown: [], ambiguous: ['复核'] });
+  }
+  expect(resolveRecipients({ ...opts, members: actors, text: '@aa' }).to).toEqual(['aa']);
+  expect(resolveRecipients({ ...opts, members: actors.slice(0, 1), text: '@复核' }).to).toEqual(['aa']);
 });

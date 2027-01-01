@@ -207,7 +207,7 @@ describe("P3394 wake controller workflow binding", () => {
     expect(mocks.commitHandoffState).not.toHaveBeenCalled();
   });
 
-  it("keeps an approved hand_off_to wake interactive after CogSeed admission", async () => {
+  it("does not promote one-shot hand_off_to approval to a takeover", async () => {
     const request = {
       id: "wake-interactive-handoff",
       conversation_id: "cid-1",
@@ -234,15 +234,7 @@ describe("P3394 wake controller workflow binding", () => {
     });
 
     expect(result).toMatchObject({ ok: true, dispatched: true });
-    expect(mocks.commitHandoffState).toHaveBeenCalledWith("user-1", "cid-1", {
-      recipient_id: "agent-1",
-      ledger: expect.objectContaining({
-        status: "waiting_for_agent",
-        blocked_on: "agent_handoff",
-        source_tool: "hand_off_to",
-        owner_agent_id: "agent-1",
-      }),
-    });
+    expect(mocks.commitHandoffState).not.toHaveBeenCalled();
     expect(mocks.setActiveRecipient).not.toHaveBeenCalled();
     expect(mocks.setOrchestrationLedger).not.toHaveBeenCalled();
   });

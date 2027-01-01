@@ -462,6 +462,24 @@ describe('P3394 gateway turn runner', () => {
     expect(hub.sendAndWait).not.toHaveBeenCalled();
   });
 
+  it('forwards only a valid gateway PID to the coordinator after activity, never to the process feed', async () => {
+    for (const gateway_pid of [undefined, '123', true, [123], 0, -1, 1.5, process.pid]) {
+      mocks.listP3394Peers.mockResolvedValue([{ agent_id: 'hermes', endpoints: ['http://unused'], gateway_pid }]);
+      const observed: unknown[] = [];
+      const feed: unknown[] = [];
+      const result = await runP3394GatewayTurn({
+        ...baseInput,
+        onCoordinatorActivity: event => observed.push(event.kind),
+        onProcessInfo: pid => observed.push(pid),
+        onProcess: event => feed.push(event),
+      });
+      expect(result.text).toBe('hermes reply');
+      expect(observed).toEqual(gateway_pid === process.pid ? ['activity', process.pid] : ['activity']);
+      expect(feed.length).toBeGreaterThan(0);
+      expect(JSON.stringify(feed)).not.toMatch(/"(gateway_)?pid"/i);
+    }
+  });
+
   it('returns the node reply when the peer is already online', async () => {
     mocks.listP3394Peers.mockResolvedValueOnce([{ agent_id: 'hermes', endpoints: ['http://127.0.0.1:9100'] }]);
 

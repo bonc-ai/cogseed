@@ -1,8 +1,6 @@
 import { genId12, nowIso } from '../../storage';
 import { createLogger } from '../../logger';
 import { getWorkspacePath } from '../user_workspace';
-// 2026-10-08 U09：KSTAR 运行时收口动态导入——缺失时任务收口照常交付。
-import type { RuntimeKstarClosureInput } from '../kstar/task-closure';
 import { defaultRuntimeWorkerService, type RuntimeWorkerService } from './worker-process';
 import {
   normalizeRuntimeRunRequest,
@@ -94,7 +92,12 @@ export interface CogSeedAgentRuntimeOptions {
   worker?: RuntimeWorkerService;
   allowedRootsForUser?: (uid: string) => readonly string[];
   projectResult?: RuntimeResultProjector;
-  captureClosure?: (input: RuntimeKstarClosureInput) => Promise<unknown>;
+  captureClosure?: (input: {
+    userId: string;
+    runId: string;
+    request: RuntimeRunRequest;
+    events: RuntimeEventEnvelope[];
+  }) => Promise<unknown>;
 }
 
 export interface CogSeedAgentRuntimeFacade {
@@ -112,10 +115,7 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
     catch { return []; }
   });
   const projectResult = options.projectResult;
-  const captureClosure = options.captureClosure || (async (input: RuntimeKstarClosureInput) => {
-    const { captureRuntimeKstarClosure } = await import('../kstar/task-closure');
-    return captureRuntimeKstarClosure(input);
-  });
+  const captureClosure = options.captureClosure;
   const log = createLogger('cogseed-runtime');
 
   async function* run(uid: string, raw: CogSeedAgentRuntimeInput, opts: { signal?: AbortSignal | null; allowedRoots?: readonly string[]; beforeDispatch?: () => void } = {}): AsyncGenerator<RuntimeEventEnvelope, void, unknown> {
@@ -151,6 +151,7 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
     const captureTerminal = async (): Promise<void> => {
       if (request.service_execution) return;
       if (terminalCaptured || !capturedEvents.some((event) => event.type === 'result' || event.type === 'error')) return;
+      if (!captureClosure) return;
       terminalCaptured = true;
       try {
         await captureClosure({ userId: uid, runId, request, events: capturedEvents });

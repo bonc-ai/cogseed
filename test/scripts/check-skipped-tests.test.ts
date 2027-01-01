@@ -38,6 +38,19 @@ afterEach(() => {
 });
 
 describe('check-skipped-tests 扫描器', () => {
+  it('enforces the same skip policy in both Vitest roots with repository-relative paths', () => {
+    write('test/shared.test.ts', "it.skip('fixture', () => {});");
+    write('src/core-agent/test/shared.test.ts', "it.skip('fixture', () => {});");
+    write('src/core-agent/test/nested/optional.test.ts', "it.runIf(enabled)('optional', () => {});");
+    allowlist([{ file: 'test/shared.test.ts', title: 'fixture', reason: 'test', since: '2026-12-28' }]);
+    const r = run(['--strict']);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('扫描 3 个测试文件');
+    expect(r.stdout).toContain('❌ src/core-agent/test/shared.test.ts:1  fixture');
+    expect(r.stdout).toContain('✅ test/shared.test.ts:1  fixture');
+    expect(r.stdout).toContain('src/core-agent/test/nested/optional.test.ts:1  it.runIf  enabled');
+  });
+
   it('未登记的硬跳过在 --strict 下判失败，并打印文件与标题', () => {
     write('test/foo.test.ts', [
       "import { describe, it } from 'vitest';",
@@ -91,6 +104,26 @@ describe('check-skipped-tests 扫描器', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain('skipIf / 条件跳过：2 处');
     expect(r.stdout).toContain('test/foo.test.ts');
+  });
+
+  it('reports runIf, aliased and inverted conditional skips without counting comments or strings', () => {
+    write('test/page.test.ts', [
+      "const desktop = it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1');",
+      "  it.runIf(hasRuntime && ready())('launch', () => {});",
+      'const suite = enabled ? describe : describe.skip;',
+      'const replay = missing ? (describe.skip) : describe;',
+      "(available ? it : it.skip)('optional', () => {});",
+      'const example = "it.runIf(false)";',
+      "// test.skip('not a real skip', () => {});",
+    ].join('\n'));
+    const r = run(['--strict']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('条件跳过：5 处');
+    expect(r.stdout).toContain('test/page.test.ts:1  it.runIf  process.env.COGSEED_VERIFY_REACT_DESKTOP');
+    expect(r.stdout).toContain('test/page.test.ts:2  it.runIf  hasRuntime && ready()');
+    expect(r.stdout).toContain('test/page.test.ts:3  describe.skip  enabled');
+    expect(r.stdout).toContain('test/page.test.ts:4  describe.skip  missing');
+    expect(r.stdout).toContain('test/page.test.ts:5  it.skip  available');
   });
 
   it('白名单里已不存在的条目会被提示为过期（但不判失败）', () => {

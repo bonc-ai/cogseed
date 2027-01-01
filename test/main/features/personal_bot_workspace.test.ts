@@ -77,6 +77,81 @@ it('saves workspace configuration and ownership together and rejects invalid sel
   });
 });
 
+it('replays only the original workspace and never recreates a deleted space or a revoked grant', async () => {
+  const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
+  const agents = await import('../../../src/main/features/agents');
+  const spaces = await import('../../../src/main/features/spaces');
+  const owner = (await agents.createPersonalAssistantForUser(UID, { name: 'Owner' }))!.agent_id;
+  const peer = (await agents.createPersonalAssistantForUser(UID, { name: 'Peer' }))!.agent_id;
+  const input = { name: 'Studio', requestId: crypto.randomUUID(), assistantId: owner, extra_agents: [peer] };
+  const create = async (payload = input) => {
+    const result = await invokeHandlers['personal_bot.workspace_create'](payload, { userId: UID });
+    return (result as { space: { space_id: string; extra_agents: string[] } }).space;
+  };
+  const [first, second] = await Promise.all([create(), create()]);
+  expect(first.space_id).toEqual(second.space_id);
+  expect(await spaces.listSpaces(UID)).toHaveLength(1);
+  await expect(create({ ...input, name: 'Changed' })).rejects.toThrow('workspace request conflict');
+  await spaces.removeSpaceResource(UID, first.space_id, 'agent', peer);
+  expect((await create()).extra_agents).toEqual([owner]);
+  await spaces.removeSpaceResource(UID, first.space_id, 'agent', owner);
+  await expect(create()).rejects.toThrow('workspace unavailable');
+  const retry = { ...input, requestId: crypto.randomUUID() };
+  await expect(create(retry)).rejects.toThrow('name_dup');
+  await spaces.deleteSpace(UID, first.space_id);
+  await expect(create()).rejects.toThrow('workspace unavailable');
+  expect(await spaces.listSpaces(UID)).toHaveLength(0);
+  expect((await create(retry)).space_id).not.toBe(first.space_id);
+});
+
+it('recovers a confirmed new member from the same id, but never restores a removed member', async () => {
+  const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
+  const agents = await import('../../../src/main/features/agents');
+  const spaces = await import('../../../src/main/features/spaces');
+  const creator = await import('../../../src/main/features/personal_bot_creation');
+  const shelf = await import('../../../src/main/features/personal_bot_shelf');
+  const assistantId = (await agents.createPersonalAssistantForUser(UID, { name: 'Owner' }))!.agent_id;
+  const created = await spaces.createSpace(UID, { name: 'Studio', extra_agents: [assistantId] });
+  if (!created.ok) throw new Error('fixture workspace unavailable');
+  const spaceId = created.space.space_id;
+  const request = { assistantId, spaceId, name: 'Writer', requestId: crypto.randomUUID() };
+  const create = () => invokeHandlers['personal_bot.workspace_create_member'](request, { userId: UID });
+  const fault = vi.spyOn(spaces, 'addSpaceResource').mockRejectedValueOnce(new Error('interrupted'));
+  const pending = await create() as { agentId: string; incomplete: boolean };
+  fault.mockRestore();
+  expect(pending.incomplete).toBe(true);
+  expect((await spaces.getSpace(UID, spaceId))?.extra_agents).toEqual([assistantId]);
+  expect(await shelf.readPersonalBotShelfIds(UID)).toEqual([]);
+  await Promise.all([creator.recoverPendingPersonalAssistantCreations(UID), create()]);
+  expect((await spaces.getSpace(UID, spaceId))?.extra_agents).toEqual([assistantId, pending.agentId]);
+  expect(await shelf.readPersonalBotShelfIds(UID)).toEqual([pending.agentId]);
+  await spaces.removeSpaceResource(UID, spaceId, 'agent', pending.agentId);
+  await expect(create()).resolves.toMatchObject({ incomplete: true, agentId: pending.agentId });
+  expect((await spaces.getSpace(UID, spaceId))?.extra_agents).toEqual([assistantId]);
+  expect((await agents.listAgentSummariesForUser(UID)).filter(item => item.name === 'Writer')).toHaveLength(1);
+});
+
+it('refuses a pending new membership after its owner was removed and readmitted', async () => {
+  const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
+  const agents = await import('../../../src/main/features/agents');
+  const spaces = await import('../../../src/main/features/spaces');
+  const creator = await import('../../../src/main/features/personal_bot_creation');
+  const assistantId = (await agents.createPersonalAssistantForUser(UID, { name: 'Owner' }))!.agent_id;
+  const created = await spaces.createSpace(UID, { name: 'Studio', extra_agents: [assistantId] });
+  if (!created.ok) throw new Error('fixture workspace unavailable');
+  const spaceId = created.space.space_id;
+  const request = { assistantId, spaceId, name: 'Reader', requestId: crypto.randomUUID() };
+  const create = () => invokeHandlers['personal_bot.workspace_create_member'](request, { userId: UID });
+  const fault = vi.spyOn(spaces, 'addSpaceResource').mockRejectedValueOnce(new Error('interrupted'));
+  await expect(create()).resolves.toMatchObject({ incomplete: true });
+  fault.mockRestore();
+  await spaces.removeSpaceResource(UID, spaceId, 'agent', assistantId);
+  await spaces.addSpaceResource(UID, spaceId, 'agent', assistantId);
+  await creator.recoverPendingPersonalAssistantCreations(UID);
+  await expect(create()).resolves.toMatchObject({ incomplete: true });
+  expect((await spaces.getSpace(UID, spaceId))?.extra_agents).toEqual([assistantId]);
+});
+
 it('records an external gateway in the space while keeping personal workspace dispatch scoped', async () => {
   const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
   const { createPersonalAssistantForUser } = await import('../../../src/main/features/agents');
@@ -184,4 +259,104 @@ it('invalidates queued position changes across account switches including a retu
   await expect(pending).rejects.toThrow(/account/);
   expect(fs.existsSync(userPersonalBotPositionsFile(UID))).toBe(false);
   expect(fs.existsSync(userPersonalBotPositionsFile('second-workspace-user'))).toBe(false);
+});
+
+it('recovers a confirmed workspace creation interrupted before its durable space write', async () => {
+  const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
+  const agents = await import('../../../src/main/features/agents');
+  const spaces = await import('../../../src/main/features/spaces');
+  const workspace = await import('../../../src/main/features/personal_bot_workspace');
+  const owner = (await agents.createPersonalAssistantForUser(UID, { name: 'Workspace recovery owner' }))!.agent_id;
+  const input = { name: 'Recovered studio', requestId: crypto.randomUUID(), assistantId: owner };
+  const fault = vi.spyOn(spaces, 'createSpace').mockRejectedValueOnce(new Error('interrupted'));
+  try {
+    await expect(invokeHandlers['personal_bot.workspace_create'](input, { userId: UID })).rejects.toThrow('interrupted');
+  } finally {
+    fault.mockRestore();
+  }
+  expect((await spaces.listSpaces(UID)).filter(space => space.name === input.name)).toHaveLength(0);
+
+  await workspace.recoverPendingWorkspaces(UID);
+  const recovered = (await spaces.listSpaces(UID)).filter(space => space.name === input.name);
+  expect(recovered).toHaveLength(1);
+  expect(recovered[0].extra_agents).toContain(owner);
+  const replay = await invokeHandlers['personal_bot.workspace_create'](input, { userId: UID }) as { space: { space_id: string } };
+  expect(replay.space.space_id).toBe(recovered[0].space_id);
+  await expect(invokeHandlers['personal_bot.workspace_create']({ ...input, name: 'Changed studio' }, { userId: UID }))
+    .rejects.toThrow('workspace request conflict');
+
+  // A completed request never recreates an object the user deleted later.
+  expect((await spaces.deleteSpace(UID, recovered[0].space_id)).ok).toBe(true);
+  await workspace.recoverPendingWorkspaces(UID);
+  expect((await spaces.listSpaces(UID)).filter(space => space.name === input.name)).toHaveLength(0);
+});
+
+it('revalidates a revoked collaborator before replaying an interrupted workspace creation', async () => {
+  const { invokeHandlers } = await import('../../../src/main/ipc/personal-bot');
+  const agents = await import('../../../src/main/features/agents');
+  const spaces = await import('../../../src/main/features/spaces');
+  const workspace = await import('../../../src/main/features/personal_bot_workspace');
+  const { setAgentEnabled } = await import('../../../src/main/features/component_enabled');
+  const owner = (await agents.createPersonalAssistantForUser(UID, { name: 'Recovery owner' }))!.agent_id;
+  const peer = (await agents.createPersonalAssistantForUser(UID, { name: 'Recovery peer' }))!.agent_id;
+  const input = { name: 'Revoked studio', requestId: crypto.randomUUID(), assistantId: owner, extra_agents: [peer] };
+  const fault = vi.spyOn(spaces, 'createSpace').mockRejectedValueOnce(new Error('interrupted'));
+  try {
+    await expect(invokeHandlers['personal_bot.workspace_create'](input, { userId: UID })).rejects.toThrow('interrupted');
+  } finally {
+    fault.mockRestore();
+  }
+  await setAgentEnabled(UID, peer, false);
+  await workspace.recoverPendingWorkspaces(UID);
+  expect((await spaces.listSpaces(UID)).filter(space => space.name === input.name)).toHaveLength(0);
+
+  await setAgentEnabled(UID, peer, true);
+  await workspace.recoverPendingWorkspaces(UID);
+  const recovered = (await spaces.listSpaces(UID)).filter(space => space.name === input.name);
+  expect(recovered).toHaveLength(1);
+  expect(recovered[0].extra_agents).toEqual(expect.arrayContaining([owner, peer]));
+});
+
+it('never restores a deleted workspace after interruption between the space write and receipt completion', async () => {
+  const workspace = await import('../../../src/main/features/personal_bot_workspace');
+  const spaces = await import('../../../src/main/features/spaces');
+  const input = { name: 'Deleted after write', requestId: crypto.randomUUID() };
+  const create = spaces.createSpace;
+  const fault = vi.spyOn(spaces, 'createSpace').mockImplementationOnce(async (...args) => {
+    const result = await create(...args);
+    if (result.ok === false) throw new Error(result.error);
+    throw new Error('interrupted after creation');
+  });
+  try {
+    await expect(workspace.createConfiguredWorkspace(UID, input)).rejects.toThrow('interrupted after creation');
+  } finally {
+    fault.mockRestore();
+  }
+  const created = (await spaces.listSpaces(UID)).find(space => space.name === input.name)!;
+  expect((await spaces.deleteSpace(UID, created.space_id)).ok).toBe(true);
+  await workspace.recoverPendingWorkspaces(UID);
+  expect(await spaces.getSpace(UID, created.space_id)).toBeFalsy();
+  await expect(workspace.createConfiguredWorkspace(UID, input)).rejects.toThrow(/unavailable|deleted/);
+});
+
+it('closes a pending workspace receipt when the space exists after an interrupted completion write', async () => {
+  const workspace = await import('../../../src/main/features/personal_bot_workspace');
+  const spaces = await import('../../../src/main/features/spaces');
+  const input = { name: 'Existing after write', requestId: crypto.randomUUID() };
+  const create = spaces.createSpace;
+  const fault = vi.spyOn(spaces, 'createSpace').mockImplementationOnce(async (...args) => {
+    const result = await create(...args);
+    if (result.ok === false) throw new Error(result.error);
+    throw new Error('interrupted after creation');
+  });
+  try {
+    await expect(workspace.createConfiguredWorkspace(UID, input)).rejects.toThrow('interrupted after creation');
+  } finally {
+    fault.mockRestore();
+  }
+  const file = workspace.workspaceRequestFile(UID, input.requestId);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).pending).toBeTruthy();
+  await workspace.recoverPendingWorkspaces(UID);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).pending).toBeUndefined();
+  expect((await spaces.listSpaces(UID)).filter(space => space.name === input.name)).toHaveLength(1);
 });

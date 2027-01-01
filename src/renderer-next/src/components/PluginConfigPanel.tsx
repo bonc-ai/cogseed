@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { clearPluginLegacyConfig, disconnectPluginAuth, readPluginInfo, runPluginHealth, savePluginConfig, startPluginAuth, type PluginInfo } from '../api/pluginUi';
+import { disconnectPluginAuth, readPluginInfo, runPluginHealth, savePluginConfig, startPluginAuth, type PluginInfo } from '../api/pluginUi';
 import type { PackageUiRow } from '../api/packages';
 import type { EduCapabilitiesResult } from '../api/eduAccount';
 import { buildEduConnectionModel, eduStatusLabelKey, eduStatusNoteKey, eduStatusTone } from '../eduSeedConnection';
@@ -36,7 +36,7 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
   const [error, setError] = useState('');
   const [form, setForm] = useState(EMPTY_FORM);
   const [formOpen, setFormOpen] = useState(false);
-  const [busy, setBusy] = useState<'save' | 'health' | 'auth' | 'legacy' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'health' | 'auth' | null>(null);
   const [authNotice, setAuthNotice] = useState('');
   const [authError, setAuthError] = useState('');
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -237,30 +237,6 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
     }
   }, [canHealth, form.api_key, generation, healthSkill, pkg.name]);
 
-  const clearLegacy = useCallback(async () => {
-    if (activeAction.current) return;
-    const account = generation.current;
-    const action = Symbol();
-    activeAction.current = action;
-    setBusy('legacy');
-    setActionError('');
-    setSaved('');
-    try {
-      const result = await clearPluginLegacyConfig(pkg.name);
-      if (account !== generation.current || activeAction.current !== action) return;
-      if (!result.ok) throw new Error(result.error || t('plugins.action_failed', '操作失败'));
-      setSaved(t('plugins.edu_legacy_cleared', '旧版密钥已清除'));
-      await loadInfo(true, true);
-    } catch (cause) {
-      if (account === generation.current && activeAction.current === action) setActionError(errorText(cause));
-    } finally {
-      if (account === generation.current && activeAction.current === action) {
-        activeAction.current = null;
-        setBusy(null);
-      }
-    }
-  }, [generation, loadInfo, pkg.name, t]);
-
   if (state === 'loading') {
     return <div className="state-row" role="status"><Icon name="loader" />{t('plugins.info_loading', '正在读取插件信息…')}</div>;
   }
@@ -350,14 +326,13 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
     const identityFact = identityText
       ? `${identityText}${eduModel.identity.person ? `（${eduModel.identity.person}）` : ''}`
       : '';
-    const platform = auth.server_url || info.config.server_url || '';
+    // 平台地址由主进程内置解析，这里只读展示；不再读取/展示旧配置里的可编辑地址。
+    const platform = auth.server_url || '';
     const methodLabel = eduModel.grantAuthorized
       ? t('plugins.edu_method_joint', '一次同意，教学与班级能力共用一份授权')
       : eduModel.linked
         ? t('plugins.edu_method_joint_expired', '联合授权（本机授权已失效）')
-        : eduModel.legacy
-          ? t('plugins.edu_method_legacy', '旧版手工密钥')
-          : t('plugins.edu_method_none', '未授权');
+        : t('plugins.edu_method_none', '未授权');
     const connectionFacts: Array<{ label: string; value: string; icon: string }> = [];
     if (platform) connectionFacts.push({ label: t('plugins.edu_fact_platform', '平台'), value: platform, icon: 'globe' });
     connectionFacts.push({ label: t('plugins.edu_fact_method', '授权方式'), value: methodLabel, icon: 'shield-check' });
@@ -376,8 +351,6 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
     const tone = eduStatusTone(eduModel.status);
     const authActionsDisabled = Boolean(busy) || !pkg.enabled;
     const hubLoginAvailable = Boolean(onEducationSignIn);
-    const manualKeyIgnored = info.config.manual_key_ignored === true || auth.method === 'oauth';
-    const hasManualKey = info.config.has_manual_key === true || info.config.configured;
     const renderAuthActions = () => {
       if (eduModel.status === 'connected') {
         return (
@@ -401,12 +374,6 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
             disabled={authActionsDisabled} attrs={{ 'data-plugin-auth-start': '' }} onClick={() => void startAuth()} />
         );
       }
-      if (eduModel.status === 'legacy') {
-        return (
-          <SharedButton role="primary" label={t('plugins.edu_migrate', '迁移到联合授权')}
-            disabled={authActionsDisabled} attrs={{ 'data-plugin-auth-start': '' }} onClick={() => void startAuth()} />
-        );
-      }
       if (eduModel.status === 'disconnected') {
         if (eduModel.hubSignedIn === false && hubLoginAvailable) {
           return (
@@ -421,86 +388,6 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
       }
       return null;
     };
-    const advancedLegacy = manualKeyIgnored ? (
-      hasManualKey ? (
-        <details className="plugins-config-advanced">
-          <summary>{t('plugins.edu_advanced', '高级')}</summary>
-          <div className="plugins-advanced-body">
-            <p className="plugins-advanced-title">{t('plugins.edu_legacy_title', '旧版手工 API Key')}</p>
-            <p className="plugins-config-note">{t('plugins.edu_legacy_ignored', '当前已启用联合授权，手工密钥不会生效。如需改用手工密钥，请先断开授权连接。')}</p>
-            <div className="plugins-advanced-actions">
-              <SharedButton role="secondary" label={t('plugins.edu_legacy_clear', '清除旧版密钥')}
-                disabled={Boolean(busy)} attrs={{ 'data-plugin-legacy-clear': '' }} onClick={() => void clearLegacy()} />
-            </div>
-          </div>
-        </details>
-      ) : null
-    ) : (
-      <details className="plugins-config-advanced" open={formOpen} onToggle={(event) => setFormOpen(event.currentTarget.open)}>
-        <summary>{t('plugins.edu_advanced', '高级')}</summary>
-        <div className="plugins-advanced-body">
-          <p className="plugins-advanced-title">{t('plugins.edu_legacy_title', '旧版手工 API Key')}</p>
-          <p className="plugins-config-note">{t('plugins.edu_legacy_note', '仅用于没有 CogSeed 账号或连接自建平台。联合授权是推荐方式。')}</p>
-          <div className="plugin-install-field">
-            <label htmlFor={`plugin-config-server-${pkg.name}`}>{t('plugins.config_server', '平台地址')}</label>
-            <input id={`plugin-config-server-${pkg.name}`} data-plugin-config-server value={form.server_url}
-              onChange={(event) => setField('server_url', event.target.value)} disabled={Boolean(busy)} autoComplete="url" />
-          </div>
-          <div className="plugins-config-fields">
-            <div className="plugin-install-field">
-              <label htmlFor={`plugin-config-key-${pkg.name}`}>{t('plugins.config_key', 'API Key')}</label>
-              <input id={`plugin-config-key-${pkg.name}`} data-plugin-config-key type="password" value={form.api_key}
-                onChange={(event) => setField('api_key', event.target.value)} disabled={Boolean(busy)}
-                placeholder={info.config.configured ? '••••••••' : ''} autoComplete="new-password" />
-              <p className="plugin-install-hint">{info.config.configured
-                ? t('plugins.config_key_set', '已配置（只写不回显，留空保持不变）')
-                : t('plugins.config_key_unset', '未配置')}</p>
-            </div>
-            <div className="plugin-install-field">
-              <label htmlFor={`plugin-config-role-${pkg.name}`}>{t('plugins.config_role', '角色')}</label>
-              <select id={`plugin-config-role-${pkg.name}`} data-plugin-config-role value={form.role}
-                onChange={(event) => setField('role', event.target.value)} disabled={Boolean(busy)}>
-                <option value="">{t('plugins.config_role_auto', '自动识别（推荐）')}</option>
-                <option value="student">{t('plugins.config_role_student', '学生')}</option>
-                <option value="teacher">{t('plugins.config_role_teacher', '教师')}</option>
-              </select>
-            </div>
-            <div className="plugin-install-field">
-              <label htmlFor={`plugin-config-student-${pkg.name}`}>{t('plugins.config_student_id', '学生/教师 ID')}</label>
-              <input id={`plugin-config-student-${pkg.name}`} data-plugin-config-student value={form.student_id}
-                onChange={(event) => setField('student_id', event.target.value)} disabled={Boolean(busy)} autoComplete="off" />
-            </div>
-            <div className="plugin-install-field">
-              <label htmlFor={`plugin-config-cohort-${pkg.name}`}>{t('plugins.config_cohort', '班级（可选）')}</label>
-              <input id={`plugin-config-cohort-${pkg.name}`} data-plugin-config-cohort value={form.cohort}
-                onChange={(event) => setField('cohort', event.target.value)} disabled={Boolean(busy)} autoComplete="off" />
-            </div>
-            <div className="plugin-install-field">
-              <label htmlFor={`plugin-config-course-${pkg.name}`}>{t('plugins.config_course', '课程（可选）')}</label>
-              <input id={`plugin-config-course-${pkg.name}`} data-plugin-config-course value={form.course_id}
-                onChange={(event) => setField('course_id', event.target.value)} disabled={Boolean(busy)} autoComplete="off" />
-            </div>
-          </div>
-          {actionError && <p className="plugin-install-error" role="alert">{actionError}</p>}
-          {saved && <p className="plugin-config-saved" role="status">{saved}</p>}
-          <div className="plugins-config-actions">
-            <SharedButton role="secondary" label={busy === 'save' ? t('plugins.busy', '处理中…') : t('plugins.config_save', '保存配置')}
-              disabled={Boolean(busy) || !info.enabled || !pkg.enabled} attrs={{ 'data-plugin-config-save': '' }} onClick={() => void save()} />
-            {canHealth && (
-              <SharedButton role="secondary" label={busy === 'health' ? t('plugins.busy', '处理中…') : t('plugins.config_test', '测试连接')}
-                disabled={Boolean(busy) || !pkg.enabled} attrs={{ 'data-plugin-health': '' }} onClick={() => void diagnose()} />
-            )}
-            {hasManualKey && (
-              <SharedButton role="secondary" label={t('plugins.edu_legacy_clear', '清除旧版密钥')}
-                disabled={Boolean(busy)} attrs={{ 'data-plugin-legacy-clear': '' }} onClick={() => void clearLegacy()} />
-            )}
-          </div>
-          {health === 'ok' && <p className="plugin-config-saved" role="status" data-plugin-health-result="ok">{t('plugins.config_test_ok', '连接正常')}</p>}
-          {health === 'error' && <p className="plugin-install-error" role="alert" data-plugin-health-result="error">{healthError}</p>}
-          <div className="plugin-install-hint">{t('plugins.health_hint', '由你主动触发；只使用已声明 health 的插件技能。')}</div>
-        </div>
-      </details>
-    );
     return (
       <section className="plugin-config-panel" aria-label={t('plugins.config_title', '平台配置')}
         data-plugin-info data-plugin-auth-state={auth.state} data-plugin-auth-method={auth.method}>
@@ -531,9 +418,13 @@ export function PluginConfigPanel({ pkg, t, generation, eduCapabilities, onOpenE
           )}
         </div>
         {authNotice && <p className="plugin-config-saved" role="status" data-plugin-auth-notice>{authNotice}</p>}
-        {authError && <p className="plugin-install-error" role="alert" data-plugin-auth-error>{authError}</p>}
+        {authError && (
+          <div className="state-card plugin-error plugins-edu-alert" role="alert" data-plugin-auth-error>
+            <Icon name="x-circle" />
+            <div><strong>{t('plugins.action_failed', '操作失败')}</strong><p>{authError}</p></div>
+          </div>
+        )}
         <EduSeedBindingActions t={t} generation={generation} onOpen={onOpenEducation} />
-        {advancedLegacy}
         {confirmDisconnect && (
           <div data-ui-modal-root="true" className="plugin-confirm">
             <div ref={disconnectDialog} className="plugin-confirm-panel" role="alertdialog" aria-modal="true"

@@ -15,6 +15,18 @@ type Tab = 'challenges' | 'submissions' | 'dashboard';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+function readForTab(tab: Tab): EduSeedRead {
+  if (tab === 'submissions') return { action: 'list-my-submissions' };
+  if (tab === 'dashboard') return { action: 'get-dashboard' };
+  return { action: 'list-challenges' };
+}
+
+function readMatchesTab(input: EduSeedRead, tab: Tab): boolean {
+  if (tab === 'submissions') return input.action === 'list-my-submissions' || input.action === 'get-evaluation';
+  if (tab === 'dashboard') return input.action === 'get-dashboard';
+  return input.action === 'list-challenges' || input.action === 'get-challenge';
+}
+
 const STATUS_META: Record<string, { labelKey: string; fallback: string; tone?: 'success' | 'attention' | 'critical' }> = {
   published: { labelKey: 'eduseed.bot.status.published', fallback: '已发布', tone: 'success' },
   accepted: { labelKey: 'eduseed.bot.status.accepted', fallback: '已通过', tone: 'success' },
@@ -145,6 +157,9 @@ export function EduSeedBot({ t, accountGeneration, targetId, onManagePlugin, onR
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string }>();
   const revision = useRef(0);
   const inFlight = useRef(false);
+  const tabRef = useRef<Tab | undefined>(undefined);
+  const lastRead = useRef<EduSeedRead | undefined>(undefined);
+  tabRef.current = tab;
 
   const refresh = useCallback(async () => {
     const operation = ++revision.current;
@@ -164,6 +179,7 @@ export function EduSeedBot({ t, accountGeneration, targetId, onManagePlugin, onR
       setResult(undefined);
       setError('');
       setTab(undefined);
+      lastRead.current = undefined;
       void refresh();
     };
     const off = window.cogseed?.onPushEvent?.('packages:auth-changed', (event) => {
@@ -186,23 +202,77 @@ export function EduSeedBot({ t, accountGeneration, targetId, onManagePlugin, onR
       const value = await work();
       if (current()) accept(value);
     } catch (cause) {
-      if (current()) setError(message(cause));
+      if (current()) {
+        // A failed read must not leave the previous successful result on screen:
+        // the empty state below would then present stale data as the latest answer.
+        setResult(undefined);
+        lastRead.current = undefined;
+        setError(message(cause));
+      }
     } finally {
       inFlight.current = false;
       if (account === accountGeneration.current) setBusy(false);
     }
   }, [accountGeneration]);
 
+  const refreshWorkbench = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    const operation = ++revision.current;
+    const account = accountGeneration.current;
+    const current = () => operation === revision.current && account === accountGeneration.current;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await loadEduSeedBot();
+      if (!current()) return;
+      setStatus(next);
+      const nextBot = next.bot;
+      const nextReady = nextBot?.state === 'ready' && (!targetId || targetId === nextBot.id);
+      if (!nextReady) {
+        setResult(undefined);
+        lastRead.current = undefined;
+        return;
+      }
+      const allowed: Tab[] = next.role === 'teacher'
+        ? ['dashboard']
+        : next.role === 'admin'
+          ? ['challenges']
+          : ['challenges', 'submissions'];
+      const visibleTab = tabRef.current;
+      const nextTab: Tab = visibleTab && allowed.includes(visibleTab)
+        ? visibleTab
+        : next.role === 'teacher' ? 'dashboard' : 'challenges';
+      if (nextTab !== visibleTab) setTab(nextTab);
+      const previous = lastRead.current;
+      const input = previous && readMatchesTab(previous, nextTab) ? previous : readForTab(nextTab);
+      const value = await readEduSeedCourse(nextBot.id, input);
+      if (!current()) return;
+      if (tabRef.current === nextTab || tabRef.current === undefined) setResult(value);
+    } catch (cause) {
+      if (current()) {
+        setResult(undefined);
+        lastRead.current = undefined;
+        setError(message(cause));
+      }
+    } finally {
+      inFlight.current = false;
+      if (account === accountGeneration.current) setBusy(false);
+    }
+  }, [accountGeneration, targetId]);
+
   const bot = status?.bot;
   const ready = bot?.state === 'ready' && (!targetId || targetId === bot.id);
   const readTab: Tab = status?.role === 'teacher' ? 'dashboard' : 'challenges';
   const run = useCallback((input: EduSeedRead) => {
-    if (ready) void doWork(() => readEduSeedCourse(bot.id, input), setResult);
+    if (!ready) return;
+    void doWork(() => readEduSeedCourse(bot.id, input), (value) => {
+      lastRead.current = input;
+      setResult(value);
+    });
   }, [bot, ready, doWork]);
   const loadTab = useCallback((next: Tab) => {
-    if (next === 'challenges') run({ action: 'list-challenges' });
-    else if (next === 'submissions') run({ action: 'list-my-submissions' });
-    else if (next === 'dashboard') run({ action: 'get-dashboard' });
+    run(readForTab(next));
   }, [run]);
   const selectTab = (next: Tab) => {
     setError('');
@@ -309,7 +379,8 @@ export function EduSeedBot({ t, accountGeneration, targetId, onManagePlugin, onR
         </div>
         <div className="eduseed-header-actions">
           <SharedButton role="ghost" label={t('common.refresh', '刷新')} icon="refresh" disabled={busy}
-            onClick={() => void refresh()} />
+            attrs={{ 'data-eduseed-refresh': '' }}
+            onClick={() => void refreshWorkbench()} />
           {ready && <SharedButton role="secondary" label={t('eduseed.bot.connection', '平台授权')}
             onClick={onManagePlugin} />}
         </div>
@@ -338,16 +409,17 @@ export function EduSeedBot({ t, accountGeneration, targetId, onManagePlugin, onR
         <section className="eduseed-card eduseed-body">
           {boardHeader}
           {busy && <p role="status" className="state-row eduseed-loading">{t('common.loading', '加载中…')}</p>}
-          {!busy && result && <div className="eduseed-result" data-eduseed-result={result.action}>
+          {!busy && result && <div data-eduseed-result={result.action}>
             <EduSeedResults result={result} t={t} onRead={run} />
           </div>}
-          {!busy && !result && <p className="state-row eduseed-empty">
+          {!busy && !result && !error && <p className="state-row eduseed-empty">
             {t('eduseed.bot.empty', '平台暂未返回记录。')}
           </p>}
         </section>
       </>}
 
-      {bot && bot.state !== 'recycled' && bot.state !== 'creating' && (!targetId || targetId === bot.id) && (
+      {bot && bot.state !== 'recycled' && bot.state !== 'creating'
+        && (!targetId || targetId === bot.id || bot.state === 'deleting') && (
         <details className="eduseed-card eduseed-settings">
           <summary>{t('eduseed.lifecycle.settings', '教育 BOT 设置')}</summary>
           <div className="eduseed-settings-body">

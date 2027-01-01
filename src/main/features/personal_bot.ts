@@ -70,7 +70,7 @@ export class PersonalBotError extends Error {
   }
 }
 
-/** 打开方式：`latest` 复用最近会话（不存在时创建），`new` 总是新建。 */
+/** 两种旧入口均打开助手当前空间的主对话。 */
 export type PersonalBotOpenMode = 'latest' | 'new';
 
 export interface OpenPersonalBotConversationInput {
@@ -88,6 +88,7 @@ export interface PersonalBotSummary {
   color?: string;
   enabled: boolean;
   source: Agent['source'];
+  model_policy?: 'locked' | 'agent_default';
 }
 
 export interface PersonalBotSessionSummary {
@@ -97,6 +98,7 @@ export interface PersonalBotSessionSummary {
   updated_at: string;
   space_id: string | null;
   checkpoint_branch?: true;
+  resumable?: true;
 }
 
 export interface PersonalBotSessionGroup {
@@ -110,7 +112,7 @@ export interface PersonalBotSessionGroup {
 export interface OpenPersonalBotConversationResult {
   bot: PersonalBotSummary;
   conversation_id: string;
-  /** true 表示这次打开新建了会话（mode=new 或首个 latest）。 */
+  /** true 表示此次首次建立主对话。 */
   created: boolean;
 }
 
@@ -135,6 +137,8 @@ async function projection(userId: string, agent: Agent, proof?: ReadInputProof):
     ...(agent.color ? { color: agent.color } : {}),
     enabled: await isPersonalBotAvailable(userId, agent, proof),
     source: agent.source,
+    ...(agent.creator_binding ? { model_policy: 'locked' as const }
+      : agent.default_model ? { model_policy: 'agent_default' as const } : {}),
   };
 }
 
@@ -213,7 +217,7 @@ export async function resolvePersonalBotAgent(
 
 /** Used/explicitly added native assistants only. The full Agent catalog is
  * separate; installation alone never populates the navigation shelf. */
-export async function listPersonalBotBots(userId: string): Promise<PersonalBotSummary[]> {
+export async function listPersonalBotBots(userId: string, options: { includeHidden?: boolean } = {}): Promise<PersonalBotSummary[]> {
   const [agents, explicitIds, usedIds, hiddenIds] = await Promise.all([
     listAgentsForUser(userId), readPersonalBotShelfIds(userId), listUsedAssistantIds(userId),
     readHiddenPersonalBotShelfIds(userId),
@@ -222,7 +226,8 @@ export async function listPersonalBotBots(userId: string): Promise<PersonalBotSu
   // definition, history and workbench readable; the full Agent catalog is the
   // independent recovery path.
   const hidden = new Set(hiddenIds);
-  const visible = new Set([...explicitIds, ...usedIds].filter((id) => !hidden.has(id)));
+  const visible = new Set([...explicitIds, ...usedIds, ...(options.includeHidden ? hiddenIds : [])]
+    .filter((id) => options.includeHidden || !hidden.has(id)));
   const rows = await Promise.all(agents.filter(agent => visible.has(agent.agent_id) && isPersonalBotDefinition(agent))
     .map((agent) => projection(userId, agent)));
   return rows.sort((a, b) => {
@@ -234,7 +239,14 @@ export async function listPersonalBotBots(userId: string): Promise<PersonalBotSu
 /** Explicit Use/add records membership without opening a chat or running a
  * task. Eligibility is checked locally; send still owns fresh authorization.
  * Disabled assistants may be re-added (membership must not enable them). */
-export async function addPersonalBotToShelf(userId: string, agentId: unknown): Promise<PersonalBotSummary> {
+export async function addPersonalBotToShelf(userId: string, agentId: unknown, requestId?: string): Promise<PersonalBotSummary> {
+  if (requestId !== undefined) {
+    if (typeof agentId !== 'string' || !safeId(agentId)) throw new Error('invalid assistant id');
+    const { completePersonalAssistantCreation } = await import('./personal_bot_creation');
+    const created = await completePersonalAssistantCreation(userId, requestId, agentId);
+    if (!created) throw new Error('assistant creation unavailable');
+    return projection(userId, created);
+  }
   const agent = await resolvePersonalBotAgent(userId, agentId);
   await addPersonalBotShelfId(userId, agent.agent_id);
   return projection(userId, agent);
@@ -251,6 +263,11 @@ export async function setPersonalBotShelfVisibility(userId: string, agentId: unk
   return hidden;
 }
 
+export function isResumablePersonalBotSession(conversation: Conversation): boolean {
+  return conversation.kind === 'normal' && !conversation.deleted_at && !!conversation.personal_bot_agent_id
+    && (!!conversation.space_id || (conversation.personal_bot_default_scope === true && !conversation.project_id));
+}
+
 export function sessionSummary(conversation: Conversation): PersonalBotSessionSummary {
   return {
     conversation_id: conversation.conversation_id,
@@ -259,6 +276,7 @@ export function sessionSummary(conversation: Conversation): PersonalBotSessionSu
     updated_at: conversation.updated_at,
     space_id: conversation.space_id || null,
     ...(conversation.kind === 'checkpoint-branch' ? { checkpoint_branch: true as const } : {}),
+    ...(isResumablePersonalBotSession(conversation) ? { resumable: true as const } : {}),
   };
 }
 
@@ -429,11 +447,32 @@ export async function listPersonalBotSessions(
   limit = 20,
   spaceId?: unknown,
   offset = 0,
+  conversationIds?: unknown,
 ): Promise<PersonalBotSessionSummary[]> {
+  let ids: Set<string> | undefined;
+  if (conversationIds !== undefined) {
+    if (!Array.isArray(conversationIds) || conversationIds.length > 100
+      || conversationIds.some(id => typeof id !== 'string' || !safeId(id))) {
+      throw new Error('invalid history selection');
+    }
+    ids = new Set(conversationIds);
+  }
   const agent = await resolvePersonalBotAgent(userId, agentId);
   const scope = spaceId === undefined ? undefined : normalizePersonalBotSpace(spaceId);
-  const rows = await listPersonalBotConversations(userId, agent.agent_id, 0, scope);
-  return rows.slice(offset, limit > 0 ? offset + limit : undefined).map(sessionSummary);
+  const rows = await listPersonalBotConversations(userId, agent.agent_id, 0, scope, ids);
+  if (!ids) return rows.slice(offset, limit > 0 ? offset + limit : undefined).map(sessionSummary);
+  // An id is a filter, never proof of membership. Recheck current read
+  // access per space before returning even a historical title to the board.
+  const allowed = new Set<string>();
+  for (const space of new Set(rows.map(row => row.space_id))) {
+    if (!space) continue;
+    try {
+      await validatePersonalBotSpace(userId, space, agent.agent_id, undefined, 'read');
+      allowed.add(space);
+    } catch { /* Unavailable or revoked workspace. */ }
+  }
+  return rows.filter(row => !row.space_id || allowed.has(row.space_id))
+    .slice(offset, offset + limit).map(sessionSummary);
 }
 
 function normalizePersonalBotSpace(spaceId: unknown): string | null {
@@ -454,7 +493,8 @@ export async function validatePersonalBotSpace(
   operation: 'read' | 'execute' = 'execute',
 ): Promise<ReadonlySet<string> | undefined> {
   if (spaceId === null) return;
-  const { inspectSpaceScope } = await import('./spaces');
+  const { inspectSpaceScope, isGroupSpaceId } = await import('./spaces');
+  if (isGroupSpaceId(spaceId)) throw new PersonalBotError('group space is not personal', 'space_unavailable');
   const scope = await inspectSpaceScope(userId, spaceId, { strict: true, proof, operation });
   if (scope.state === 'unverifiable') {
     throw new PersonalBotError('personal bot space is unavailable', 'space_unavailable');
@@ -478,9 +518,10 @@ export async function listPersonalBotSessionGroups(
     if (!grouped.has(spaceId)) grouped.set(spaceId, []);
     grouped.get(spaceId)!.push(row);
   }
-  const { getSpace, listReceptionSpacesReadOnly, resolveSpaceScope } = await import('./spaces');
+  const { getSpace, listReceptionSpacesReadOnly, resolveSpaceScope, isGroupSpaceId } = await import('./spaces');
   const spaces = await listReceptionSpacesReadOnly(userId);
   const availableSpaces = await Promise.all(spaces.map(async (space) => {
+    if (isGroupSpaceId(space.space_id)) return null;
     const scope = await resolveSpaceScope(userId, space.space_id);
     return !scope || scope.agents.includes(agent.agent_id) ? space : null;
   }));
@@ -543,20 +584,11 @@ export async function createPersonalBotRoutineConversation(userId: string, input
   return stored!;
 }
 
-/**
- * 从智能体入口打开个人 Bot 工作台。
- *
- * - `latest`：最近会话（按 updated_at 倒序，同刻按会话 ID 稳定排序），
- *   没有则在同一 Bot 的串行区里创建一个；并发两次只得到一个 CID。
- * - `new`：总是新建一条独立记录的会话。
- *
- * 打开本身不产生模型请求，也不写消息。
- */
+/** 兼容旧入口的 new 请求。打开和普通发送共用主对话，打开本身不写消息。 */
 export async function openPersonalBotConversation(
   userId: string,
   input: OpenPersonalBotConversationInput = {},
 ): Promise<OpenPersonalBotConversationResult> {
-  const mode: PersonalBotOpenMode = input.mode === 'new' ? 'new' : 'latest';
   if (input.mode !== undefined && input.mode !== 'latest' && input.mode !== 'new') {
     throw new PersonalBotError('unsupported personal bot open mode', 'invalid_mode');
   }
@@ -564,19 +596,10 @@ export async function openPersonalBotConversation(
   const bot = await projection(userId, agent);
   const spaceId = normalizePersonalBotSpace(input.spaceId);
   await validatePersonalBotSpace(userId, spaceId, agent.agent_id);
-  if (mode === 'new') {
-    const conversation = await createConversation(userId, {
-      agentId: agent.agent_id,
-      personalBotAgentId: agent.agent_id,
-      ...(spaceId ? { spaceId } : { personalBotDefaultScope: true as const }),
-    });
-    await _assignFloor(userId, conversation.conversation_id, agent.agent_id);
-    log.info(`opened personal bot conversation user=${userId} agent=${agent.agent_id} cid=${conversation.conversation_id} mode=new`);
-    return { bot, conversation_id: conversation.conversation_id, created: true };
-  }
-  const { conversation, created } = await ensurePersonalBotConversation(userId, agent.agent_id, spaceId);
+  const { conversation, created } = await ensurePersonalBotConversation(userId, agent.agent_id, spaceId, {
+  });
   await _assignFloor(userId, conversation.conversation_id, agent.agent_id);
-  log.info(`opened personal bot conversation user=${userId} agent=${agent.agent_id} cid=${conversation.conversation_id} mode=latest created=${created}`);
+  log.info(`opened personal bot conversation user=${userId} agent=${agent.agent_id} cid=${conversation.conversation_id} created=${created}`);
   return { bot, conversation_id: conversation.conversation_id, created };
 }
 

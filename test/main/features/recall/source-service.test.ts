@@ -6,7 +6,7 @@ import {
   normalizeCognitionSourceRefs,
   normalizeCognitionSourceRefsForWrite,
   redactSourceExcerpt,
-} from '../../../../src/main/features/recall/source-service';
+} from '../../../../src/main/features/cognition/source-service';
 import { assertNotForbiddenToPersist } from '../../../../src/main/util/cognition-sensitivity';
 
 describe('Recall CognitionSourceRef normalization', () => {

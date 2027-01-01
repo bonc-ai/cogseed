@@ -22,7 +22,7 @@ export function KnowledgeGraphReview({ t }: { t: T }) {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const title = t('kb.workbench.math_graph_review', '审核数学图谱');
+  const title = t('kb.workbench.math_graph_review', '审核数学知识图谱');
 
   const run = async (action?: () => Promise<unknown>) => {
     if (lock.current) return;
@@ -61,7 +61,7 @@ export function KnowledgeGraphReview({ t }: { t: T }) {
   ];
 
   return <>
-    <SharedButton role="ghost" label={title} attrs={{ 'data-kb-graph-review': true }}
+    <SharedButton size="sm" role="ghost" label={title} attrs={{ 'data-kb-graph-review': true }}
       onClick={() => { setOpen(true); void run(); }} />
     {open && <ContactsDialog title={title} initialFocus="[data-kb-graph-close]"
       onClose={() => { if (!busy) setOpen(false); }} footer={

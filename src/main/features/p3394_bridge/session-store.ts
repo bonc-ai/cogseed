@@ -7,6 +7,7 @@
  * keys remain on disk for historical requests, including keys carrying a goal.
  * Sessions persist by atomic replacement and survive restarts.
  */
+import { existsSync } from 'node:fs';
 import { p3394StateFile } from './runtime-paths';
 import { genId12, readJsonSync, writeJsonSync } from '../../storage';
 
@@ -26,14 +27,21 @@ function sessionFile(): string {
 }
 
 function load(): P3394SessionFile {
-  const raw = readJsonSync<Partial<P3394SessionFile>>(sessionFile());
-  if (raw && raw.schema_version === SCHEMA_VERSION && raw.sessions && typeof raw.sessions === 'object') {
+  const file = sessionFile();
+  // An unreadable index must never become a fresh session and overwrite
+  // every other assistant's binding on the next persist.
+  let raw: Partial<P3394SessionFile>;
+  try { raw = readJsonSync<Partial<P3394SessionFile>>(file, { strict: true }); }
+  catch { throw new Error('p3394_session_index_unavailable'); }
+  if (raw && raw.schema_version === SCHEMA_VERSION && raw.sessions && typeof raw.sessions === 'object'
+    && !Array.isArray(raw.sessions)) {
     return {
       schema_version: SCHEMA_VERSION,
       sessions: raw.sessions as Record<string, string>,
       updated: raw.updated && typeof raw.updated === 'object' ? raw.updated as Record<string, string> : {},
     };
   }
+  if (existsSync(file)) throw new Error('p3394_session_index_unavailable');
   return { schema_version: SCHEMA_VERSION, sessions: {}, updated: {} };
 }
 
@@ -45,6 +53,16 @@ function keyFor(scopeKey: string, peer: string): string {
   return (scopeKey || 'global') + '\u0000' + peer;
 }
 
+/** Reconcile a retained wire without allocating a new session, touching
+ * timestamps or adopting a legacy goal binding. Missing evidence fails closed. */
+export function assertSessionBinding(scopeKey: string, peer: string, sessionId: string): void {
+  const { sessions } = load();
+  const key = keyFor(scopeKey, peer);
+  if (!Object.hasOwn(sessions, key) || typeof sessionId !== 'string' || !sessionId.trim() || sessions[key] !== sessionId) {
+    throw new Error('p3394_session_binding_invalid');
+  }
+}
+
 /**
  * Returns the stable session id for (scope, peer), allocating + persisting
  * one on first use. Safe for concurrent callers (single-threaded event loop;
@@ -54,7 +72,8 @@ export function sessionFor(scopeKey: string, peer: string): string {
   const file = load();
   const key = keyFor(scopeKey, peer);
   const existing = file.sessions[key];
-  if (existing) {
+  if (Object.hasOwn(file.sessions, key)) {
+    if (typeof existing !== 'string' || !existing.trim()) throw new Error('p3394_session_binding_invalid');
     file.updated[existing] = new Date().toISOString();
     persist(file);
     return existing;

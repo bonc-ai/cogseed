@@ -240,6 +240,19 @@ describe('checkForUpdates', () => {
     expect(result.error).toBeTruthy();
   });
 
+  it('probes a missing dev hub once on boot and still retries a manual check', async () => {
+    delete process.env.COGSEED_API_BASE_URL;
+    const fetch = stubFetch(async () => latestResponse(infoFixture()));
+    fetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const automatic = await updater.checkForUpdates(UID, { manual: false });
+    expect(automatic.checked).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const manual = await updater.checkForUpdates(UID, { manual: true });
+    expect(manual.has_update).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it('fails silently on non-zero envelope code', async () => {
     stubFetch(async () => new Response(JSON.stringify({ code: 1, msg: 'boom' })));
     const result = await updater.checkForUpdates(UID, { now: 1_000 });

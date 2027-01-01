@@ -76,6 +76,13 @@ describe('dependency / permission hash evidence', () => {
     expect(currentPermissionHash(skillDir({ 'SKILL.md': SKILL_MD }))).toBe(PERMISSION_HASH_NONE);
   });
 
+  it('keeps malformed permission evidence distinct from an absent declaration', () => {
+    const invalid = ['runtime_contracts: gateway_only', '{"runtime_contracts":false}', '[]'];
+    const hashes = invalid.map(raw => currentPermissionHash(skillDir({ 'SKILL.md': SKILL_MD, 'schemas.json': raw })));
+    expect(hashes).not.toContain(PERMISSION_HASH_NONE);
+    expect(new Set(hashes).size).toBe(invalid.length);
+  });
+
   it('dependency hash tracks manifest files and the declared section, not prose', () => {
     const base = skillDir({ 'SKILL.md': SKILL_MD });
     const h1 = currentDependencyHash(base);

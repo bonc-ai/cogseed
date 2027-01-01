@@ -1,9 +1,10 @@
 // Composer references belong to one pinned submission. They never mutate
 // conversation.task_references or inherit the rest of the source message.
 import * as path from 'node:path';
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { composerReferencesSchema, type ComposerReference } from '../../../shared/personal-bot-thread-contract';
-import { readJsonl, safeId } from '../../storage';
+import { cogSeedRequestFingerprint } from '../cogseed_backend/request-fingerprint';
+import { findJsonlRecord, readJsonl, safeId } from '../../storage';
 import { conversationMessageReadFile } from '../../util/project-layout';
 import { MD_RECORD_REF_RE } from '../cognition/ontology-md/ref-id';
 import type { ChatMessageReference, GroupMessage } from './visibility';
@@ -63,7 +64,7 @@ export async function prepareComposerBatch(userId: string, input: {
       guards.push(captureFile(file));
       sources.set(cid, (await readJsonl<GroupMessage>(file, 100_000)).reverse());
     }
-    const row = sources.get(cid)!.find(m => safeId(m.id) && !m.deleted_at && !m.dispatch
+    const row = sources.get(cid)!.find(m => safeId(m.id) && !m.deleted_at && !m.deleted_by_user && !m.dispatch
       && (m.attachments?.includes(name) || m.produced?.some(p => typeof p === 'string' && path.basename(p) === name)
         || m.artifacts?.some(a => (a.title || a.id) === name && !a.source_cid)));
     if (!row) throw new Error(INVALID_BATCH);
@@ -102,7 +103,7 @@ export async function prepareComposerBatch(userId: string, input: {
       (ref.produced ??= []).push(file);
     }
   }
-  const projection = assetIds.length ? await (await import('../recall/context-projection')).prepareComposerProjection(
+  const projection = assetIds.length ? await (await import('../cognition/pinned-context')).prepareComposerPins(
     userId, { ...input, agentId: target.personal_bot_agent_id, assetIds }) : undefined;
   const check = () => {
     if (!input.isCurrent()) throw new Error(INVALID_BATCH);
@@ -118,5 +119,69 @@ export async function prepareComposerBatch(userId: string, input: {
       await projection?.stage(check);
       return check;
     },
+  };
+}
+
+/** Bind just the selected locators and immutable source identity. Reopening a
+ * message by id must never add its other files or its own reference bundle. */
+export async function captureInviteResources(
+  userId: string, cid: string, ownerId: string, spaceId: string | null,
+  references: readonly ChatMessageReference[], attachments: readonly string[],
+) {
+  const { readConversationSourceSync, captureConversationSourceScopeGuard } = await import('../chats');
+  const { resolveAttachmentAbsPath } = await import('../chat_attachments');
+  const guards: Array<() => void> = [];
+  const identities: unknown[] = [];
+  const fileIdentity = (file: string) => {
+    const stat = lstatSync(file, { bigint: true });
+    if (!stat.isFile()) throw new Error(INVALID_BATCH);
+    return JSON.stringify([realpathSync(file), ...[stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)]);
+  };
+  const bindFile = (file: string) => {
+    const identity = fileIdentity(file);
+    identities.push(identity);
+    guards.push(() => { if (identity !== fileIdentity(file)) throw new Error(INVALID_BATCH); });
+  };
+  const bindAttachment = (source: string, name: string) => {
+    const file = resolveAttachmentAbsPath(userId, source, name);
+    if (!file.ok || file.kind === 'folder' || name !== name.trim()) throw new Error(INVALID_BATCH);
+    bindFile(file.absPath);
+  };
+  for (const name of attachments) bindAttachment(cid, name);
+  for (const ref of references) {
+    const source = readConversationSourceSync(userId, ref.source_cid);
+    if (!source || source.personal_bot_agent_id !== ownerId || (source.space_id ?? null) !== spaceId) {
+      throw new Error(INVALID_BATCH);
+    }
+    guards.push(captureConversationSourceScopeGuard(userId, source));
+    const file = conversationMessageReadFile(userId, ref.source_cid);
+    if (ref.source_cid !== cid) guards.push(captureFile(file));
+    const row = await findJsonlRecord<GroupMessage>(file, m => m.id === ref.source_msg_id);
+    if (!row || row.deleted_at || row.deleted_by_user || row.dispatch || row.from !== ref.from_actor
+      || row.ts !== ref.source_ts || !(row.text || '').startsWith(ref.text)) throw new Error(INVALID_BATCH);
+    identities.push([source.project_id ?? null, row.id, row.text, row.from, row.ts]);
+    for (const { name } of ref.attachments ?? []) {
+      if (!row.attachments?.includes(name)) throw new Error(INVALID_BATCH);
+      bindAttachment(ref.source_cid, name);
+    }
+    for (const output of ref.produced ?? []) {
+      if (!row.produced?.includes(output)) {
+        const artifacts = await import('../chat_artifacts');
+        if (!row.artifacts?.some(a => {
+          if (a.source_cid) return false;
+          const index = artifacts.resolveArtifactFilePath(userId, ref.source_cid, a.id, 'index.html');
+          const inspection = artifacts.inspectArtifactIndex(userId, ref.source_cid, a.id);
+          return index.ok && index.absPath === output && inspection.ok && inspection.status === 'ok';
+        })) throw new Error(INVALID_BATCH);
+      }
+      bindFile(output);
+    }
+  }
+  const assertCurrent = () => { for (const guard of guards) guard(); };
+  assertCurrent();
+  return {
+    fingerprint: references.length || attachments.length
+      ? cogSeedRequestFingerprint('submit', { ownerId, spaceId, references, attachments, identities }) : undefined,
+    assertCurrent,
   };
 }

@@ -9,7 +9,7 @@ import * as path from 'node:path';
 vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
-vi.mock('../../../../src/main/features/recall/agent-read-accounting', () => ({
+vi.mock('../../../../src/main/features/cognition/agent-read-accounting', () => ({
   recordAssetAgentReads: vi.fn(async () => {}),
 }));
 
@@ -95,7 +95,7 @@ describe('cognition bound receipt 单元', () => {
   it('读侧跳过形状不对的历史记录，不当作证据', async () => {
     const { recordCognitionBoundReceipt, listCognitionBoundReceipts } = await import('../../../../src/main/features/cognition_kernel');
     await recordCognitionBoundReceipt('u1', 'turn-1', 'synthetic_task', fixtureCheck());
-    const { appendRecallJsonlRecord } = await import('../../../../src/main/features/recall/store');
+    const { appendRecallJsonlRecord } = await import('../../../../src/main/features/cognition/store');
     // 形状不对但行本身合法（id 不符合回执模式）：读侧校验须跳过它
     await appendRecallJsonlRecord('u1', 'cognition-bound-receipts', 'events',
       { schemaVersion: 1, ownerId: 'u1', id: 'cbound-legacy-xxxx' });

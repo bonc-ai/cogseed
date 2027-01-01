@@ -22,7 +22,7 @@ const tmpDirs: string[] = [];
 const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
 const itOnNonWindows = process.platform === 'win32' ? it.skip : it;
 // Deep-scan enforcement needs the engine; the open-source tree ships without it.
-const engineCheckedIn = fs.existsSync(path.join(__dirname, '../../resources/guardrail/skill-sentry'));
+const engineCheckedIn = fs.existsSync(path.join(__dirname, '../../../resources/guardrail/skill-sentry'));
 
 function pkgsDir(): string {
   return path.join(wsRoot, TEST_UID, 'local', 'packages');

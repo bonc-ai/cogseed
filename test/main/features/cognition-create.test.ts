@@ -6,7 +6,7 @@ import path from 'node:path';
 const interaction = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/main/features/chat_events/interaction-hub', async original => ({ ...await original<typeof import('../../../src/main/features/chat_events/interaction-hub')>(), requestInteraction: interaction }));
 vi.mock('../../../src/main/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
-vi.mock('../../../src/main/features/recall/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
+vi.mock('../../../src/main/features/cognition/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
 vi.mock('../../../src/main/features/kb_indexer', () => ({ enqueue: () => {}, kbEvents: { on: () => {}, off: () => {}, emit: () => {} } }));
 vi.mock('../../../src/main/features/search', () => ({ upsertContext: () => {}, dropContext: () => {}, invalidateChatDisplayCatalog: () => {} }));
 
@@ -73,5 +73,33 @@ describe('createCognition retired 6-table targets & schema validation', () => {
     expect(error).toMatchObject({ code: 'invalid_input' });
     const issues = (error.details ?? {}).issues as Array<{ path: string; message: string }>;
     expect(issues.some(issue => issue.path === 'reason' && /Required/i.test(issue.message))).toBe(true);
+  });
+
+  it('formats buildDirectSkillBody with standard Markdown section headings matching ontology prose', async () => {
+    const { buildDirectSkillBody } = await import('../../../src/main/features/cognition/create-service');
+    const plain = buildDirectSkillBody({
+      title: '对外汇报排版检查',
+      statement: '按叙事、版式、像素、实机四层逐项核对。',
+      value: '避免投屏现场出现文字压块与缺字。',
+      contentCategory: 'method',
+      suggestedScope: 'general',
+      applicableWhen: ['对外汇报 PPT 交付前'],
+      forbiddenWhen: ['仅需纯文字大纲时'],
+    });
+    expect(plain).toContain('# 对外汇报排版检查');
+    expect(plain).toContain('## 何时使用\n\n- 对外汇报 PPT 交付前');
+    expect(plain).toContain('## 不适用\n\n- 仅需纯文字大纲时');
+    expect(plain).toContain('## 执行要点\n\n按叙事、版式、像素、实机四层逐项核对。');
+    expect(plain).toContain('## 价值与目标\n\n避免投屏现场出现文字压块与缺字。');
+
+    const alreadyStructured = buildDirectSkillBody({
+      title: '结构化技能',
+      statement: '## 一、准备\n- 检查源数据\n\n## 二、校验\n- 核对口径',
+      value: '',
+      contentCategory: 'method',
+      suggestedScope: 'general',
+    });
+    expect(alreadyStructured).not.toContain('## 执行要点');
+    expect(alreadyStructured).toContain('## 一、准备');
   });
 });

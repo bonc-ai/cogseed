@@ -26,7 +26,14 @@ export async function listBotWorkspaces(assistantId: string): Promise<SpaceItem[
 export const workspaceHistory = z.object({
   conversation_id: z.string(), title: z.string(), updated_at: z.string(), space_id: z.string().nullable(),
   checkpoint_branch: z.literal(true).optional(),
+  resumable: z.literal(true).optional(),
 });
+
+export function listBotSessions(agentId: string, spaceId: string | null | undefined, limit: number, conversationIds?: readonly string[]) {
+  return invokeContract({
+    channel: 'personal_bot.list_sessions', result: z.object({ sessions: z.array(workspaceHistory) }),
+  }, { agentId, limit, ...(conversationIds ? { conversationIds } : {}), ...(spaceId === undefined ? {} : { spaceId }) });
+}
 
 export function restoreBotWorkspace(assistantId: string) {
   return invokeContract({
@@ -61,11 +68,11 @@ export async function addBotWorkspaceMember(assistantId: string, spaceId: string
   }, { assistantId, spaceId, agentId });
 }
 
-export async function createBotWorkspaceMember(assistantId: string, spaceId: string, name: string, agentId?: string) {
+export async function createBotWorkspaceMember(assistantId: string, spaceId: string, name: string, requestId: string) {
   return invokeContract({
     channel: 'personal_bot.workspace_create_member',
     result: z.union([partialMemberReceipt, memberReceipt]),
-  }, { assistantId, spaceId, ...(agentId ? { agentId } : { name }) });
+  }, { assistantId, spaceId, name, requestId });
 }
 
 export async function readBotWorkspaceSkills(assistantId: string, spaceId: string) {

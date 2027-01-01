@@ -5,10 +5,10 @@ import * as path from 'node:path';
 const mocks = vi.hoisted(() => ({ conversation: vi.fn(), page: vi.fn(), enabled: vi.fn(), resolve: vi.fn(), warm: vi.fn() }));
 vi.mock('../../../../src/main/features/chats', () => ({ getConversation: mocks.conversation, getMessagesPage: mocks.page }));
 vi.mock('../../../../src/main/features/chat_attachments', () => ({ resolveAttachmentAbsPath: mocks.resolve, warmConversationSpace: mocks.warm }));
-vi.mock('../../../../src/main/features/recall/source-control', () => ({ isCognitionSourceEnabled: mocks.enabled }));
-import { readLocatedSource, resolveLegacyOntologySource } from '../../../../src/main/features/recall/source-locator';
-import { normalizeCognitionSourceRef, normalizeCognitionSourceRefs } from '../../../../src/main/features/recall/source-service';
-import { cognitionAttachmentSourceId } from '../../../../src/main/features/recall/source-identity';
+vi.mock('../../../../src/main/features/cognition/source-control', () => ({ isCognitionSourceEnabled: mocks.enabled }));
+import { readLocatedSource, resolveLegacyOntologySource } from '../../../../src/main/features/cognition/source-locator';
+import { normalizeCognitionSourceRef, normalizeCognitionSourceRefs } from '../../../../src/main/features/cognition/source-service';
+import { cognitionAttachmentSourceId } from '../../../../src/main/features/cognition/source-identity';
 
 let root: string;
 const quote = '合成项目预计测试通过后可用，尚未确认上线日期。';

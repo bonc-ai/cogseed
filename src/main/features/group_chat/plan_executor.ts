@@ -44,6 +44,8 @@ export interface TurnFinishedEvent {
   planInteraction?: 'open' | 'closed';
   /** Files written via local-exec tools during this turn. */
   produced: string[];
+  /** Host-observed interactive artifacts are also visible without a caption. */
+  hasArtifacts?: boolean;
   /** Agents created or updated from `<agent>...</agent>` containers
    * (commander only). One entry per successfully applied container. */
   createdAgents?: Array<{ agent_id: string; name: string; kind: 'created' | 'updated' }>;
@@ -106,7 +108,7 @@ export async function onTurnFinished(
  * second empty commander bubble would be redundant. Real config / auth errors
  * surface as an errorBubble.
  *
- * agent empty-final → always persist '(no reply)'.
+ * agent empty-final without a visible side effect → persist '(no reply)'.
  */
 function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
   if (evt.aborted) {
@@ -117,10 +119,10 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
   // agent emits ONLY an `agent-input-form` block — bus's form extraction
   // strips it, leaving finalText empty; without this check we'd fall to the
   // "agent empty" branch and replace the form with "(no reply)".
-  const hasSideEffect = !!evt.form || (!!evt.createdAgents && evt.createdAgents.length > 0) || (!!evt.createdSkills && evt.createdSkills.length > 0) || (evt.produced && evt.produced.length > 0);
+  const hasSideEffect = evt.hasArtifacts || !!evt.form || (!!evt.createdAgents && evt.createdAgents.length > 0) || (!!evt.createdSkills && evt.createdSkills.length > 0) || (evt.produced && evt.produced.length > 0);
   if ((evt.finalText && evt.finalText.trim()) || hasSideEffect) {
     // When the stream errored mid-turn but partial text / side effects
-    // already landed, append the error pill instead of dropping the partial.
+    // already landed, append the failure text instead of dropping the partial.
     const partial = evt.finalText || '';
     const body = evt.errText
       ? (partial ? `${partial}\n\n${errorBubble(evt.errText, evt.failureKind)}` : errorBubble(evt.errText, evt.failureKind))
@@ -155,7 +157,7 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
  * silent (renderer cleans the placeholder). */
 function abortOutcome(evt: TurnFinishedEvent): TurnOutcome {
   const partial = (evt.finalText || '').trim();
-  const hasSideEffect = !!evt.form || (!!evt.createdAgents && evt.createdAgents.length > 0) || (!!evt.createdSkills && evt.createdSkills.length > 0) || (evt.produced && evt.produced.length > 0);
+  const hasSideEffect = evt.hasArtifacts || !!evt.form || (!!evt.createdAgents && evt.createdAgents.length > 0) || (!!evt.createdSkills && evt.createdSkills.length > 0) || (evt.produced && evt.produced.length > 0);
   if (!partial && !hasSideEffect) return { kind: 'silent' };
   return {
     kind: 'persist',
@@ -187,7 +189,8 @@ function errorBubble(msg: string, failureKind?: GroupMessageFailureKind): string
   } else {
     visible = t('model.call_failed', { message: normalizeRunError(msg) });
   }
-  return `<span style="color:var(--danger)">${escapeHtmlForBubble(visible)}</span>`;
+  // The transcript is text. Renderer status comes from failureKind/failureCode.
+  return escapeHtmlForBubble(visible);
 }
 
 function normalizeRunError(msg: string): string {

@@ -1,7 +1,3 @@
-import { readKstarEpisode } from '../features/kstar/episode-store';
-import { readKstarReview } from '../features/kstar/review-service';
-import { canConfirmKstarReview, confirmKstarReview, KstarReviewChangedError, kstarReviewRevision } from '../features/kstar/task-closure';
-import { readKstarTrace, resolveKstarEpisodeTraceRef } from '../features/kstar/trace';
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import { OntologyError } from '../features/cognition/ontology-primitives';
 import {
@@ -67,98 +63,108 @@ function ontologyText(value: unknown, field: string, max = 500): string {
   if (typeof value !== 'string' || value.trim().length > max) throw new OntologyError('invalid_input', `invalid ${field}`);
   return value.trim();
 }
-// 旧版 CognitionAsset 的全部自有入口（list/get/create/evidence.add/confirm/
-// defer/reuse/capture）已下线：list 由 ipc/index.ts 以能力资产语义注册；
-// 正式候选生产者走 recall.candidates.save 主链。
+// 旧版 CognitionAsset 与旧 4 表 KSTAR (episode/review/trace) IPC 已全部退役；
+// BOT 单轨 KSTAR 统一走 `kstar.envelope.*`，本体主读写统一走 `cognition.ontologyMd.*`。
 export const invokeHandlers = {
-  'recall.kstar.episode.read': async ({ episodeId }: Payload, ctx: IpcContext) => {
-    if (typeof episodeId !== 'string' || !safeId(episodeId)) throw new Error('invalid kstar episode id');
-    const episode = await readKstarEpisode(ctx.userId, episodeId);
-    if (!episode) throw new Error('kstar episode not found');
-    let review: { expectedResult?: string; actualResult?: string; outcome?: string; attribution?: string; confidence?: number; lesson?: string } | null = null;
-    try {
-      const record = await readKstarReview(ctx.userId, episodeId);
-      if (record) {
-        review = {
-          ...(record.lesson !== undefined && String(record.lesson || '').trim() ? { lesson: String(record.lesson).slice(0, 600) } : {}),
-          ...(record.expectedResult !== undefined ? { expectedResult: String(record.expectedResult).slice(0, 400) } : {}),
-          ...(record.actualResult !== undefined ? { actualResult: String(record.actualResult).slice(0, 400) } : {}),
-          ...(record.outcome !== undefined ? { outcome: String(record.outcome) } : {}),
-          ...(record.attribution !== undefined ? { attribution: String(record.attribution) } : {}),
-          ...(record.confidence !== undefined ? { confidence: Number(record.confidence) } : {}),
-        };
+  'kstar.envelope.read': async ({ envelopeId, cogseedTaskId, rootRunId, replyMessageId }: Payload, ctx: IpcContext) => {
+    for (const [label, value] of [
+      ['envelopeId', envelopeId],
+      ['cogseedTaskId', cogseedTaskId],
+      ['rootRunId', rootRunId],
+      ['replyMessageId', replyMessageId],
+    ] as const) {
+      if (value !== undefined && (typeof value !== 'string' || !safeId(value))) {
+        return { ok: false, error: `invalid kstar ${label}` };
       }
-    } catch {
-      // 复盘记录缺席只少一截展示，不阻断 episode 详情。
-    }
-    const traceRef = await resolveKstarEpisodeTraceRef(ctx.userId, episode);
-    return {
-      ok: true,
-      episode: {
-        id: episode.id,
-        traceRef,
-        goal: String(episode.t?.userGoal || '').slice(0, 400),
-        status: String(episode.r?.status || ''),
-        finalText: String(episode.r?.finalText || '').slice(0, 600),
-        sessionId: String(episode.sessionId || ''),
-        at: String(episode.createdAt || ''),
-      },
-      review,
-    };
-  },
-  'kstar.review.confirm': async ({ episodeId, verdict, reason, expectedRevision }: Payload, ctx: IpcContext) => {
-    if (typeof episodeId !== 'string' || !safeId(episodeId) || !['met', 'partial', 'not_met', 'skip'].includes(String(verdict))) {
-      return { ok: false, error: 'invalid kstar review input' };
-    }
-    if (reason !== undefined && (typeof reason !== 'string' || reason.length > 1_000)) {
-      return { ok: false, error: 'invalid kstar review input' };
-    }
-    if (expectedRevision !== undefined && (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
-      return { ok: false, error: 'invalid kstar review revision' };
     }
     try {
-      const assertCurrent = typeof expectedRevision === 'string' ? captureSessionAccountGuard(ctx.userId) : undefined;
-      const result = await confirmKstarReview(ctx.userId, episodeId, {
-        ...(assertCurrent && typeof expectedRevision === 'string' ? { expectedRevision, isCurrent: () => { assertCurrent(); return true; } } : {}),
-        verdict: verdict as 'met' | 'partial' | 'not_met' | 'skip',
-        ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
+      const account = captureSessionAccountGuard(ctx.userId);
+      const { ensureKstarLegacyCutoverMigrated } = await import('../features/kstar/kstar-legacy-cutover-migrate');
+      await ensureKstarLegacyCutoverMigrated(ctx.userId, () => { account(); return true; }).catch(() => undefined);
+      const { findBotKstarEnvelopeByTaskOrRun } = await import('../features/kstar/envelope-store');
+      const envelope = await findBotKstarEnvelopeByTaskOrRun(ctx.userId, {
+        ...(typeof envelopeId === 'string' ? { envelopeId } : {}),
+        ...(typeof cogseedTaskId === 'string' ? { cogseedTaskId } : {}),
+        ...(typeof rootRunId === 'string' ? { rootRunId } : {}),
+        ...(typeof replyMessageId === 'string' ? { replyMessageId } : {}),
       });
-      return { ok: true, ...(assertCurrent && result.review ? { revision: kstarReviewRevision(result.episode, result.review) } : {}) };
-    } catch (error) {
-      return { ok: false, error: (error as Error).message, ...(error instanceof KstarReviewChangedError ? { code: 'E_KSTAR_REVIEW_CHANGED' } : {}) };
-    }
-  },
-  'kstar.review.read': async ({ episodeId }: Payload, ctx: IpcContext) => {
-    if (typeof episodeId !== 'string' || !safeId(episodeId)) return { ok: false, error: 'invalid kstar review episode id' };
-    try {
-      const review = await readKstarReview(ctx.userId, episodeId);
-      if (!review) return { ok: true, review: null };
-      const episode = await readKstarEpisode(ctx.userId, episodeId);
-      const canConfirm = canConfirmKstarReview(review);
-      return { ok: true, review: {
-        reviewState: review.reviewState,
-        expectedResult: review.expectedResult,
-        actualResult: review.actualResult,
-        lesson: review.lesson,
-        outcome: review.outcome,
-        attribution: review.attribution,
-        confidence: review.confidence,
-        canConfirm: Boolean(episode && canConfirm),
-        revision: episode ? kstarReviewRevision(episode, review) : undefined,
-      } };
+      account();
+      return { ok: true, envelope };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
   },
-  'kstar.trace.read': async ({ conversationId, taskId }: Payload, ctx: IpcContext) => {
-    if ((conversationId === undefined && taskId === undefined)
-      || (conversationId !== undefined && (typeof conversationId !== 'string' || !safeId(conversationId)))
-      || (taskId !== undefined && (typeof taskId !== 'string' || !safeId(taskId)))) return { ok: false, error: 'invalid kstar trace input' };
+  'kstar.envelope.list': async ({ botId, spaceId, conversationId, triggerKind, phase, limit }: Payload, ctx: IpcContext) => {
+    for (const [label, value] of [['botId', botId], ['spaceId', spaceId], ['conversationId', conversationId]] as const) {
+      if (value !== undefined && value !== '' && (typeof value !== 'string' || !safeId(value))) {
+        return { ok: false, error: `invalid kstar ${label}` };
+      }
+    }
+    if (triggerKind !== undefined && triggerKind !== '' && !['interactive', 'routine', 'delegated'].includes(String(triggerKind))) {
+      return { ok: false, error: 'invalid kstar triggerKind' };
+    }
+    if (phase !== undefined && phase !== '' && !['open', 'executing', 'closed', 'abandoned'].includes(String(phase))) {
+      return { ok: false, error: 'invalid kstar phase' };
+    }
     try {
-      return { ok: true, trace: await readKstarTrace(ctx.userId, {
+      const account = captureSessionAccountGuard(ctx.userId);
+      const { ensureKstarLegacyCutoverMigrated } = await import('../features/kstar/kstar-legacy-cutover-migrate');
+      await ensureKstarLegacyCutoverMigrated(ctx.userId, () => { account(); return true; }).catch(() => undefined);
+      const { listBotKstarEnvelopes } = await import('../features/kstar/envelope-store');
+      const boundedLimit = Math.min(200, positiveInteger(limit, 'envelope limit', 50));
+      const envelopes = await listBotKstarEnvelopes(ctx.userId, {
+        ...(typeof botId === 'string' && botId ? { botId } : {}),
+        ...(typeof spaceId === 'string' && spaceId ? { spaceId } : {}),
+        ...(typeof conversationId === 'string' && conversationId ? { conversationId } : {}),
+        ...(typeof triggerKind === 'string' && triggerKind ? { triggerKind: triggerKind as 'interactive' | 'routine' | 'delegated' } : {}),
+        ...(typeof phase === 'string' && phase ? { phase: phase as 'open' | 'executing' | 'closed' | 'abandoned' } : {}),
+        limit: boundedLimit,
+      });
+      account();
+      return { ok: true, envelopes };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  },
+  'kstar.envelope.confirm': async ({ envelopeId, verdict, note, conversationId, messageId }: Payload, ctx: IpcContext) => {
+    if (typeof envelopeId !== 'string' || !safeId(envelopeId) || !['met', 'missed', 'skipped'].includes(String(verdict))) {
+      return { ok: false, error: 'invalid kstar envelope confirmation input' };
+    }
+    if (note !== undefined && (typeof note !== 'string' || note.length > 1_500)) {
+      return { ok: false, error: 'invalid kstar envelope confirmation note' };
+    }
+    if (conversationId !== undefined && (typeof conversationId !== 'string' || !safeId(conversationId))) {
+      return { ok: false, error: 'invalid kstar conversation id' };
+    }
+    if (messageId !== undefined && (typeof messageId !== 'string' || !safeId(messageId))) {
+      return { ok: false, error: 'invalid kstar message id' };
+    }
+    try {
+      const account = captureSessionAccountGuard(ctx.userId);
+      const { confirmBotEnvelopeReview } = await import('../features/kstar/bot-kstar-review');
+      const envelope = await confirmBotEnvelopeReview(ctx.userId, {
+        envelopeId,
+        verdict: verdict as 'met' | 'missed' | 'skipped',
+        ...(typeof note === 'string' && note.trim() ? { note: note.trim() } : {}),
         ...(typeof conversationId === 'string' ? { conversationId } : {}),
-        ...(typeof taskId === 'string' ? { taskId } : {}),
-      }) };
+        ...(typeof messageId === 'string' ? { messageId } : {}),
+      });
+      account();
+      return { ok: true, envelope };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  },
+  'kstar.envelope.review': async ({ envelopeId, manual }: Payload, ctx: IpcContext) => {
+    if (typeof envelopeId !== 'string' || !safeId(envelopeId)) {
+      return { ok: false, error: 'invalid kstar envelope id' };
+    }
+    try {
+      const account = captureSessionAccountGuard(ctx.userId);
+      const { runBotEnvelopeReview } = await import('../features/kstar/bot-kstar-review');
+      const review = await runBotEnvelopeReview(ctx.userId, envelopeId, { manual: manual !== false });
+      account();
+      return { ok: true, review };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
@@ -324,6 +330,18 @@ export const invokeHandlers = {
       ? ontologyId(payload.ontologyId, 'ontology id')
       : undefined;
     return { graph: buildOntologyMdGraph(ctx.userId, ontologyIdFilter) };
+  },
+  'cognition.pins.list': async ({ cid }: Payload, ctx: IpcContext) => {
+    if (typeof cid !== 'string' || !safeId(cid)) throw new Error('invalid conversation id');
+    const { listConversationPinnedAssets } = await import('../features/cognition/pinned-context');
+    return { ok: true, items: await listConversationPinnedAssets(ctx.userId, cid) };
+  },
+  'cognition.pins.revoke': async ({ pinId, projectionId }: Payload, ctx: IpcContext) => {
+    const id = typeof pinId === 'string' && pinId ? pinId : projectionId;
+    if (typeof id !== 'string' || !safeId(id)) throw new Error('invalid pin id');
+    const { revokePinnedContext } = await import('../features/cognition/pinned-context');
+    const revoked = await revokePinnedContext(ctx.userId, id);
+    return { ok: true, pin: revoked, projection: { id: revoked.id, status: revoked.status } };
   },
   'cognition.observability.summary': async (_payload: Payload, ctx: IpcContext) => {
     const summary = await collectKstarObservabilitySummary(ctx.userId);

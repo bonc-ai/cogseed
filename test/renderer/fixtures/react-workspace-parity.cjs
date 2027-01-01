@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, session, shell } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -25,7 +25,7 @@ const button = name => 'button' + marker(name);
 const input = '[data-bot-workspace-name]';
 const save = button('save-space');
 const confirmation = 'dialog[open]:has([data-settings-confirm-cancel])';
-const confirm = confirmation + ' .contacts-dialog-actions .primary-button';
+const confirm = confirmation + ' [data-settings-confirm-submit]';
 const cancel = confirmation + ' [data-settings-confirm-cancel]';
 let window;
 
@@ -48,6 +48,7 @@ async function seedAsset(spaceId, name, statement, access = 'task') {
   return load('features/cognition/ontology-md/ref-id.ts').safeMdReadRefId('rule', id, name, rule.anchorId);
 }
 
+protocol.registerSchemesAsPrivileged([{ scheme: 'chat-media', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 app.whenReady().then(async () => {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, done) => done({ cancel: true }));
   const catalogRequests = [];
@@ -73,6 +74,17 @@ app.whenReady().then(async () => {
     throw new Error('Unexpected Hub fixture route: ' + pathname);
   };
   const opened = [];
+  const revealed = [];
+  const previews = [];
+  const copied = [];
+  clipboard.writeText = text => copied.push(text);
+  shell.showItemInFolder = filename => { revealed.push(filename); };
+  protocol.handle('chat-media', async request => {
+    const target = await load('features/personal_bot_artifacts.ts').resolvePersonalBotPreviewMedia(uid, request.url);
+    target.assertCurrent();
+    previews.push(target.path);
+    return new Response(fs.readFileSync(target.path), { headers: { 'Content-Type': target.mime } });
+  });
   shell.openExternal = async () => {};
   shell.openPath = async filename => { opened.push(filename); return ''; };
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectDir] });
@@ -119,6 +131,16 @@ app.whenReady().then(async () => {
   await openBotModule(run, 'workspace');
   await click(button('from-template'));
   await click(button('scenario-education'));
+  const advanced = '[data-workspace-advanced] > summary';
+  assert.equal(await run(`${query('[data-workspace-advanced]')}.open`), false);
+  assert.ok(await run(`${query(input)}.getClientRects().length && ${query('[data-workspace-outcome]')}.getClientRects().length`));
+  assert.equal(await run(`${query('[data-workspace-type]')}.checkVisibility()`), false);
+  await click('[data-dialog-close]');
+  await waitFor('close without saving', () => run(`!${query(input)}`));
+  assert.equal((await spaces.listSpaces(uid)).length, 1);
+  await click(button('from-template'));
+  await click(button('scenario-education'));
+  await click(advanced);
   assert.equal(await run(`${query(input)}.value`), tables.zh['ws.scenario.education.name']);
   assert.equal(await run(`${query('[data-workspace-role]')}.value`), 'student');
   const supportingRole = '[data-workspace-secondary-role="1"]';
@@ -151,13 +173,59 @@ app.whenReady().then(async () => {
   assert.deepEqual(created.secondary_template_ids, ['scholar']);
   await waitForText('[data-space-detail]', '模板空间');
 
+  const spaceRow = id => `button[data-space-id="${id}"]`;
+  const captureSpace = async name => {
+    const dir = process.env.COGSEED_WORKSPACE_EVIDENCE;
+    if (!dir) return;
+    fs.mkdirSync(dir, { recursive: true });
+    await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    fs.writeFileSync(path.join(dir, `${name}.png`), (await window.webContents.capturePage()).toPNG());
+  };
+  await click(spaceRow(other.space.space_id));
+  await waitForText('[data-space-detail]', tables.zh['rendererNext.spaces.tasksEmpty']);
+  assert.ok(await run(`(() => {
+    const selected = ${query(spaceRow(other.space.space_id))};
+    const previous = ${query(spaceRow(spaceId))};
+    const style = getComputedStyle(selected);
+    const detail = ${query('[data-space-detail]')};
+    return selected.getAttribute('aria-current') === 'true' && !previous.hasAttribute('aria-current')
+      && style.backgroundColor !== getComputedStyle(previous).backgroundColor && style.boxShadow === 'none'
+      && (!selected.matches(':focus-visible') || style.outlineStyle !== 'none')
+      && !detail.textContent.includes(${JSON.stringify(tables.zh['rendererNext.spaces.noDescription'])})
+      && detail.querySelector('h2').textContent === selected.querySelector('strong').textContent;
+  })()`), 'Selection and focus are distinct and empty summaries are omitted');
+  await run(`${query(spaceRow(other.space.space_id))}.blur()`);
+  await captureSpace('workspace-selected');
+  await click(spaceRow(spaceId));
+  await waitForText('[data-space-detail]', '模板空间');
+  for (const width of [1200, 520]) {
+    window.setContentSize(width, 850);
+    await waitFor(`workspace layout at ${width}`, () => run(`innerWidth === ${width}`));
+    assert.ok(await run(`(() => {
+      const detail = ${query('[data-space-detail]')};
+      const labels = detail.querySelectorAll('dt');
+      const buttons = [...detail.querySelectorAll('.workspace-space-heading [data-workspace-action]')];
+      return detail.scrollWidth <= detail.clientWidth + 1 && ${query('main')}.scrollWidth <= ${query('main')}.clientWidth + 1
+        && (labels[0].getBoundingClientRect().top === labels[1].getBoundingClientRect().top) === ${width === 1200}
+        && buttons.length === 3 && buttons.every(btn => btn.getBoundingClientRect().width > 0
+          && (btn.getAttribute('aria-label') || btn.textContent.trim()))
+        && !detail.textContent.includes(${JSON.stringify(projectDir)});
+    })()`), `Workspace facts and named actions fit at ${width}`);
+    await captureSpace(`workspace-${width}`);
+  }
+  await click('[data-space-back]');
+  await waitFor('space list regains focus', () => run(`document.activeElement === ${query(spaceRow(spaceId))}`));
+  window.setContentSize(1200, 850);
+  await click(spaceRow(spaceId));
   await click(button('edit-space'));
+  await click(advanced);
   await click(button('pick-directory'));
   await click(confirm);
-  await click('dialog[open] .workspace-setup-fields summary');
+  await click('[data-workspace-advanced] details > summary');
   await click(`input[name="extra_skills"][value="${skill.id}"]`);
   await click(`input[name="extra_agents"][value="${agent.agent_id}"]`);
   await fill('[data-workspace-instructions]', '空间设置已更新');
+  await click(advanced);
   await click(save);
   await waitForText('[data-space-detail]', '空间设置已更新');
   const edited = await spaces.getSpace(uid, spaceId);
@@ -169,6 +237,12 @@ app.whenReady().then(async () => {
     agentId: agent.agent_id, personalBotAgentId: agent.agent_id, spaceId, title: '模板空间中的任务',
   });
   const cid = conversation.conversation_id;
+  const { task: workspaceTask } = await load('features/cogseed_backend/task-store.ts').createCogSeedTask(uid, {
+    requestId: 'req-fixture-workspace-task', task: '模板空间中的任务',
+    agentId: agent.agent_id, conversationId: cid, spaceId,
+  });
+  const taskId = workspaceTask.taskId;
+  const taskRow = `[data-space-task-id="${taskId}"]`;
   const messagesFile = load('util/project-layout.ts').conversationMessageFile(uid, cid, conversation.project_id ?? null);
   fs.writeFileSync(messagesFile, JSON.stringify({
     id: 'workspace-task-message', ts: '2026-12-01T00:00:00Z', from: 'user', to: [agent.agent_id], text: '只属于此工作空间的历史内容',
@@ -176,13 +250,22 @@ app.whenReady().then(async () => {
   const artifact = path.join(load('paths.ts').spaceContentDir(uid, spaceId), 'imports', 'seed-output.txt');
   fs.mkdirSync(path.dirname(artifact), { recursive: true });
   fs.writeFileSync(artifact, 'Synthetic space artifact');
-  const inside = await seedAsset(spaceId, 'inside', 'Only this space asset belongs here');
-  const outside = await seedAsset(other.space.space_id, 'outside', 'Other space asset must stay out');
+  await seedAsset(spaceId, 'inside', 'Only this space asset belongs here');
+  await seedAsset(other.space.space_id, 'outside', 'Other space asset must stay out');
 
   await click(`button[data-space-id="${spaceId}"]`);
-  await click(button('open-space-task'));
-  await waitForText('dialog[open]', '只属于此工作空间的历史内容');
-  await click(button('close-task-history'));
+  await waitFor('workspace task row', () => run(`Boolean(${query(taskRow)})`));
+  await click(`${taskRow} ${marker('open-space-task')}`);
+  await waitFor('workspace task detail', () => run(
+    `Boolean(document.querySelector('[data-run-center-detail][data-detail-task-id="${taskId}"]'))`));
+  await click(`[data-run-center-open-chat="${taskId}"]`);
+  await waitFor('workspace task opens its exact conversation', () => run(
+    `${query('#assistant-thread-title')}?.textContent === '隔离空间助手'
+      && ${query('.thread-history')}?.textContent.includes('只属于此工作空间的历史内容')
+      && ${query('[data-composer-target-space]')}?.value === ${JSON.stringify(spaceId)}
+      && ${query('[data-composer-input]')}?.disabled === false`));
+  await openBotModule(run, 'workspace');
+  await click(`button[data-space-id="${spaceId}"]`);
   await click('[data-workspace-tab="artifacts"]');
   await click(button('open-space-artifact'));
   await waitFor('artifact opened through validated host path', () => opened.includes(artifact));
@@ -192,29 +275,7 @@ app.whenReady().then(async () => {
   assert.doesNotMatch(await run(`${query('[data-space-detail]')}.textContent`), /outside/);
   await click(button('close-space-asset'));
 
-  const privateId = await seedAsset(spaceId, 'private', 'Only its owner may read this', 'owner_only');
-  const attach = assetId => run(`window.cogseed.invoke('recall.projections.attachToConversation',
-    ${JSON.stringify({ conversationId: cid, agentId: agent.agent_id, assetId })}).catch(() => ({ ok: false }))`);
-  for (const rejected of [privateId, outside, 'md-rule:invalid:../bad']) {
-    assert.equal((await attach(rejected)).ok, false, 'ineligible projection must not be attached: ' + rejected);
-  }
-  const attached = await attach(inside);
-  assert.equal(attached.ok, true, JSON.stringify(attached));
-  assert.deepEqual(attached.projection.assetIds, [inside]);
-
-  const fallback = 'Preload candidates: 1; add or remove as needed.';
-  const sidecar = { projectionId: attached.projection.id, presentation: 'sidecar' };
-  for (const row of [
-    { id: 'user-prose', from: 'user', text: fallback },
-    { id: 'citation-sidecar', from: 'commander', text: fallback, recall_projection_card: sidecar,
-      recall_citations: [{ asset_id: inside, title: '已引用的空间资料', home: 'ontology' }] },
-  ]) fs.appendFileSync(messagesFile, JSON.stringify({ ...row, ts: '2026-12-01T00:01:00Z' }) + '\n');
-  const assertProjection = async () => {
-    await waitForText('[data-thread-message-id="user-prose"]', fallback);
-    await waitForText('[data-thread-message-id="citation-sidecar"] [data-thread-recall-card]', '已引用的空间资料');
-    assert.equal(await run(`Boolean(${query('[data-thread-message-id="' + attached.msg.id + '"]')})`), false);
-    assert.equal(await run(`Boolean(${query('[data-thread-message-id="citation-sidecar"] .message-body')})`), false);
-  };
+  await seedAsset(spaceId, 'private', 'Only its owner may read this', 'owner_only');
 
   await click(button('start-space-task'));
   await waitFor('scoped assistant choice', () => run(`Boolean(${query('[data-workspace-task-assistant]')}?.querySelector(${JSON.stringify(`option[value="${agent.agent_id}"]`)}))`));
@@ -251,9 +312,17 @@ app.whenReady().then(async () => {
   const otherId = other.space.space_id;
   const draft = '[data-composer-input]';
   const attachmentId = '[data-composer-attachment-id]';
-  const target = '[data-composer-send-target]';
+  const checkTarget = async name => {
+    await waitFor('current destination on workspace selector', () => run(
+      `${query(composerScope)}?.getAttribute('aria-description') === ${JSON.stringify('本次发送到「' + name + '」')}`));
+    assert.doesNotMatch(await run(`${query('.composer-card')}.innerText`), /本次发送到/);
+  };
   const selected = id => waitFor('validated space ' + id, () => run(`
     ${query(composerScope)}?.value === ${JSON.stringify(id)} && ${query(draft)}?.disabled === false`));
+  const defaultOnly = () => waitFor('default-only assistant can compose directly', () => run(`
+    ${query(composerScope)}?.value === 'all' && ${query(draft)}?.disabled === false && !${query('[data-thread-team-open]')}
+    && ${query(composerScope)}.getAttribute('aria-description') === '本次发送到「默认空间」'
+    && Array.from(${query(composerScope)}.options, item => item.value).join(',') === 'all,default,:add-space'`));
   const setDraft = value => run(`(() => {
     const field = ${query(draft)};
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
@@ -283,6 +352,27 @@ app.whenReady().then(async () => {
   const forBot = id => `[data-assistant-shell-id="${id}"]`;
   await setDraft('模板草稿');
   const firstAttachment = await pickFile(spaceId);
+  // Navigation must keep the original write target, even with another
+  // assistant and another writable space in the same directory.
+  const assertDraftOwner = async () => {
+    await selected(spaceId);
+    assert.equal(await run(`${query(forBot(agent.agent_id))}.getAttribute('aria-current')`), 'page');
+    assert.equal(await run(`${query(draft)}.value`), '模板草稿');
+    assert.equal(await run(`${query(attachmentId)}.dataset.composerAttachmentId`), firstAttachment);
+    assert.ok(await run(`Boolean(${query(scopedSkill)})`));
+  };
+  await click('[data-bot-sidebar-collapse]');
+  await waitFor('collapsed sidebar retains keyboard focus', () => run(`
+    document.activeElement === ${query('[data-bot-sidebar-expand][aria-expanded=false]')}`));
+  await assertDraftOwner();
+  await openBotModule(run, 'workspace');
+  await waitFor('workspace module active', () => run(`Boolean(${query('[data-bot-module="workspace"]')})`));
+  await click('[data-bot-settings-back]');
+  await assertDraftOwner();
+  await click('[data-bot-sidebar-expand]');
+  await waitFor('expanded sidebar retains keyboard focus', () => run(`
+    document.activeElement === ${query('[data-bot-sidebar-collapse][aria-expanded=true]')}`));
+  await assertDraftOwner();
   await choose(composerScope, otherId);
   await selected(otherId);
   assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)} && !${query(scopedSkill)}`), true);
@@ -296,10 +386,15 @@ app.whenReady().then(async () => {
   }
   await choose(composerScope, 'all');
   await selected('all');
-  await waitForText(target, '对照空间');
+  await checkTarget('默认空间');
   await waitForText('.thread-history', '只属于此工作空间的历史内容');
-  await assertProjection();
-  assert.equal(await run(`${query(attachmentId)}.dataset.composerAttachmentId`), secondAttachment);
+  assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)} && !${query(scopedSkill)}`), true);
+  await choose(composerScope, otherId);
+  await selected(otherId);
+  assert.deepEqual(await run(`[${query(draft)}.value, ${query(attachmentId)}.dataset.composerAttachmentId]`),
+    ['对照草稿', secondAttachment]);
+  await choose(composerScope, 'all');
+  await selected('all');
   await click('[data-thread-panel-toggle="tasks"]');
   await click('[data-bot-detail-tab="history"]');
   await click(`[data-bot-detail-history-open="${cid}"]`);
@@ -323,15 +418,36 @@ app.whenReady().then(async () => {
   assert.equal(await deletion.waitForConfirmationVisible(pendingDelete, 150), false);
   await assertReadOnly();
   const restore = () => load('features/personal_bot_workspace.ts').restorePersonalBotWorkspace(uid, agent.agent_id);
-  await waitFor('preview persisted separately from send target', async () => {
+  await waitFor('preview preserves the last writable space', async () => {
     const { position } = await restore();
-    return position?.spaceId === otherId && position.history?.conversation_id === cid && position.allHistory;
+    return position?.spaceId === otherId && !position.history;
   });
-  await window.loadFile(rendererEntry);
+  // A fresh shell starts on Home. Re-enter the saved project explicitly,
+  // without exposing the aggregate history to pending confirmation handlers.
+  const reopenProject = async id => {
+    await window.loadFile(rendererEntry);
+    await waitFor('workspace navigation', () => run(`Boolean(${query('#bot-account-menu-trigger')})`));
+    assert.equal((await restore()).position?.spaceId, id);
+    await openBotModule(run, 'workspace');
+    await click(`button[data-space-id="${id}"]`);
+    await click(button('start-space-task'));
+    await waitFor('original project still permits this assistant', () => run(
+      `Boolean(${query('[data-workspace-task-assistant]')}?.querySelector(${JSON.stringify(`option[value="${agent.agent_id}"]`)}))`));
+    await choose('[data-workspace-task-assistant]', agent.agent_id);
+    await click(button('start-space-task-confirm'));
+    await selected(id);
+  };
+  await reopenProject(otherId);
+  assert.ok(await run(`!${query('[data-thread-history-source]')} && !${query('[data-thread-message-id="user-prose"]')}`));
+  assert.equal(await deletion.waitForConfirmationVisible(pendingDelete, 150), false);
+  await choose(composerScope, 'all');
+  await selected('all');
+  await click('[data-thread-panel-toggle="tasks"]');
+  await click('[data-bot-detail-tab="history"]');
+  await click(`[data-bot-detail-history-open="${cid}"]`);
   await waitForText('[data-thread-history-source]', '模板空间中的任务');
   assert.equal(await run(`${query(draft)}.getClientRects().length`), 0);
   await assertReadOnly();
-  assert.equal(await deletion.waitForConfirmationVisible(pendingDelete, 150), false);
   await click('[data-thread-history-close]');
   await selected('all');
   await waitFor('original timeline resumes confirmation cards', () => run(`Boolean(
@@ -341,15 +457,20 @@ app.whenReady().then(async () => {
   await waitFor('original timeline can refuse deletion', () => run(`Boolean(${query('[data-delete-receipt="cancelled"]')})`));
   await click('[data-transcript-glossary-none]');
   await waitFor('original timeline can decline corrections', () => glossary.listPendingGlossaryConfirmations(uid, cid).length === 0);
-  await waitForText(target, '对照空间');
+  await checkTarget('默认空间');
   await click(forBot(peer.agent_id));
   await waitForText('#assistant-thread-title', '另一位助手');
-  await selected('all');
-  assert.equal(await run(`${query(target)}.dataset.composerSendTarget`), 'default');
-  await click(forBot(agent.agent_id));
-  await selected(otherId);
-  await window.loadFile(rendererEntry);
-  await selected(otherId);
+  await defaultOnly();
+  const selectOtherProject = async () => {
+    await click(forBot(agent.agent_id));
+    await selected('all');
+    await checkTarget('默认空间');
+    assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)}`), true);
+    await choose(composerScope, otherId);
+    await selected(otherId);
+  };
+  await selectOtherProject();
+  await reopenProject(otherId);
   assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)}`), true);
 
   await setDraft('旧账号草稿');
@@ -360,12 +481,13 @@ app.whenReady().then(async () => {
   const another = await load('features/agents.ts').createPersonalAssistantForUser(otherUid, { name: '不同账号' });
   await bots.addPersonalBotToShelf(otherUid, another.agent_id);
   window.webContents.send('hub-account:state-changed', { reason: 'signed_out' });
+  await click(forBot(another.agent_id));
   await waitForText('#assistant-thread-title', '不同账号');
-  await selected('all');
+  await defaultOnly();
   assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)}`), true);
   users.activateUser(uid);
   window.webContents.send('hub-account:login-result', { result: 'success' });
-  await selected(otherId);
+  await selectOtherProject();
   assert.equal(await run(`${query(draft)}.value === '' && !${query(attachmentId)}`), true);
 
   const attachments = load('features/chat_attachments.ts');
@@ -377,10 +499,14 @@ app.whenReady().then(async () => {
   assert.ok((await attachments.verifyPersonalDraftSelection(uid, stale)).ok);
   await setDraft('撤权前的内容');
   await pickFile(otherId);
-  await click(forBot(peer.agent_id));
+  // Revoke while the selector is still displaying a formerly authorized
+  // project. A stale option must fail the host recheck, even with a draft.
+  await choose(composerScope, 'all');
   await selected('all');
   assert.equal((await spaces.removeSpaceResource(uid, otherId, 'agent', agent.agent_id)).ok, true);
-  await click(forBot(agent.agent_id));
+  assert.equal((await restore()).unavailable, true);
+  assert.ok(await run(`Boolean(${query(composerScope)}.querySelector('option[value="${otherId}"]'))`));
+  await choose(composerScope, otherId);
   await waitForText('[data-composer-unavailable]', '原空间已不可用');
   await assert.rejects(attachments.verifyPersonalDraftSelection(uid, stale), /outside the space|unavailable/);
   assert.equal(await run(`!${query(draft)} && !${query('[data-composer-send]')} && !${query(attachmentId)}`), true);
@@ -397,10 +523,8 @@ app.whenReady().then(async () => {
   fs.appendFileSync(messagesFile, JSON.stringify({
     id: 'summary-after-anchor', ts: '2026-12-02T00:00:00Z', from: agent.agent_id, run_summary: { status: 'done' },
   }) + '\n');
-  await window.loadFile(rendererEntry);
-  await selected(spaceId);
+  await reopenProject(spaceId);
   await waitForText('.thread-history', '只属于此工作空间的历史内容');
-  await assertProjection();
   assert.equal(await run(`!${query('[data-thread-history-source]')} && !${query('[data-thread-message-id="summary-after-anchor"]')}
     && ${query(draft)}.getClientRects().length > 0`), true);
   window.setContentSize(1200, 850);
@@ -422,8 +546,7 @@ app.whenReady().then(async () => {
     replies.push({ first, base, file, suffix, ...replay.segmentIdentity(first.next) });
   }
   const row = id => '[data-thread-message-id="' + id + '"]';
-  await window.loadFile(rendererEntry);
-  await selected(spaceId);
+  await reopenProject(spaceId);
   for (const { first } of replies) await waitForText(row(first.messageId), prefix);
   for (const { first, base, file, suffix, seg, messageId } of replies) {
     const frame = prefix + '\n' + suffix;
@@ -448,8 +571,7 @@ app.whenReady().then(async () => {
       assert.equal(await run(`${query(row(messageId))}.outerHTML.includes(${JSON.stringify(workspace)})`), false);
     }
   };
-  await window.loadFile(rendererEntry);
-  await selected(spaceId);
+  await reopenProject(spaceId);
   await checkReplies();
   window.setContentSize(1200, 850);
   await waitFor('desktop navigation', () => run('innerWidth > 700'));
@@ -473,6 +595,139 @@ app.whenReady().then(async () => {
   assert.deepEqual(opened.slice(-2).sort(), replies.map(reply => reply.file).sort());
   await click('[data-thread-panel-close]');
 
+  for (const reply of replies) {
+    await click(row(reply.messageId) + ' [data-output-link]');
+    await waitForText('[data-bot-artifact-preview] pre', reply.suffix);
+    await click('[data-bot-artifact-close]');
+  }
+  const story = path.join(workspace, 'story.html');
+  const source = '<!DOCTYPE html>\n<html><body>故事预览<script>window.badReply=true</script></body></html>';
+  fs.writeFileSync(story, source);
+  const storyTime = Date.now();
+  const storyMessages = [
+    { id: 'both-request', from: 'user', run_id: 'both', text: '生成文件并展示源码' },
+    { id: 'both-output', from: agent.agent_id, run_id: 'both', text: '文件和源码如下：\n```html\n' + source + '\n```', produced: [story] },
+    { id: 'file-request', from: 'user', run_id: 'clarify', text: '请生成 HTML 文件' },
+    { id: 'file-question', from: agent.agent_id, run_id: 'clarify', text: '要写什么主题？' },
+    { id: 'story-request', from: 'user', run_id: 'story', text: '讲故事' },
+    { id: 'story-output', from: agent.agent_id, run_id: 'story', text: '已生成 `story.html`。\n```html\n' + source + '\n```\n仅作示例：fake.html。', produced: [story, story] },
+  ];
+  fs.appendFileSync(messagesFile, storyMessages.map((message, index) => JSON.stringify({ ...message,
+    ts: new Date(storyTime + index).toISOString(), to: [message.from === 'user' ? agent.agent_id : 'user'] })).join('\n') + '\n');
+  await reopenProject(spaceId);
+  const storyRow = row('story-output');
+  const link = storyRow + ' .message-body [data-output-link]';
+  const more = storyRow + ' [data-output-more]';
+  const bothRow = row('both-output');
+  const toggle = bothRow + ' [data-reply-code] [aria-expanded]';
+  const code = bothRow + ' [data-reply-code] pre';
+  const option = action => `[data-output-action="${action}"]`;
+  await waitForText(link, 'story.html');
+  await waitFor('matching source hidden only on a file-only request', () => run(`!${query(storyRow + ' [data-reply-code]')} && !!${query(code)}`));
+  await waitFor('short names stay on one line', () => run(`Array.from(document.querySelectorAll('[data-output-link] .ui-button__label')).every(label => {
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    return range.getClientRects().length === 1;
+  })`));
+  await run(`${query(storyRow)}.scrollIntoView({block:'center'}); Object.defineProperty(navigator, 'clipboard', {
+    value: {writeText: async value => {window.replyCopy = value;}} });`);
+  assert.equal(await run(`document.querySelectorAll('${storyRow} [data-output-link]').length`), 1);
+  assert.ok(await run(`${query(code)}.hidden && !${query(code)}.textContent && !window.badReply && ${query(storyRow)}.innerText.includes('fake.html')`));
+  if (evidence) fs.writeFileSync(path.join(evidence, 'thread-output-collapsed.png'), (await window.webContents.capturePage()).toPNG());
+  await click(toggle);
+  await waitForText(code, '故事预览');
+  assert.equal(await run(`${query(code)}.textContent`), source);
+  assert.ok(await run(`!${query(code)}.querySelector('script') && !window.badReply`));
+  await click(bothRow + ' [data-reply-copy]');
+  await waitFor('only source goes to clipboard', () => run(`window.replyCopy === ${JSON.stringify(source)}`));
+  await click(toggle);
+  const paint = () => run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  const context = async (clientX, clientY) => {
+    await paint();
+    const point = await run(`(() => {
+      const rect = ${query(link)}.getBoundingClientRect();
+      return [Math.floor(rect.right - 8), Math.floor(rect.top + 10)];
+    })()`);
+    if (clientX === undefined) {
+      for (const type of ['mouseDown', 'mouseUp']) window.webContents.sendInputEvent({ type, button: 'right',
+        x: point[0], y: point[1], clickCount: 1 });
+      return point;
+    }
+    await run(`${query(link)}.dispatchEvent(new MouseEvent('contextmenu',
+      {bubbles:true,cancelable:true,button:2,clientX:${clientX},clientY:${clientY}}))`);
+    return [clientX, clientY];
+  };
+  const [menuLeft, menuTop] = await context();
+  await waitFor('browser first and menu positioned at the pointer', () => run(`(() => {
+    const rect = document.querySelector('.thread-output-options:popover-open')?.getBoundingClientRect();
+    return rect?.left === ${menuLeft} && rect.top === ${menuTop} && document.activeElement === ${query(option('browser'))};
+  })()`));
+  await paint();
+  if (evidence) fs.writeFileSync(path.join(evidence, 'thread-output.png'), (await window.webContents.capturePage()).toPNG());
+  await run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown', bubbles:true, cancelable:true}))`);
+  assert.ok(await run(`document.activeElement === ${query(option('preview'))}`));
+  await run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape', bubbles:true, cancelable:true}))`);
+  await waitFor('Escape focuses the file', () => run(`document.activeElement === ${query(link)} && !${query(option('browser'))}`));
+  await context();
+  await waitFor('right click stays open after mouse up', () => run(`!!${query(option('browser'))}`));
+  await run(`document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`);
+  await waitFor('outside click closes the menu', () => run(`!${query(option('browser'))}`));
+  const hasBrowserLookup = ['darwin', 'win32'].includes(process.platform);
+  let browserLookups = 0;
+  if (hasBrowserLookup) app.getApplicationInfoForProtocol = async url => {
+    assert.equal(new URL(url).protocol, 'https:');
+    browserLookups++;
+    throw new Error('No default browser in isolated profile');
+  };
+  await click(link);
+  if (hasBrowserLookup) {
+    await waitForText(storyRow + ' [role="alert"]', tables.zh['rendererNext.reply.browserFailed']);
+    assert.equal(browserLookups, 1);
+    assert.ok(!opened.includes(story));
+  } else await waitFor('default HTML handler', () => opened.includes(story));
+  assert.ok(!previews.includes(story));
+  await waitFor('browser failure restores focus to the link', () => run(`document.activeElement === ${query(link)}`));
+  await run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'F10',shiftKey:true,bubbles:true,cancelable:true}))`);
+  await click(option('preview'));
+  await waitFor('sandboxed in-app HTML preview', () => previews.includes(story));
+  assert.equal(await run(`${query('[data-bot-artifact-preview] iframe')}.getAttribute('sandbox')`), '');
+  await click('[data-bot-artifact-close]');
+  await waitFor('preview returns focus to its file link', () => run(`document.activeElement === ${query(link)}`));
+  await context();
+  await click(option('copyPath'));
+  await waitFor('copy validated path', () => copied.at(-1) === story);
+  await click(more);
+  await click(option('copyContent'));
+  await waitFor('copy validated file contents', () => copied.at(-1) === source);
+  await click(more);
+  await click(option('reveal'));
+  await waitFor('reveal exact HTML path', () => revealed.at(-1) === story);
+  const savedStory = path.join(profile, 'story-export.html');
+  dialog.showSaveDialog = async () => ({ canceled: false, filePath: savedStory });
+  await click(more);
+  await click(option('download'));
+  await waitFor('save as keeps source bytes', () => fs.existsSync(savedStory) && fs.readFileSync(savedStory, 'utf8') === source);
+  window.setContentSize(520, 760);
+  await waitFor('narrow conversation', () => run(`innerWidth <= 520 && ${query(link)}.getClientRects().length`));
+  await run(`${query(link)}.scrollIntoView({block:'center'})`);
+  await context(519, 759);
+  await waitFor('menu fits narrow conversation', () => run(`(() => {
+    const rect = document.querySelector('.thread-output-options:popover-open')?.getBoundingClientRect();
+    return rect && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+  })()`));
+  if (evidence) fs.writeFileSync(path.join(evidence, 'thread-output-narrow.png'), (await window.webContents.capturePage()).toPNG());
+  fs.unlinkSync(story);
+  await click(option('preview'));
+  await waitForText(storyRow + ' [role="alert"]', tables.zh['rendererNext.reply.actionFailed']);
+  await waitFor('source remains recoverable after a failed file action', () => run(`Boolean(${query(storyRow + ' [data-reply-code]')})`));
+  fs.writeFileSync(story, source);
+  await click(more);
+  await click(option('preview'));
+  await click('[data-bot-artifact-close]');
+  await waitFor('menu preview returns focus to the more button', () => run(`document.activeElement === ${query(more)}`));
+  window.setContentSize(1200, 850);
+  await waitFor('desktop restored', () => run('innerWidth > 700'));
+
   await openBotModule(run, 'workspace');
   await click(button('from-template'));
   window.setContentSize(520, 760);
@@ -485,6 +740,7 @@ app.whenReady().then(async () => {
   await click(button('hub-template-' + hubSnapshot.content_id));
   await waitFor('versioned Hub workspace template reviewed', () => run(`Boolean(${query('[data-workspace-dependencies] [data-dependency-state=ready]')})`));
   assert.equal(await run(`${query(input)}.value`), '平台学习空间');
+  await click(advanced);
   assert.equal(await run(`${query('[data-workspace-instructions]')}.value`), '本周复盘【学习主题】');
   const connect = '[data-workspace-dependencies] [data-connector-connect="github"]';
   await fill('[data-workspace-instructions]', '保留这段草稿');

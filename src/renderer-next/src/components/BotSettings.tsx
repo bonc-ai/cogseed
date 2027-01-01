@@ -1,17 +1,15 @@
-import { useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { z } from 'zod';
 import { appearanceModes, getAppearance, isAppearanceMode, setAppearance } from '../appearance';
 import { invokeContract } from '../api/bridge';
 import { ensureRendererLocale, type useI18n } from '../i18n';
-import { Icon } from './Icon';
-import { NavigationTabs } from './NavigationTabs';
 import { BotSettingsConfiguration } from './BotSettingsConfiguration';
 import {
   BotSettingsAbout, BotSettingsAccount, BotSettingsData, BotSettingsGeneral, BotSettingsUsage,
 } from './BotSettingsPanels';
 import { BotSettingsSecurity } from './SecuritySettings';
 import { SettingsActionError, SettingsRow, SettingsSection } from './DesktopSettingsControls';
-import { SharedField } from './SharedFormControls';
+import { Button, SharedField } from './SharedFormControls';
 import './bot-settings.css';
 
 const tabs = [
@@ -25,6 +23,19 @@ const tabs = [
   ['about', 'About'],
 ] as const;
 type SettingsTab = typeof tabs[number][0];
+const settingsIcons: Record<string, string> = {
+  general: 'settings', appearance: 'palette', account: 'user', about: 'info',
+  configuration: 'cpu', usage: 'activity', workspace: 'space', 'run-center': 'monitor',
+  contacts: 'users', kb: 'book-open', recall: 'brain-circuit', connections: 'plug',
+  data: 'database', security: 'shield-check', 'auto-tasks': 'clock',
+};
+const settingsGroups = [
+  { key: 'general', label: 'General', items: ['general', 'appearance', 'account', 'about'] },
+  { key: 'models', label: 'Models and usage', items: ['configuration', 'usage'] },
+  { key: 'assistants', label: 'Assistants and tasks', items: ['workspace', 'run-center', 'contacts'] },
+  { key: 'resources', label: 'Resources and tools', items: ['kb', 'recall', 'connections'] },
+  { key: 'system', label: 'Data and security', items: ['data', 'security'] },
+] as const;
 const uiLanguage = z.enum(['zh', 'en', 'ja', 'pt']);
 const names: Record<z.infer<typeof uiLanguage>, string> = {
   zh: '简体中文',
@@ -67,10 +78,10 @@ function SettingsLanguage({ lang, t }: ReturnType<typeof useI18n>) {
 
   return <>
     <SettingsRow title={title}>
-      <select aria-label={title} data-bot-language value={lang} disabled={saving} aria-busy={saving || undefined}
-        onChange={event => void saveLanguage(event.target.value)}>
-        {uiLanguage.options.map(value => <option key={value} value={value}>{names[value]}</option>)}
-      </select>
+      <SharedField kind="select" id="bot-settings-language" ariaLabel={title} value={lang} disabled={saving}
+        attrs={{ 'data-bot-language': '', 'aria-busy': saving ? 'true' : undefined }}
+        options={uiLanguage.options.map(value => ({ value, label: names[value] }))}
+        onChange={value => void saveLanguage(value)} />
     </SettingsRow>
     {error && <SettingsActionError t={t} language />}
   </>;
@@ -100,16 +111,21 @@ function SettingsAppearance({ t }: Pick<ReturnType<typeof useI18n>, 't'>) {
   </SettingsSection>;
 }
 
-export function BotSettings({ lang, t, onNavigate, onBack, initialTab, initialSkillId }: ReturnType<typeof useI18n> & {
-  onNavigate?: (module: string) => void;
-  onBack?: () => void;
-  initialTab?: string;
+export function BotSettings({ lang, t, onNavigate, onBack, tab, onTabChange, initialSkillId, visible, area, areas, children }: ReturnType<typeof useI18n> & {
+  onNavigate: (module: string) => void;
+  onBack: () => void;
+  tab?: string;
+  onTabChange: (tab: SettingsTab) => void;
   initialSkillId?: string;
+  visible: boolean;
+  area?: string;
+  areas: readonly { value: string; label: string }[];
+  children: ReactNode;
 }) {
-  const [selected, setSelected] = useState<SettingsTab>(
-    tabs.some(([value]) => value === initialTab) ? initialTab as SettingsTab : 'general');
+  const selected = tabs.find(([value]) => value === tab)?.[0] ?? 'general';
+  const activeArea = areas.find(item => item.value === area);
   const title = t('settings.title', 'Settings');
-  const items = useMemo(() => tabs.map(([value, fallback]) => ({
+  const settingsItems = tabs.map(([value, fallback]) => ({
     value,
     label: t(`settings.tab.${value}`, fallback),
     attrs: {
@@ -117,29 +133,67 @@ export function BotSettings({ lang, t, onNavigate, onBack, initialTab, initialSk
       'aria-controls': 'bot-settings-panel',
       'data-bot-settings-tab': value,
     },
-  })), [t]);
-  const active = items.find(item => item.value === selected)!;
+  }));
+  const items = [...settingsItems, ...areas.map(({ value, label }) => ({
+    value, label, attrs: {
+      id: `bot-settings-tab-${value}`,
+      'aria-controls': 'bot-settings-panel',
+      'data-settings-destination': value,
+    },
+  }))];
+  const active = activeArea?.value ?? selected;
+  const navigation = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const nav = navigation.current;
+    if (!visible || !nav) return;
+    const reveal = () => nav.querySelector<HTMLElement>('[aria-current="page"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    reveal();
+    const narrow = window.matchMedia('(max-width: 700px)');
+    narrow.addEventListener('change', reveal);
+    return () => narrow.removeEventListener('change', reveal);
+  }, [active, visible]);
 
-  return <section className="desktop-settings" aria-labelledby="bot-settings-title">
+  return <section hidden={!visible} className="desktop-settings" aria-labelledby="bot-settings-title">
     <header className="desktop-settings-header">
-      {onBack && <button type="button" className="text-button desktop-settings-back" data-bot-settings-back onClick={onBack}>
-        <Icon name="chevron-left" />{t('settings.back_to_app', 'Back to app')}
-      </button>}
+      <Button role="ghost" size="sm" icon="chevron-left" label={t('settings.back_to_app', 'Back to app')}
+        className="desktop-settings-back" attrs={{ 'data-bot-settings-back': '' }} onClick={onBack} />
       <h1 id="bot-settings-title">{title}</h1>
     </header>
     <div className="module-layout desktop-settings-layout">
-      <NavigationTabs label={title} value={selected} items={items} onChange={setSelected} />
-      <section className="module-content desktop-settings-panel" id="bot-settings-panel"
-        role="tabpanel" tabIndex={0} data-bot-settings-panel={selected} aria-labelledby={`bot-settings-tab-${selected}`}>
-        <h2>{active.label}</h2>
-        {selected === 'data' && <BotSettingsData t={t} lang={lang} onNavigate={onNavigate} />}
-        {selected === 'configuration' && <BotSettingsConfiguration t={t} onNavigate={onNavigate} />}
-        {selected === 'account' && <BotSettingsAccount t={t} />}
-        {selected === 'usage' && <BotSettingsUsage t={t} onNavigate={onNavigate} onConfigure={() => setSelected('configuration')} />}
-        {selected === 'general' && <BotSettingsGeneral t={t} language={<SettingsLanguage lang={lang} t={t} />} />}
-        {selected === 'appearance' && <SettingsAppearance t={t} />}
-        {selected === 'security' && <BotSettingsSecurity t={t} initialSkillId={initialSkillId} />}
-        {selected === 'about' && <BotSettingsAbout t={t} />}
+      {visible && <nav ref={navigation} className="settings-group-nav" aria-label={title}>
+        {settingsGroups.map(group => {
+          const members = items.filter(item => (group.items as readonly string[]).includes(item.value));
+          if (!members.length) return null;
+          return <div className="settings-nav-group" key={group.key}>
+            <h2>{t(`settings.group.${group.key}`, group.label)}</h2>
+            {members.sort((a, b) => (group.items as readonly string[]).indexOf(a.value) - (group.items as readonly string[]).indexOf(b.value))
+              .map(item => <Button key={item.value} role="ghost" size="sm" icon={settingsIcons[item.value]} label={item.label}
+                attrs={{ ...item.attrs, 'aria-current': active === item.value ? 'page' : undefined }} onClick={() => {
+                  const preference = tabs.find(([key]) => key === item.value);
+                  if (preference) onTabChange(preference[0]);
+                  else onNavigate(item.value);
+                }} />)}
+          </div>;
+        })}
+        {items.filter(item => !settingsGroups.some(group => (group.items as readonly string[]).includes(item.value)))
+          .map(item => <Button key={item.value} role="ghost" size="sm" icon={settingsIcons[item.value]} label={item.label}
+            attrs={{ ...item.attrs, 'aria-current': active === item.value ? 'page' : undefined }} onClick={() => onNavigate(item.value)} />)}
+      </nav>}
+      <section className={activeArea ? 'desktop-settings-area' : 'module-content desktop-settings-panel'} id="bot-settings-panel"
+        role="region" tabIndex={0} data-bot-settings-panel={active} aria-labelledby={`bot-settings-tab-${active}`}>
+        {visible && !activeArea && <>
+          <h2>{settingsItems.find(item => item.value === selected)?.label}</h2>
+          {selected === 'data' && <BotSettingsData t={t} lang={lang} onNavigate={onNavigate} />}
+          {selected === 'configuration' && <BotSettingsConfiguration t={t} onNavigate={onNavigate} />}
+          {selected === 'account' && <BotSettingsAccount t={t} />}
+          {selected === 'usage' && <BotSettingsUsage t={t} onNavigate={onNavigate} onConfigure={() => onTabChange('configuration')} />}
+          {selected === 'general' && <BotSettingsGeneral t={t} language={<SettingsLanguage lang={lang} t={t} />} />}
+          {selected === 'appearance' && <SettingsAppearance t={t} />}
+          {selected === 'security' && <BotSettingsSecurity t={t} initialSkillId={initialSkillId} />}
+          {selected === 'about' && <BotSettingsAbout t={t} />}
+        </>}
+        {children}
       </section>
     </div>
   </section>;

@@ -17,9 +17,10 @@ import type { CanonicalToolResultReceipt } from '../../model/client';
 import { assertSessionActiveAccount, captureSessionAccountGuard, verifyStoredToolInvocation, readStoredSessionFrontier, readStoredToolCluster, assertSessionInitialLoadAvailable } from '../../model/core-agent/session-store';
 import { validateHostExecutionBinding, validateParentInvocationBinding,
   type P3394HostExecutionBinding, type P3394ParentInvocationBinding } from '../p3394_bridge/outbound-outbox';
-import type { RunRecord, RunInputSnapshot } from './run_store';
+import type { RunActorRecord, RunRecord, RunInputSnapshot } from './run_store';
 import { safeId, readJson, readJsonl } from '../../storage';
 import { conversationLayout } from '../../util/project-layout';
+import { resolveRosterDispatchTarget } from './router';
 import { matchesRunCoordinator } from '../personal_bot_collaboration';
 
 export type ExecutionOwner = P3394HostExecutionBinding & {
@@ -153,7 +154,7 @@ export function validExecutionLedger(v: unknown): v is RunExecutionLedger {
       && ['planHash','clusterHash','headHash','canonicalHash'].every(k=>/^[a-f0-9]{64}$/.test(c.policy[k])) && Number.isSafeInteger(c.policy.messageIndex) && c.policy.messageIndex>=0
       && v.policyBatches?.some((b:RunPolicyBatch)=>b.plan.sha256===c.policy.planHash && b.plan.cluster.messageIndex===c.policy.messageIndex && b.plan.cluster.sha256===c.policy.clusterHash
         && b.head.hash===c.policy.headHash && b.captures.length===b.plan.cluster.calls.length && b.chain.length===b.plan.cluster.calls.length
-        && b.chain.every(t=>known(t.canonical)) && policyHash(completePolicyCalls(b))===c.policy.canonicalHash && policyParentMatches(b.context,c.parent)
+        && b.chain.every(t=>usablePolicySibling(t)) && policyHash(completePolicyCalls(b))===c.policy.canonicalHash && policyParentMatches(b.context,c.parent)
         && equal(c.owners,v.executions.filter((e:RunExecutionReceipt)=>e.policy?.planHash===b.plan.sha256).map((e:RunExecutionReceipt)=>e.owner))))
     && ['owed','settled','consumed'].includes(c.state) && (c.state==='consumed' ? c.policy && c.receipt===undefined && object(c.consumed)
       && keys(c.consumed,['messageIndex','clusterHash','planHash']) && Number.isSafeInteger(c.consumed.messageIndex) && c.consumed.messageIndex>c.policy.messageIndex
@@ -181,6 +182,21 @@ function assertRun(uid: string, run: RunRecord, owner: ExecutionOwner, replay = 
   if (!actor || actor.dispatched.at(-1) !== owner.turnId || ['stopped','removed'].includes(actor.terminal)
     || (actor.retry_operation_id !== owner.retryOperationId && !(replay && receipt?.settlement && actor.retry_operation_id === undefined))
     || (!replay && (run.status !== 'running' || actor.terminal !== 'pending'))) throw new Error('execution stopped or superseded');
+}
+
+/**
+ * One ownership decision for settling an actor from an execution receipt:
+ * the Run must still be running and this exact retry owner must still hold the
+ * actor's current pending attempt. A newer retry or a stop therefore rejects
+ * receipts from the previous attempt.
+ */
+export function executionOwnerHoldsPendingActor(
+  run: Pick<RunRecord, 'status'>,
+  actor: Pick<RunActorRecord, 'terminal' | 'retry_operation_id'> | undefined,
+  owner: Pick<ExecutionOwner, 'retryOperationId'>,
+): boolean {
+  return run.status === 'running' && !!actor && actor.terminal === 'pending'
+    && actor.retry_operation_id === owner.retryOperationId;
 }
 async function receiptAccess(uid: string, run: RunRecord, targetIds: readonly string[]): Promise<void> {
   await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(uid,run.cid,run,targetIds);
@@ -328,7 +344,7 @@ export async function settleRunExecution(uid: string, binding: ExecutionOwner, m
       taskStatus:status,workflowStatus:status,artifacts, ...(external?.backgroundJobId ? { backgroundJobId: external.backgroundJobId } : {}) };
     if (e.settlement) { if (!equal(e.settlement,settlement)) throw new Error('execution settlement conflict'); return false; }
     const actor = run.actors.find(a => a.agent_id === owner.actorId)!;
-    if (run.status !== 'running' || actor.terminal !== 'pending' || actor.retry_operation_id !== owner.retryOperationId) throw new Error('execution terminal out of order');
+    if (!executionOwnerHoldsPendingActor(run, actor, owner)) throw new Error('execution terminal out of order');
     e.settlement = settlement; actor.terminal = settlement.terminal; delete actor.retry_operation_id;
     actor.produced = { messages:(actor.produced?.messages || 0)+1,artifacts:[...new Set([...(actor.produced?.artifacts || []),...artifacts])] };
     delete actor.reason; return true;
@@ -373,11 +389,18 @@ function originalPolicyBatch(run: RunRecord, parent: Required<P3394ParentInvocat
     || owned.some(e=>e.policy?.planHash!==batches[0].plan.sha256))throw new Error('unproved exact policy owner/parent');
   return batches[0];
 }
+// A returned tool error is a committed result the model can respond to. It
+// grants no execution authority. Dispatch errors and uncertain/denied outcomes
+// still cannot establish a continuation.
+function usablePolicySibling(t: CompletionPolicyTransition): boolean {
+  return t.stage === 'returned' && t.canonical.execution === undefined
+    && (!t.canonical.isError || !['dispatch_to', 'hand_off_to'].includes(t.invocation.toolName));
+}
 function completePolicyCalls(batch: RunPolicyBatch): RetainedToolResult[] {
   if(batch.captures.length!==batch.plan.cluster.calls.length||batch.chain.length!==batch.plan.cluster.calls.length)throw new Error('partial pending original policy batch');
   return batch.plan.cluster.calls.map(c=>{
     const t=batch.chain.find(t=>t.invocation.toolUseId===c.toolUseId&&t.invocation.toolName===c.toolName);
-    if(!t||!known(t.canonical))throw new Error('unknown or failed original policy batch');
+    if(!t||!usablePolicySibling(t))throw new Error('unknown or failed original policy batch');
     return {toolUseId:c.toolUseId,toolName:c.toolName,turnId:batch.plan.cluster.turnId,input:structuredClone(c.input),result:structuredClone(t.canonical)};
   });
 }
@@ -846,7 +869,10 @@ async function assertPolicyParent(uid: string, run: RunRecord, c: RunPolicyParen
   for (const call of plan.cluster.calls.filter(call => ['dispatch_to','hand_off_to'].includes(call.toolName))) {
     const to = typeof call.input.to === 'string' ? call.input.to.trim() : '';
     const prior = dispatchTargets?.find(t => t.toolUseId === call.toolUseId);
-    const matches = agents.filter(({id,agent}) => agent && agent.enabled !== false && (prior ? id === prior.actorId : id === to || agent.name === to));
+    // Never redirect a replay after rename. New admissions use the same
+    // ID-first, unique-alias rule within the frozen roster as live tools.
+    const selected = prior?.actorId ?? resolveRosterDispatchTarget(to, agents);
+    const matches = agents.filter(({id,agent}) => id === selected && agent && agent.enabled !== false);
     if (!to || matches.length !== 1 || dispatchTargets && !prior) throw new Error('policy dispatch target outside frozen scope');
     targets.push({toolUseId:call.toolUseId,actorId:matches[0].id});
   }
@@ -1009,7 +1035,7 @@ async function actualExternalOutcome(uid:string,owner:ExecutionOwner,producer:Ru
   const {source,text}=await readOriginalExternalTerminal(uid,owner);
   if(source.kind==='background'&&(source.result.artifacts?.length||source.result.log_tail))unsupported('rich or unknown original background terminal');
   if(owner.parentInvocation.toolName!=='dispatch_to'||producer.outputDelivery!=='process'||producer.fromActorId!==owner.parentInvocation.actorId
-    || (await import('./bus')).originalExternalOutputRequiresLiveProcessing(text,owner.actorId))unsupported('missing original rich/routing/handoff producer proof');
+    || (await import('./turn-reply-controls')).originalExternalOutputRequiresLiveProcessing(text, owner.actorId))unsupported('missing original rich/routing/handoff producer proof');
   const produced = source.kind === 'foreground' && source.wire.envelope.payload.parts.some(p => p.type !== 'text')
     ? await (await import('../p3394_bridge/peer-outputs')).verifyPeerOutputs(uid, owner.cid,
       source.wire.envelope.payload.parts, captureSessionAccountGuard(uid)) : [];
@@ -1092,7 +1118,7 @@ export async function settleRetainedRunExternalExecution(uid:string,cid:string,r
       let changed=false;
       if(!e.settlement){
         const actor=run.actors.find(a=>a.agent_id===owner.actorId)!;
-        if(actor.terminal!=='pending'||run.status!=='running'||actor.retry_operation_id!==owner.retryOperationId)throw new Error('original actor already settled');
+        if(!executionOwnerHoldsPendingActor(run,actor,owner))throw new Error('original actor already settled');
         e.settlement=settlement;actor.terminal=settlement.terminal;delete actor.retry_operation_id;delete actor.reason;
         actor.produced={messages:(actor.produced?.messages||0)+1,artifacts:[...new Set([...(actor.produced?.artifacts || []), ...artifacts])]};changed=true;
       }

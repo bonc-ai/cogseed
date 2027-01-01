@@ -4,6 +4,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 const postJsonMock = vi.hoisted(() => vi.fn());
+const warnings = vi.hoisted(() => vi.fn());
+vi.mock('../../../src/main/logger', () => ({
+  createLogger: () => ({ warn: warnings, info: vi.fn(), debug: vi.fn(), error: vi.fn() }),
+}));
 
 vi.mock('../../../src/main/features/marketplace', () => ({
   currentAppVersion: () => '1.4.0-test',
@@ -41,16 +45,93 @@ beforeEach(async () => {
   } = await import('../../../src/main/features/marketplace/content-status-refresh'));
   ({ readInstalls } = await import('../../../src/main/features/marketplace_installs'));
   postJsonMock.mockReset();
+  warnings.mockClear();
   resetContentStatusRefreshCacheForTests();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   if (previousRoot === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
   else process.env.COGSEED_WORKSPACE_ROOT = previousRoot;
   fs.rmSync(root, { recursive: true, force: true });
 });
 
 describe('narrow marketplace content status refresh', () => {
+  it('backs off across ids and kinds, preserves local facts and resets on a successful response', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    writeManifest({
+      version: 1,
+      agents: [{ id: 'a', version: '1.0.0', status: 'disabled', installed_at: 1, published_at: 1, agent_json_url: 'https://example/a' }],
+      skills: [{ id: 's', version: '1.0.0', status: 'published', installed_at: 1, published_at: 1, bundle_url: 'https://example/s' }],
+    });
+    postJsonMock.mockRejectedValueOnce(new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } }))
+      .mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ENETUNREACH' })).mockRejectedValue(new Error('marketplace:/marketplace/agents/list timed out after 4s'));
+    const refresh = () => refreshMarketplaceContentStatus('u1', 'agent', 'a', { force: true });
+    for (const [i, delay] of [30_000, 60_000, 120_000, 120_000].entries()) {
+      expect(await refresh()).toMatchObject({ installed: true, disabled: true, checked: false });
+      expect(warnings).toHaveBeenLastCalledWith(expect.stringContaining('narrow Hub'),
+        expect.objectContaining({ backoffMs: delay, suppressed: i ? 1 : 0 }));
+      vi.setSystemTime(Date.now() + delay - 1);
+      expect(await refreshMarketplaceContentStatus('u1', 'skill', 's')).toMatchObject({ status: 'published', checked: false });
+      expect(await refreshMarketplaceContentStatus('u1', 'agent', 'custom')).toMatchObject({ installed: false });
+      expect(postJsonMock).toHaveBeenCalledTimes(i + 1);
+      expect(warnings).toHaveBeenCalledTimes(i + 1);
+      vi.setSystemTime(Date.now() + 1);
+    }
+    postJsonMock.mockResolvedValueOnce({ list: [] });
+    expect((await refreshMarketplaceContentStatus('u1', 'skill', 's')).checked).toBe(true);
+    await refresh();
+    expect(warnings).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ backoffMs: 30_000, suppressed: 0 }));
+    resetContentStatusRefreshCacheForTests();
+    postJsonMock.mockResolvedValueOnce({ list: [] });
+    expect((await refresh()).checked).toBe(true);
+  });
+
+  it('coalesces concurrent offline warnings but does not back off on application errors', async () => {
+    writeManifest({ version: 1, agents: ['a', 'b', 'c'].map(id => ({
+      id, version: '1', status: 'published', installed_at: 1, published_at: 1, agent_json_url: 'https://example/a',
+    })), skills: [] });
+    postJsonMock.mockRejectedValueOnce(new Error('bad response')).mockRejectedValue(Object.assign(new Error('offline'), { code: 'EHOSTUNREACH' }));
+    await refreshMarketplaceContentStatus('u1', 'agent', 'a');
+    await Promise.all(['b', 'c'].map(id => refreshMarketplaceContentStatus('u1', 'agent', id)));
+    expect(postJsonMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(warnings).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    new SyntaxError('Unexpected token in "timeout"'),
+    Object.assign(new Error('timeout'), { status: 401, cause: { code: 'ETIMEDOUT' } }),
+    Object.assign(new Error('timed out'), { httpStatus: 500 }),
+    Object.assign(new Error('timeout'), { marketplaceCode: 503 }),
+    new Error('timeout in response body'),
+  ])('cools down only the failing key for %s', async error => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    writeManifest({ version: 1, agents: ['a', 'b'].map(id => ({
+      id, version: '1', status: 'published', installed_at: 1, published_at: 1, agent_json_url: 'https://example/a',
+    })), skills: [] });
+    postJsonMock.mockRejectedValueOnce(error).mockResolvedValue({ list: [] });
+    const refresh = (id: string) => refreshMarketplaceContentStatus('u1', 'agent', id);
+    expect((await refresh('a')).checked).toBe(false);
+    expect((await refresh('a')).checked).toBe(false);
+    expect((await refresh('b')).checked).toBe(true);
+    expect(postJsonMock).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(Date.now() + 15_000);
+    expect((await refresh('a')).checked).toBe(true);
+    expect(warnings).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ name: 'AbortError' }, ...[
+    'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT',
+  ].map(code => ({ cause: { code } }))])(
+    'shares backoff for transport failure %j', async error => {
+      writeManifest({ version: 1, agents: ['a', 'b'].map(id => ({
+        id, version: '1', installed_at: 1, published_at: 1, agent_json_url: 'https://example/a',
+      })), skills: [] });
+      postJsonMock.mockRejectedValue(error);
+      for (const id of ['a', 'b']) await refreshMarketplaceContentStatus('u1', 'agent', id);
+      expect(postJsonMock).toHaveBeenCalledTimes(1);
+    });
+
   it('writes a newly disabled Agent status and coalesces repeated execution checks', async () => {
     const marker = writeMarker('agents', 'agent-one', 'published');
     writeManifest({

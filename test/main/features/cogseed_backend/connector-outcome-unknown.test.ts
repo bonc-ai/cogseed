@@ -170,6 +170,11 @@ function deferred<T>() {
 
 it.each(['host-dispatched', 'host-delegated', 'direct-dispatched', 'before-dispatch'] as const)(
   'keeps cancellation authoritative and records uncertainty only after execution handoff: %s', async mode => {
+    // Each mode gets a distinct durable execution identity. Windows may keep
+    // the previous mode's files open briefly after shutdown, and reusing the
+    // request id would turn that cleanup race into a legitimate KSTAR conflict.
+    const modeRequestId = `req-review-cancel-${mode}`;
+    const modeInstanceId = `inst-${modeRequestId}`;
     const entered = deferred<void>();
     const response = deferred<unknown>();
     const lateReply = deferred<boolean>();
@@ -233,7 +238,7 @@ it.each(['host-dispatched', 'host-delegated', 'direct-dispatched', 'before-dispa
     const host = createCogSeedRuntimeController({ runtime, projectTaskEvent: async () => undefined } as any);
     controller = host;
     try {
-      const task = await host.startCogSeedTask(USER, { requestId: 'req-review-cancel', task: 'Controlled cancellation', executionRoute: 'joint-v1' });
+      const task = await host.startCogSeedTask(USER, { requestId: modeRequestId, task: 'Controlled cancellation', executionRoute: 'joint-v1' });
       await entered.promise;
       expect(m.dispatch).toHaveBeenCalledTimes(mode.endsWith('dispatched') && mode !== 'before-dispatch' ? 1 : 0);
       expect(await host.cancelCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'cancelled' });
@@ -243,7 +248,7 @@ it.each(['host-dispatched', 'host-delegated', 'direct-dispatched', 'before-dispa
       // already cancelled; the task terminal remains the authority.
       expect(events.some(event => event.type === 'error' || event.type === 'result')).toBe(false);
       const observations = await import('../../../../src/main/features/kstar/observation-service');
-      const facts = await observations.readInstanceObservations(USER, 'inst-req-review-cancel');
+      const facts = await observations.readInstanceObservations(USER, modeInstanceId);
       const settled = facts.observations.filter(row => row.kind === 'settled');
       expect(settled).toHaveLength(1);
       if (mode === 'before-dispatch') {
@@ -262,7 +267,7 @@ it.each(['host-dispatched', 'host-delegated', 'direct-dispatched', 'before-dispa
       if (mode.startsWith('host-')) expect(await lateReply.promise).toBe(false);
       const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
       expect(await readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'cancelled' });
-      expect((await observations.readInstanceObservations(USER, 'inst-req-review-cancel')).observations).toEqual(facts.observations);
+      expect((await observations.readInstanceObservations(USER, modeInstanceId)).observations).toEqual(facts.observations);
       expect(m.dispatch).toHaveBeenCalledTimes(mode === 'host-dispatched' || mode === 'direct-dispatched' ? 1 : 0);
     } finally {
       barrier.resolve(); response.resolve({ content: 'cleanup' });

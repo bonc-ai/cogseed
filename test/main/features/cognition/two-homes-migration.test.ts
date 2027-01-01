@@ -261,7 +261,7 @@ describe('Task5B retry and integrity', () => {
 
   it('leaves unverified history writes at the old path and reads both histories by actual id', async () => {
     seedStore();
-    const recall = await import('../../../../src/main/features/recall/store');
+    const recall = await import('../../../../src/main/features/cognition/store');
     json(oldHistory('versions'), row('old', '1'));
     json(newHistory('versions'), row('fresh', '1'));
     await recall.appendRecallJsonlRecord(uid, 'ability-asset-versions', assetId, row('pending', '2'));
@@ -271,7 +271,7 @@ describe('Task5B retry and integrity', () => {
 
   it('detects mixed-history identity conflicts outside the requested tail', async () => {
     seedStore();
-    const recall = await import('../../../../src/main/features/recall/store');
+    const recall = await import('../../../../src/main/features/cognition/store');
     json(oldHistory('audit'), { ...row('same', '1'), action: 'old' });
     json(newHistory('audit'), { ...row('same', '1'), action: 'new' });
     await expect(recall.listRecallJsonlRecords(uid, 'ability-asset-audit', assetId, 1)).rejects.toThrow(/collision|conflict/);
@@ -292,7 +292,7 @@ describe('Task5B retry and integrity', () => {
   it.each(['template', 'skill_method'])('QUALITY Q1 preserves every durable pending %s version through owner retirement and cleanup', async type => {
     seedStore();
     const { migration, store } = await modules();
-    const { assetVersionSnapshot } = await import('../../../../src/main/features/recall/asset-version-journal');
+    const { assetVersionSnapshot } = await import('../../../../src/main/features/cognition/asset-version-journal');
     let pending: Record<string, unknown>[] = [];
     await store.editCognitionDocument(uid, doc => {
       const record = doc.compatibility!.records['ability-assets'][assetId];
@@ -361,7 +361,7 @@ describe('Task5B retry and integrity', () => {
     const lines = fs.readFileSync(newHistory('versions'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
     expect(lines.map(l => l.id)).toEqual(['v-old', 'v-old-second', 'v-fresh']);
     expect(await retirement.verifyRecallAbilityAssetRetirement(uid)).toMatchObject({ ok: true, errors: [], differences: [] });
-    const recall = await import('../../../../src/main/features/recall/store');
+    const recall = await import('../../../../src/main/features/cognition/store');
     await recall.appendRecallJsonlRecord(uid, 'ability-asset-versions', assetId, row('after', '3'));
     expect(fs.readFileSync(newHistory('versions'), 'utf8')).toContain('after');
   });
@@ -417,7 +417,7 @@ describe('Task5B retry and integrity', () => {
     expect((await retirement.retireRecallAbilityAssets(uid, { dryRun: false })).errors).toEqual([]);
     expect(await retirement.verifyRecallAbilityAssetRetirement(uid)).toMatchObject({ ok: true });
     expect(shadow.shadowCompareTwoHomes(uid, baseline)).toMatchObject({ zeroDiff: true });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
+    const assets = await import('../../../../src/main/features/cognition/asset-service');
     expect(await assets.readAbilityAsset(uid, id)).toMatchObject({ version: '2', activeVersion: '1', statement: record.statement });
     const target = path.join(cloud(), 'cognition', 'asset-versions', id + '.jsonl');
     expect(fs.readFileSync(target)).toEqual(before);

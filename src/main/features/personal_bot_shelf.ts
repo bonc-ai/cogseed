@@ -16,8 +16,9 @@ async function readShelfUnlocked(userId: string): Promise<string[]> {
   return [...new Set(raw.agentIds.filter((id): id is string => typeof id === 'string' && safeId(id)))];
 }
 
-async function writeShelfUnlocked(userId: string, agentIds: string[]): Promise<void> {
-  await writeJson(userPersonalBotShelfFile(userId), { version: 1, agentIds } satisfies Shelf);
+async function writeShelfUnlocked(userId: string, agentIds: string[], guard?: () => void): Promise<void> {
+  await writeJson(userPersonalBotShelfFile(userId), { version: 1, agentIds } satisfies Shelf,
+    guard && (() => { guard(); return true; }));
 }
 
 /** Missing file = nothing hidden. A file that exists but is `{}`, `[]`, null,
@@ -75,13 +76,18 @@ export async function setPersonalBotShelfVisibility(userId: string, agentId: str
  * membership and the hidden flag are written under the same shelf lock, and
  * both are read/validated before either write: a corrupt visibility file can
  * never leave the old shelf half-updated. */
-export async function addPersonalBotShelfId(userId: string, agentId: string): Promise<void> {
+export async function addPersonalBotShelfId(userId: string, agentId: string,
+  creation?: { assertCurrent: () => void; alreadyListed: boolean }): Promise<boolean> {
   if (!safeId(userId) || !safeId(agentId)) throw new Error('invalid assistant shelf identity');
-  await fileEditLock(userPersonalBotShelfFile(userId)).runExclusive(async () => {
+  return fileEditLock(userPersonalBotShelfFile(userId)).runExclusive(async () => {
     const ids = await readShelfUnlocked(userId);
     const hidden = await readVisibilityUnlocked(userId);
-    if (!ids.includes(agentId)) await writeShelfUnlocked(userId, [...ids, agentId]);
+    // A replay is never an explicit request to undo a hide or removal.
+    creation?.assertCurrent();
+    if (creation && (hidden.includes(agentId) || (creation.alreadyListed && !ids.includes(agentId)))) return false;
+    if (!ids.includes(agentId)) await writeShelfUnlocked(userId, [...ids, agentId], creation?.assertCurrent);
     if (hidden.includes(agentId)) await writeVisibilityUnlocked(userId, hidden.filter((id) => id !== agentId));
+    return true;
   });
 }
 

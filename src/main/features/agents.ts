@@ -375,6 +375,7 @@ export interface AgentRaw {
   category?: unknown;
   status?: unknown;
   state?: unknown;
+  disabled_reason?: unknown;
   enabled_connectors?: unknown;
   output_format?: unknown;
   default_model?: unknown;
@@ -1340,6 +1341,7 @@ function normalizeAgentInterfaceContract(
 }
 
 interface AgentRuntimeLocalConfig {
+  personal_dirs?: Record<string, string>;
   version: 1;
   project_dirs: Record<string, { path: string; updated_at?: string }>;
 }
@@ -1367,6 +1369,10 @@ function _readAgentRuntimeConfig(uid: string): AgentRuntimeLocalConfig {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     const out = _emptyAgentRuntimeConfig();
+    if (raw.personal_dirs && typeof raw.personal_dirs === 'object') {
+      out.personal_dirs = Object.fromEntries(Object.entries(raw.personal_dirs)
+        .filter(([id, dir]) => safeId(id) && typeof dir === 'string' && path.isAbsolute(dir as string))) as Record<string, string>;
+    }
     const dirs = raw && typeof raw === 'object' ? (raw as any).project_dirs : null;
     if (dirs && typeof dirs === 'object') {
       for (const [agentId, entry] of Object.entries(dirs)) {
@@ -1395,8 +1401,9 @@ function _writeAgentRuntimeConfig(uid: string, cfg: AgentRuntimeLocalConfig): vo
 
 function _deleteAgentRuntimeConfigEntry(uid: string, agentId: string): void {
   const cfg = _readAgentRuntimeConfig(uid);
-  if (!Object.prototype.hasOwnProperty.call(cfg.project_dirs, agentId)) return;
+  if (!Object.prototype.hasOwnProperty.call(cfg.project_dirs, agentId) && !cfg.personal_dirs?.[agentId]) return;
   delete cfg.project_dirs[agentId];
+  if (cfg.personal_dirs) delete cfg.personal_dirs[agentId];
   _writeAgentRuntimeConfig(uid, cfg);
 }
 
@@ -1819,6 +1826,12 @@ export interface AgentAvailabilitySpec {
    * normalizer dropped a malformed value. Dispatch policy decides from the raw
    * field, so availability must too. */
   raw_creator_binding: boolean;
+  /** Raw `agent.json` tombstone reason written by version migration
+   * (`cli-runtime-retired`). Display normalization drops it, but bridge
+   * reconciliation needs to tell a migration tombstone apart from a deliberate
+   * user disable so a retired legacy CLI agent cannot block re-connecting the
+   * CLI from the external-agents page. */
+  raw_disabled_reason?: string;
   /** The per-user enable file is either readable or not verifiable. A corrupt
    * file must not silently re-enable a stopped assistant. */
   enable_state: 'known' | 'unverifiable';
@@ -1840,7 +1853,7 @@ export async function listAgentAvailabilitySpecsForUser(
   options: { agentIds?: ReadonlySet<string>; proof?: ReadInputProof } = {},
 ): Promise<AgentAvailabilitySpec[]> {
   if (!safeId(userId)) return [];
-  const rows: Array<{ agent: Agent; raw_creator_binding: boolean }> = [];
+  const rows: Array<{ agent: Agent; raw_creator_binding: boolean; raw_disabled_reason?: string }> = [];
   const seen = new Set<string>();
   const sources: Array<[AgentSource, string]> = [
     ['marketplace', userMarketplaceAgentsDir(userId)],
@@ -1871,7 +1884,11 @@ export async function listAgentAvailabilitySpecsForUser(
         _applyMarketplaceInstallMeta(agent, path.join(dir, entry.name), !!options.proof);
       }
       seen.add(agent.agent_id);
-      rows.push({ agent, raw_creator_binding: Object.prototype.hasOwnProperty.call(raw, 'creator_binding') });
+      rows.push({
+        agent,
+        raw_creator_binding: Object.prototype.hasOwnProperty.call(raw, 'creator_binding'),
+        ...(typeof raw.disabled_reason === 'string' ? { raw_disabled_reason: raw.disabled_reason } : {}),
+      });
     }
   }
   // Same stable external identity selection as the dispatch/selectable catalog:
@@ -1890,6 +1907,7 @@ export async function listAgentAvailabilitySpecsForUser(
     return {
       agent: row.agent,
       raw_creator_binding: row.raw_creator_binding,
+      ...(row.raw_disabled_reason ? { raw_disabled_reason: row.raw_disabled_reason } : {}),
       enable_state: enable.state === 'ok' ? 'known' as const : 'unverifiable' as const,
     };
   });
@@ -2420,11 +2438,12 @@ export interface CreatePersonalAssistantOptions {
   icon?: unknown;
   color?: unknown;
   instructions?: unknown;
+  directory?: unknown;
 }
 
 export async function createPersonalAssistantForUser(
   userId: string,
-  { name, description, icon, color, instructions }: CreatePersonalAssistantOptions,
+  { name, description, icon, color, instructions, directory }: CreatePersonalAssistantOptions,
   reservedId?: string,
 ): Promise<Agent | null> {
   if (instructions !== undefined && (typeof instructions !== 'string' || instructions.length > 8000)) {
@@ -2432,7 +2451,14 @@ export async function createPersonalAssistantForUser(
       code: 'E_ASSISTANT_INSTRUCTIONS_INVALID',
     });
   }
-  return createAgentForUser(userId, {
+  let personalDirectory: string | undefined;
+  if (directory !== undefined && directory !== '') {
+    if (typeof directory !== 'string' || !path.isAbsolute(directory)) throw new Error('Invalid working directory.');
+    const { canonicalizePath, isSystemTmpDir } = await import('../util/path-sandbox');
+    personalDirectory = canonicalizePath(directory);
+    if (!_dirExists(personalDirectory) || isSystemTmpDir(personalDirectory)) throw new Error('Invalid working directory.');
+  }
+  const agent = await createAgentForUser(userId, {
     name: typeof name === 'string' ? name : '',
     description: typeof description === 'string' ? description : '',
     workflow: typeof instructions === 'string' ? instructions : '',
@@ -2440,6 +2466,18 @@ export async function createPersonalAssistantForUser(
     ...(avatars.isKnownIcon(icon) ? { icon } : {}),
     ...(avatars.isKnownColor(color) ? { color } : {}),
   }, normalizePersonalAssistantName, reservedId);
+  if (agent && personalDirectory) {
+    const config = _readAgentRuntimeConfig(userId);
+    config.personal_dirs ??= {};
+    config.personal_dirs[agent.agent_id] = personalDirectory;
+    _writeAgentRuntimeConfig(userId, config);
+  }
+  return agent;
+}
+
+export function getPersonalAssistantDirectory(userId: string, agentId: string): string | undefined {
+  if (!safeId(userId) || !safeId(agentId)) return undefined;
+  return _readAgentRuntimeConfig(userId).personal_dirs?.[agentId];
 }
 
 async function createAgentForUser(
@@ -2666,12 +2704,13 @@ export interface UpdateAgentFields {
  */
 export async function updateCustomAgentForUser(
   userId: string, agentId: string, updates: UpdateAgentFields,
+  expected?: Pick<Agent, 'skill_list' | 'enabled_connectors'>,
 ): Promise<Agent | null> {
   if (!safeId(userId) || !safeId(agentId)) return null;
   // Lifecycle first, then the existing agent-directory single-step lock.
   const updated = await withAssistantLifecycleAdmission(userId, agentId, () =>
     fileEditLock(userAgentsDir(userId)).runExclusive(() =>
-      updateCustomAgentUnderCatalogLock(userId, agentId, updates)));
+      updateCustomAgentUnderCatalogLock(userId, agentId, updates, expected)));
   if (updated && Object.hasOwn(updates, 'runtime')) await gatewayCatalogChanged?.(userId);
   return updated;
 }
@@ -2680,11 +2719,19 @@ async function updateCustomAgentUnderCatalogLock(
   userId: string,
   agentId: string,
   updates: UpdateAgentFields,
+  expected?: Pick<Agent, 'skill_list' | 'enabled_connectors'>,
 ): Promise<Agent | null> {
   if (!safeId(userId) || !agentId || !safeId(agentId)) return null;
   const f = customAgentFileForUser(userId, agentId);
   if (!fs.existsSync(f)) return null;
   const data = await readJson<AgentRaw>(f);
+  if (expected) {
+    for (const key of ['skill_list', 'enabled_connectors'] as const) {
+      if (Object.hasOwn(updates, key) && JSON.stringify(data[key] ?? null) !== JSON.stringify(expected[key] ?? null)) {
+        throw new Error('Assistant capabilities changed. Refresh and try again.');
+      }
+    }
+  }
   const oldRuntime = _normalizeRuntime(data.runtime);
   const oldName = typeof (data as any).name === 'string' ? (data as any).name : '';
   // A full save can echo the stored display name, including names that
@@ -2694,6 +2741,9 @@ async function updateCustomAgentUnderCatalogLock(
     delete updates.name;
   }
   await _applyAgentUpdates(data, agentId, updates, userId);
+  if (expected && Array.isArray(updates.skill_list) && updates.skill_list.some(id => !Array.isArray(data.skill_list) || !data.skill_list.includes(id))) {
+    throw new Error('Skill no longer available. Refresh and try again.');
+  }
   const nextRuntime = _normalizeRuntime(data.runtime);
   if (nextRuntime?.kind === 'p3394-gateway'
       && (oldRuntime?.kind !== 'p3394-gateway' || oldRuntime.cli !== nextRuntime.cli)) {
@@ -2911,6 +2961,100 @@ async function _applyAgentUpdates(
     }
   }
   delete (data as any).description;
+  await applyAgentSettings(userId, { updates, creatorPolicy, data, agentId });
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'default_thinking')) {
+    const v = updates.default_thinking;
+    if (v === 'off' || v === 'low' || v === 'high') {
+      (data as { default_thinking?: 'off' | 'low' | 'high' }).default_thinking = v;
+    } else {
+      delete (data as { default_thinking?: unknown }).default_thinking;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'icon')) {
+    const v = (updates as any).icon;
+    if (avatars.isKnownIcon(v)) data.icon = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'color')) {
+    const v = (updates as any).color;
+    if (avatars.isKnownColor(v)) data.color = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'interactive')) {
+    const v = updates.interactive;
+    if (v === null) {
+      delete data.interactive;
+    } else if (typeof v === 'boolean') {
+      data.interactive = v;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'profile')) {
+    _applyLegacyProfileUpdate(data, updates.profile);
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'knowhow')) {
+    _setAgentTextListField(data, 'knowhow', updates.knowhow);
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'standards')) {
+    _setAgentTextListField(data, 'standards', updates.standards);
+  }
+  // category: explicit empty-string drops the field; any non-empty string is normalized to a
+  // safe code shape. Candidate membership is prompt-time dynamic, not a static backend list.
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'category')) {
+    const v = (updates as any).category;
+    const trimmed = typeof v === 'string' ? v.trim() : '';
+    if (!trimmed) delete (data as any).category;
+    else (data as any).category = normalizeMarketplaceCategoryCode(trimmed);
+  }
+  if (Object.prototype.hasOwnProperty.call(updates || {}, 'runtime')) {
+    const v = updates.runtime;
+    // The runtime *kind* is locked at create time. Once an agent is
+    // CLI-backed, post-create updates may only swap which CLI backs
+    // it (cli → cli with a different `cli` field); reverting to
+    // in-process would orphan the description / inputs that were
+    // authored for a CLI runtime. The renderer enforces this in the
+    // detail-page selector; we mirror it here so the rule survives
+    // any other update path (tests, future scripts, IPC misuse).
+    const existingKind: 'cli' | 'in_process' = data.runtime &&
+      _normalizeRuntime(data.runtime)?.kind === 'p3394-gateway' ? 'cli' : 'in_process';
+    const incomingKind: 'cli' | 'in_process' | null = v === null
+      ? 'in_process'
+      : (_normalizeRuntime(v)?.kind === 'p3394-gateway' ? 'cli' : 'in_process');
+    if (incomingKind !== null && incomingKind !== existingKind) {
+      log.warn(`agent ${agentId}: ignored runtime kind switch ${existingKind} → ${incomingKind}`);
+    } else if (v === null) {
+      delete data.runtime;
+    } else {
+      const rt = _normalizeRuntime(v);
+      if (!rt || rt.kind === 'in_process') delete data.runtime;
+      else data.runtime = rt;
+    }
+    // Reconcile the project_dir input with the (post-update) cli kind.
+    // Coding cli ↔ project_dir input is a contract, not a user-authored
+    // schema: swap claude → codex keeps it, swap to a non-coding cli
+    // drops it, etc. We don't touch any other input the user defined.
+    const finalCli = data.runtime && _normalizeRuntime(data.runtime)?.kind === 'cli'
+      ? (_normalizeRuntime(data.runtime) as Extract<AgentRuntime, { kind: 'cli' }>).cli
+      : '';
+    const wantsProjectDir = cliIsCodingAgent(finalCli);
+    const inputs = Array.isArray(data.inputs) ? validateAgentInputs(data.inputs) : [];
+    const without = inputs.filter((i) => i.id !== PROJECT_DIR_INPUT_ID);
+    if (wantsProjectDir) data.inputs = [_buildProjectDirInput(), ...without];
+    else if (without.length) data.inputs = without;
+    else delete data.inputs;
+  }
+  data.interface_contract = deriveAgentInterfaceContract(
+    _normalizeRuntime(data.runtime),
+    _canonicalOutputFormat(data.output_format),
+  );
+  if (!data.name) data.name = t('agent.default_name');
+  bumpAgentSpecRevision(data);
+  data.updated_at = nowIso();
+}
+
+async function applyAgentSettings(userId: string, { updates, creatorPolicy, data, agentId }: {
+  updates: UpdateAgentFields;
+  creatorPolicy: CreatorAgentBindingPolicy;
+  data: AgentRaw;
+  agentId: string;
+}) {
   if (Object.prototype.hasOwnProperty.call(updates || {}, 'skill_list')) {
     const v = updates.skill_list;
     if (v === null) {
@@ -2997,91 +3141,6 @@ async function _applyAgentUpdates(
       (data as { default_model?: { provider: string; model: string } }).default_model = clean;
     }
   }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'default_thinking')) {
-    const v = updates.default_thinking;
-    if (v === 'off' || v === 'low' || v === 'high') {
-      (data as { default_thinking?: 'off' | 'low' | 'high' }).default_thinking = v;
-    } else {
-      delete (data as { default_thinking?: unknown }).default_thinking;
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'icon')) {
-    const v = (updates as any).icon;
-    if (avatars.isKnownIcon(v)) data.icon = v;
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'color')) {
-    const v = (updates as any).color;
-    if (avatars.isKnownColor(v)) data.color = v;
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'interactive')) {
-    const v = updates.interactive;
-    if (v === null) {
-      delete data.interactive;
-    } else if (typeof v === 'boolean') {
-      data.interactive = v;
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'profile')) {
-    _applyLegacyProfileUpdate(data, updates.profile);
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'knowhow')) {
-    _setAgentTextListField(data, 'knowhow', updates.knowhow);
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'standards')) {
-    _setAgentTextListField(data, 'standards', updates.standards);
-  }
-  // category: explicit empty-string drops the field; any non-empty string is normalized to a
-  // safe code shape. Candidate membership is prompt-time dynamic, not a static backend list.
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'category')) {
-    const v = (updates as any).category;
-    const trimmed = typeof v === 'string' ? v.trim() : '';
-    if (!trimmed) delete (data as any).category;
-    else (data as any).category = normalizeMarketplaceCategoryCode(trimmed);
-  }
-  if (Object.prototype.hasOwnProperty.call(updates || {}, 'runtime')) {
-    const v = updates.runtime;
-    // The runtime *kind* is locked at create time. Once an agent is
-    // CLI-backed, post-create updates may only swap which CLI backs
-    // it (cli → cli with a different `cli` field); reverting to
-    // in-process would orphan the description / inputs that were
-    // authored for a CLI runtime. The renderer enforces this in the
-    // detail-page selector; we mirror it here so the rule survives
-    // any other update path (tests, future scripts, IPC misuse).
-    const existingKind: 'cli' | 'in_process' = data.runtime &&
-      _normalizeRuntime(data.runtime)?.kind === 'p3394-gateway' ? 'cli' : 'in_process';
-    const incomingKind: 'cli' | 'in_process' | null = v === null
-      ? 'in_process'
-      : (_normalizeRuntime(v)?.kind === 'p3394-gateway' ? 'cli' : 'in_process');
-    if (incomingKind !== null && incomingKind !== existingKind) {
-      log.warn(`agent ${agentId}: ignored runtime kind switch ${existingKind} → ${incomingKind}`);
-    } else if (v === null) {
-      delete data.runtime;
-    } else {
-      const rt = _normalizeRuntime(v);
-      if (!rt || rt.kind === 'in_process') delete data.runtime;
-      else data.runtime = rt;
-    }
-    // Reconcile the project_dir input with the (post-update) cli kind.
-    // Coding cli ↔ project_dir input is a contract, not a user-authored
-    // schema: swap claude → codex keeps it, swap to a non-coding cli
-    // drops it, etc. We don't touch any other input the user defined.
-    const finalCli = data.runtime && _normalizeRuntime(data.runtime)?.kind === 'cli'
-      ? (_normalizeRuntime(data.runtime) as Extract<AgentRuntime, { kind: 'cli' }>).cli
-      : '';
-    const wantsProjectDir = cliIsCodingAgent(finalCli);
-    const inputs = Array.isArray(data.inputs) ? validateAgentInputs(data.inputs) : [];
-    const without = inputs.filter((i) => i.id !== PROJECT_DIR_INPUT_ID);
-    if (wantsProjectDir) data.inputs = [_buildProjectDirInput(), ...without];
-    else if (without.length) data.inputs = without;
-    else delete data.inputs;
-  }
-  data.interface_contract = deriveAgentInterfaceContract(
-    _normalizeRuntime(data.runtime),
-    _canonicalOutputFormat(data.output_format),
-  );
-  if (!data.name) data.name = t('agent.default_name');
-  bumpAgentSpecRevision(data);
-  data.updated_at = nowIso();
 }
 
 /** Edit-chat dispatcher: routes to custom write for custom agents, and to
@@ -4142,7 +4201,7 @@ async function recordBirthInheritance(
   try {
     const [inheritance, { listAbilityAssets }] = await Promise.all([
       import('./agent_inheritance'),
-      import('./recall/asset-service'),
+      import('./cognition/asset-service'),
     ]);
     const collected = context.glossary === undefined || context.memoryRefs === undefined
       ? await inheritance.collectAgentBirthContext(context.userId)

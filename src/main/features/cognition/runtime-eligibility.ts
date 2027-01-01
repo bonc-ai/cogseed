@@ -21,7 +21,7 @@ import {
   type AssetScopeContext,
   type AssetScopeDescriptor,
   type RecallAbilityAssetScopePolicy,
-} from '../recall/scope-policy';
+} from './scope-policy';
 
 /** 准入模式。比布尔值多一档，因为 PRD 3.6 区分「只能主动选」和「可默认注入」。 */
 export type AssetRuntimeMode =

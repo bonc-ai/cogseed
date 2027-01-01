@@ -223,9 +223,10 @@ export function useConnectorSetup(t: T, account: Account, enabled: boolean, read
     custom: <Button label={t('connectors.action.add_custom')} size="sm" attrs={{ 'data-connector-custom': '' }}
       onClick={() => setEditor({})} />,
     actions: (row: Connector) => <>
-      <Button size="sm" label={t('common.refresh')} attrs={{ 'data-connector-refresh': row.id }}
+      <Button size="sm" iconOnly icon="refresh" label={t('rendererNext.connections.refreshTools', '刷新工具')}
+        attrs={{ 'data-connector-refresh': row.id }}
         onClick={() => void write(row.id, row.display_name, 'refreshed', async () => (await refreshConnector(row.id)).instance.id)} />
-      <Button size="sm" role="danger" label={t('connectors.action.disconnect')} attrs={{ 'data-connector-remove': row.id }}
+      <Button size="sm" role="danger" className="connection-action-danger" label={t('connectors.action.disconnect')} attrs={{ 'data-connector-remove': row.id }}
         onClick={() => setConfirm({ id: row.id, name: row.display_name, enable: false })} />
     </>,
   };

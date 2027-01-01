@@ -38,7 +38,6 @@ const localGrantSchema = z.object({
     last_error_code: z.string().optional(),
   }).passthrough(),
   mcp: z.object({ connected: z.boolean(), status: z.string().optional() }).passthrough().optional(),
-  legacy_present: z.boolean().optional(),
   effective: z.boolean().optional(),
 }).passthrough();
 

@@ -16,7 +16,7 @@ import {
 import { listMissingSkillArtifacts } from '../skill_skeleton';
 import { skillPayloadHash } from '../skill_trust';
 import * as skills from '../skills';
-import { captureSkillTree, materializeSkillTree, snapshotSkillFiles, type SkillSnapshotFile } from './snapshot-service';
+import { captureSkillTree, materializeSkillTree, snapshotSkillFiles, type SkillSnapshotFile, type SkillSnapshotFileInput } from './snapshot-service';
 import {
   appendFullSkillVersion,
   readSkillVersionEnvelope,
@@ -75,7 +75,7 @@ async function removeMutationJournal(userId: string, skillId: string): Promise<v
 export interface ApplySkillTreeInput {
   userId: string;
   skillId: string;
-  files: ReadonlyArray<{ path: string; content: string; contentHash?: string }>;
+  files: ReadonlyArray<SkillSnapshotFileInput>;
   operation: 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'evolution';
   source: SkillVersionSource;
   /** Original source/approval proof checked by the final version rename. */
@@ -122,7 +122,7 @@ const preparedTreeProofs = new WeakMap<PreparedSkillTree, { tree: PreparedSkillT
 export interface PrepareSkillTreeInput {
   userId: string;
   skillId: string;
-  files: ReadonlyArray<{ path: string; content: string; contentHash?: string }>;
+  files: ReadonlyArray<SkillSnapshotFileInput>;
   /** Frozen live `_meta.json` bytes read under the short baseline; absent for a
    *  creation that has no pre-image. */
   metadataJson?: string;
@@ -529,7 +529,7 @@ async function applySkillTreeVersionLocked(input: ApplySkillTreeInput & { prepar
     journal.phase = 'metadata_committed';
     await writeMutationJournal(journal);
     await fs.rm(backupDir, { recursive: true, force: true });
-    skills.invalidateSkillCachesForEdit();
+    skills.invalidateSkillCachesForEditForUser(input.userId);
     await removeMutationJournal(input.userId, input.skillId);
     log.info(`skill.version.${input.operation}`, {
       skill_id: input.skillId,
@@ -559,7 +559,7 @@ async function applySkillTreeVersionLocked(input: ApplySkillTreeInput & { prepar
       await writeMutationJournal(journal).catch(() => {});
       // Do not roll back durable bytes because a later metadata/response write
       // failed. Retry resolves this exact version before touching candidate text.
-      skills.invalidateSkillCachesForEdit();
+      skills.invalidateSkillCachesForEditForUser(input.userId);
       throw error;
     }
     // Every rollback path checks ownership, including authority/scan errors
@@ -622,11 +622,11 @@ export async function retireCreatedSkillTreeVersion(input: {
       syncFs.mkdirSync(path.dirname(archiveDir), { recursive: true });
       assertOwnedTree(finalDir, promoted.treeOwnershipHash);
       syncFs.renameSync(finalDir, archiveDir);
-      skills.invalidateSkillCachesForEdit();
+      skills.invalidateSkillCachesForEditForUser(userId);
     }
     await markSkillVersionRetired(userId, skillId, { at: new Date().toISOString(), reason: input.reason.slice(0, 2_000),
       proposalId, revisionId: promoted.revisionId, treeOwnershipHash: promoted.treeOwnershipHash });
-    skills.invalidateSkillCachesForEdit();
+    skills.invalidateSkillCachesForEditForUser(userId);
     return true;
   });
 }
@@ -679,8 +679,9 @@ function validateMutationJournal(value: unknown, userId: string, skillId: string
     try { if (source) normalizeSkillCandidateSourceSnapshot(source); } catch { return bad(); }
     const formation = source && source.evolutionMode === undefined && source.evolutionPhase === undefined
       && source.kind === 'skill_evolution' && /^rd_[A-Za-z0-9_-]{8,64}$/.test(source.runId || '');
-    const evolution = source && ['human', 'kstar'].includes(source.evolutionMode || '')
+    const evolution = source && ['human', 'kstar', 'bot_envelope'].includes(source.evolutionMode || '')
       && ['promotion', 'rollback'].includes(source.evolutionPhase || '')
+      && (source.evolutionMode !== 'bot_envelope' || safeId(source.envelopeId))
       && (safeId(source.baseRevisionId) || source.evolutionPhase === 'promotion' && source.baseRevisionId === undefined && !journal.hadOriginal)
       && (source.evolutionPhase === 'promotion' ? source.kind === 'skill_evolution' : source.kind === 'rollback');
     if (!source || !safeId(source.proposalId) || !manifestHash(source.draftHash)
@@ -760,7 +761,7 @@ export async function recoverSkillVersionMutations(userId: string, skillId?: str
         await fs.rm(journal.backupDir, { recursive: true, force: true }).catch(() => {});
         await fs.rm(file, { force: true });
         try {
-          const bindings = await import('../recall/skill-binding-service');
+          const bindings = await import('../cognition/skill-binding-service');
           const envelope = await readSkillVersionEnvelope(userId, journal.skillId);
           if (journal.publicationSource?.evolutionMode !== undefined) {
             // A historical evolution commit reconciles its receipt, not current

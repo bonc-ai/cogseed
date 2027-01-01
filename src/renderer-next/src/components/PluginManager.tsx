@@ -558,8 +558,7 @@ export function PluginManager({ t, lang, initialPackage, onOpenEducation, onEduc
     <SharedButton role="primary" size="sm"
       label={eduCardBusy === 'connect' ? t('plugins.busy', '处理中…')
         : eduModel.status === 'pending' ? t('plugins.edu_resume', '去浏览器完成确认')
-          : eduModel.status === 'legacy' ? t('plugins.edu_migrate', '迁移到联合授权')
-            : t('plugins.edu_connect', '连接教育平台')}
+          : t('plugins.edu_connect', '连接教育平台')}
       disabled={Boolean(eduCardBusy) || !eduEnabled}
       attrs={{ 'data-eduseed-card-connect': '' }} onClick={() => void connectEduSeed()} />
   );
@@ -576,7 +575,7 @@ export function PluginManager({ t, lang, initialPackage, onOpenEducation, onEduc
   ) : null;
 
   return (
-    <section className="plugin-page"
+    <section className={`plugin-page${showDetail ? ' plugin-page--detail' : ''}`}
       aria-labelledby={showDetail ? 'plugin-detail-title' : 'plugin-page-title'}>
       {!showDetail && (
         <header className="plugin-header">

@@ -149,6 +149,27 @@ export async function capturePersonalBotRoutineSubmission(uid:string,cid:string,
 // still owns admission, and after a restart the ledger is reconciled normally.
 const activeDispatches = new Map<string, number>();
 const dispatchKey = (uid: string, routineId: string, runKey: string) => JSON.stringify([uid, routineId, runKey]);
+function transientRoutineConversationCreate(error: unknown): boolean {
+  if (process.platform !== 'win32') return false;
+  const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code || '') : '';
+  const message = error instanceof Error ? error.message : String(error);
+  return ['EPERM', 'EACCES', 'EBUSY', 'ENOENT'].includes(code)
+    || /routine conversation binding unavailable|resource temporarily unavailable/i.test(message);
+}
+async function createRoutineConversationWithWindowsRetry(uid: string, input: Parameters<typeof createPersonalBotRoutineConversation>[1]): Promise<void> {
+  const retryDelays = [20, 50, 100, 250, 500, 1000, 2000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await createPersonalBotRoutineConversation(uid, input);
+      return;
+    } catch (error) {
+      // Exact-CID creation is idempotent. A bounded retry is safe when Windows
+      // is still releasing an index/workspace handle from the preceding write.
+      if (!transientRoutineConversationCreate(error) || attempt >= retryDelays.length) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, retryDelays[attempt]));
+    }
+  }
+}
 
 export async function dispatchPersonalBotRoutineRun(uid:string,routineId:string,runKey:string,decision?:RoutineDecisionAdmission):Promise<{ok:boolean;cid?:string;runKey:string;rootTaskId?:string;error?:string}> {
   let row:RoutineRunV2|undefined;
@@ -176,7 +197,7 @@ export async function dispatchPersonalBotRoutineRun(uid:string,routineId:string,
     ownsAdmission=true;
     current=await captureAuthority(uid,task,row,false,decision);current();
     const title=task.title?.trim() || (task.content.split(/\r?\n/)[0]||'').slice(0,40);
-    await createPersonalBotRoutineConversation(uid,{agentId:task.personal_bot!.agentId,spaceId:task.personal_bot!.space_id||null,
+    await createRoutineConversationWithWindowsRetry(uid,{agentId:task.personal_bot!.agentId,spaceId:task.personal_bot!.space_id||null,
       projectId:task.project_id,conversationId:row.intendedConversationId,routineId,title,isCurrent:current});
     current();
     row=await transitionRoutineRunV2(uid,routineId,runKey,row.revision,{phase:'conversation_bound',conversationId:row.intendedConversationId});
@@ -251,8 +272,8 @@ async function nativeReceipt(uid:string,row:RoutineRunV2):Promise<{patch:Partial
   if(!exact(root))throw new Error('routine_root_missing_or_conflict');
   const stored=await store.readCogSeedTask(uid,row.rootTaskId||root!.taskId);
   if(!exact(stored)||stored!.taskId!==root!.taskId||stored!.requestFingerprint!==root!.requestFingerprint)throw new Error('routine_root_readback_conflict');
-  const events=await (await import('./cogseed_backend/event-store')).readCogSeedTaskEvents(uid,stored!.taskId,0,500);
-  const firstQueued=events.find(e=>e.type==='task.queued');
+  const { findCogSeedTaskEvent } = await import('./cogseed_backend/event-store');
+  const firstQueued = await findCogSeedTaskEvent(uid, stored!.taskId, event => event.type === 'task.queued');
   if(!firstQueued || firstQueued.taskId!==stored!.taskId || firstQueued.sessionId!==stored!.sessionId
     || firstQueued.runId!==claim.run_id || firstQueued.conversationId!==row.intendedConversationId || firstQueued.agentId!==origin.agentId)
     throw new Error('routine_first_admission_unproven');

@@ -94,7 +94,7 @@ export async function installPackagedWorkspaceRefs(refs: WorkspaceTemplateRef[])
   }, { refs: refs.filter(ref => ref.source === 'builtin') });
 }
 
-export async function installHubWorkspaceRef(ref: WorkspaceTemplateRef, assertCurrent: () => void) {
+export async function installHubWorkspaceRef(ref: { source: string; kind: string; id: string }, assertCurrent: () => void) {
   if (ref.source !== 'hub' || (ref.kind !== 'agent' && ref.kind !== 'skill')) throw new Error('invalid_template');
   const { signed_in } = await accountSettings.status();
   assertCurrent();

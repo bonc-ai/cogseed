@@ -72,6 +72,7 @@ describe('DS-02 常用导航（隐藏/重新加入）', () => {
     await personalBot.setPersonalBotShelfVisibility(UID, 'shelf-a', true);
     expect(await shelf.readHiddenPersonalBotShelfIds(UID)).toEqual(['shelf-a']);
     expect((await personalBot.listPersonalBotBots(UID)).map((bot) => bot.agent_id)).not.toContain('shelf-a');
+    expect((await personalBot.listPersonalBotBots(UID, { includeHidden: true })).map(bot => bot.agent_id)).toContain('shelf-a');
     // Hiding never rewrites the old shelf membership, the agent definition or
     // the enable state; it only adds the visibility file.
     expect(sha(shelfFile())).toBe(beforeShelf);

@@ -60,3 +60,75 @@ export function normalizeRunTimings(data: Record<string, unknown>): GroupMessage
   }
   return Object.keys(timings).length ? timings : undefined;
 }
+
+export function settledReplyMetrics(
+  cliTurnMetrics: GroupMessageMetrics | undefined,
+  agentRunTimingData: Record<string, unknown> | undefined,
+  agentRunResultAt: number | undefined,
+  turnStartedAt: number,
+): GroupMessageMetrics | undefined {
+  // Settled reply metrics: CLI timing comes from the runner; model turns use
+  // agent_run_result. Anchor duration and first-token timing to completedAt,
+  // and omit fields the source did not report.
+  let replyMetrics: GroupMessageMetrics | undefined;
+  if (cliTurnMetrics) {
+    // CLI 回合同上剥 usage：消息 metrics 只保留本地计时（时长/首
+    // token/模型名），token 与缓存字段不落——消息头小字与页脚会话
+    // 统计据此不再显示 CLI 回合的 token/缓存读数（历史消息不受
+    // 影响，如实保留当时记录）。
+    const { usage: _cliUsage, ...timingOnly } = cliTurnMetrics;
+    replyMetrics = timingOnly as GroupMessageMetrics;
+  } else if (agentRunTimingData) {
+    const durationMs = Number(agentRunTimingData.duration_ms);
+    const completedAt = agentRunResultAt ?? Date.now();
+    const startedAt =
+      Number.isFinite(durationMs) && durationMs >= 0
+        ? completedAt - durationMs
+        : turnStartedAt;
+    const firstTokenMs = Number(agentRunTimingData.first_token_ms);
+    const usageIn =
+      agentRunTimingData.usage &&
+      typeof agentRunTimingData.usage === "object"
+        ? (agentRunTimingData.usage as Record<string, unknown>)
+        : undefined;
+    const usageOut: NonNullable<GroupMessageMetrics["usage"]> = {};
+    if (typeof usageIn?.totalInputTokens === "number")
+      usageOut.totalInputTokens = usageIn.totalInputTokens;
+    for (const key of ['requestedModel', 'reportedModel'] as const) {
+      const value = usageIn?.[key];
+      if (typeof value === 'string' && /^[A-Za-z0-9._:/@+\-]{1,160}$/.test(value)) usageOut[key] = value;
+    }
+    if (typeof usageIn?.inputTokens === "number")
+      usageOut.inputTokens = usageIn.inputTokens;
+    if (typeof usageIn?.outputTokens === "number")
+      usageOut.outputTokens = usageIn.outputTokens;
+    if (typeof usageIn?.cacheReadTokens === "number")
+      usageOut.cacheReadTokens = usageIn.cacheReadTokens;
+    if (typeof usageIn?.cacheWriteTokens === "number")
+      usageOut.cacheWriteTokens = usageIn.cacheWriteTokens;
+    // lastCallUsage 按占用口径透传，白名单在 client.ts 的 safeUsageForLog 校验。
+    if (
+      usageIn?.lastCallUsage && typeof usageIn.lastCallUsage === "object"
+    ) {
+      usageOut.lastCallUsage = usageIn.lastCallUsage as NonNullable<
+        GroupMessageMetrics["usage"]
+      >["lastCallUsage"];
+    }
+    const toolCalls = Number(agentRunTimingData.tool_calls);
+    const timings = normalizeRunTimings(agentRunTimingData);
+    replyMetrics = {
+      startedAt,
+      firstTokenAt:
+        Number.isFinite(firstTokenMs) && firstTokenMs >= 0
+          ? startedAt + firstTokenMs
+          : null,
+      completedAt,
+      ...(Object.keys(usageOut).length ? { usage: usageOut } : {}),
+      ...(timings ? { timings } : {}),
+      ...(Number.isFinite(toolCalls) && toolCalls > 0
+        ? { toolCalls }
+        : {}),
+    };
+  }
+  return replyMetrics;
+}

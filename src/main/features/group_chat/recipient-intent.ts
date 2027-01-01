@@ -96,8 +96,8 @@ export async function readAdmittedWakeTask(uid: string, request: AgentWakeReques
     || task.groupChatRunId !== request.dispatch_payload.run_id || task.groupChatSourceMessageId !== request.source_message_id || !task.executionId) {
     throw new Error('wake admitted task identity mismatch');
   }
-  const events = await (await import('../cogseed_backend/event-store')).readCogSeedTaskEvents(uid, task.taskId);
-  const admitted = events.some(e => e.taskId === task.taskId && e.sessionId === task.sessionId
+  const { findCogSeedTaskEvent } = await import('../cogseed_backend/event-store');
+  const admitted = await findCogSeedTaskEvent(uid, task.taskId, e => e.taskId === task.taskId && e.sessionId === task.sessionId
     && e.conversationId === request.conversation_id && e.agentId === request.agent_id
     && e.runId === request.dispatch_payload.run_id && ['task.queued', 'task.started'].includes(e.type));
   if (!admitted) return null;

@@ -1,0 +1,42 @@
+/* React host for the pipe-backed interactive CLI prompts (OAuth, secrets, yes/no). */
+.interactive-cli-host {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 10px;
+  width: min(500px, calc(100vw - 36px));
+  max-height: min(680px, calc(100vh - 36px));
+  pointer-events: none;
+}
+.interactive-cli-card {
+  pointer-events: auto;
+  overflow: hidden;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-3, 12px);
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  box-shadow: var(--shadow-sm);
+}
+.interactive-cli-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 12px 8px; }
+.interactive-cli-icon { display: inline-flex; padding: 6px; border-radius: 8px; background: var(--bot-brand-soft); color: var(--color-accent); }
+.interactive-cli-head-main { flex: 1; min-width: 0; }
+.interactive-cli-title { font-weight: 650; font-size: var(--font-size-3); overflow-wrap: anywhere; }
+.interactive-cli-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; color: var(--bot-muted); font-size: var(--font-size-2); }
+.interactive-cli-status { font-weight: 600; }
+.interactive-cli-actions { display: flex; flex: 0 0 auto; gap: 2px; }
+.interactive-cli-output { margin: 0 12px; padding: 8px 10px; max-height: 240px; overflow: auto; border: 1px solid var(--bot-line); border-radius: 8px; background: var(--bot-surface-2, var(--bot-surface)); font: var(--font-size-1) ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.interactive-cli-links { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+.interactive-cli-link { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border: 1px solid var(--bot-line); border-radius: 6px; background: transparent; color: var(--color-accent); font: inherit; font-size: var(--font-size-2); cursor: pointer; }
+.interactive-cli-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px 12px; }
+.interactive-cli-input { flex: 1 1 170px; min-width: 0; min-height: 32px; padding: 6px 8px; border: 1px solid var(--bot-line); border-radius: var(--radius-sm); background: var(--bot-surface); color: var(--bot-ink); font: inherit; font-size: var(--font-size-2); }
+.interactive-cli-sensitive { display: inline-flex; align-items: center; gap: 4px; color: var(--bot-muted); font-size: var(--font-size-2); }
+.interactive-cli-error { margin: 0 12px 10px; color: var(--color-danger); font-size: var(--font-size-2); }
+.interactive-cli-host .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+@media (max-width: 560px) {
+  .interactive-cli-host { right: 10px; bottom: 10px; width: calc(100vw - 20px); }
+  .interactive-cli-form { align-items: stretch; }
+  .interactive-cli-input { flex-basis: 100%; }
+}

@@ -694,6 +694,35 @@ describe("PersistentSession", () => {
       expect(diskAfter).toBe(diskBefore);
     });
 
+    it("reconciles disk rows and turn anchors before persisting the next turn after an in-memory merge", () => {
+      const s = new PersistentSession({ sessionFile: file });
+      s.beginUserTurn([{ type: "text", text: "turn one" }]);
+      s.addAssistantMessage([
+        { type: "tool_use", id: "a", name: "a", input: {} },
+        { type: "tool_use", id: "b", name: "b", input: {} },
+      ]);
+      s.addToolResult("a", "ra", undefined, false);
+      s.addToolResult("b", "rb", undefined, false);
+      s.completeActiveTurn();
+      expect(s.healAndPersist()).toBe(true); // merges only in memory
+
+      // Next turn persists the merged-layout context; disk rows must be merged too.
+      s.beginUserTurn([{ type: "text", text: "turn two" }]);
+      s.addAssistantMessage([{ type: "text", text: "done" }]);
+      s.completeActiveTurn();
+
+      const rows = fs.readFileSync(file, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+      const context = JSON.parse(fs.readFileSync(`${file}.context.json`, "utf-8"));
+      expect(context.completedTurns).toHaveLength(2);
+      for (const turn of context.completedTurns) {
+        expect(rows[turn.startIndex]?.role).toBe("user");
+        expect(rows[turn.startIndex]?.turnId).toBe(turn.id);
+        expect(rows[turn.finalAssistantMessageIndex]?.role).toBe("assistant");
+        expect(rows[turn.finalAssistantMessageIndex]?.turnId).toBe(turn.id);
+        expect(rows[turn.endIndex]?.turnId).toBe(turn.id);
+      }
+    });
+
     it("preserves the history summary + resource ledger across a multi-tool heal (P0-1)", () => {
       const s = new PersistentSession({ sessionFile: file });
       // Turn 1, then roll it into a summary + record a produced resource.

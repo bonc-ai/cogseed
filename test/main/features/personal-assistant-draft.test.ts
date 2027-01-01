@@ -21,6 +21,7 @@ it.each([JSON.stringify(draft), '```json\n'+JSON.stringify(draft)+'\n```'])('use
   expect(call.systemPrompt).toMatch(/preserve explicit user limits[^.]*prohibitions on taking action/i);
   expect(call.systemPrompt).toMatch(/do not invent[^.]*promises to perform external actions/i);
   expect(call.systemPrompt).toContain('standing instructions for the assistant');
+  expect(call.systemPrompt).toContain('Do not prescribe a universal layout');
   expect(call.systemPrompt).toMatch(/only additions[^.]*append/i);
 });
 

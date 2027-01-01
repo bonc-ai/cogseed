@@ -1346,7 +1346,10 @@ export async function importPersonalDraftPath(
     if (!path.isAbsolute(sourcePath)) throw new Error('invalid attachment path');
     const scope = await verifyPersonalDraftSelection(userId, { ...draft, selected: [] });
     const stat = fs.lstatSync(sourcePath);
-    if (!trustedLibrary || stat.isDirectory()) {
+    // Trusted Library callers have already resolved the path inside a managed
+    // personal or workspace Library root. That admission covers folders too;
+    // user-picked local directories still require an explicit granted root.
+    if (!trustedLibrary) {
       const { denyReason } = await import('./granted_roots');
       const denied = denyReason(sourcePath);
       if (denied) throw new Error(denied);

@@ -304,116 +304,7 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
    */
   const PREAMBLE_TYPES = new Set<string>(['start', 'content_block_start', 'message_start']);
 
-  /** Substitute in the candidate's own (provider, model) so a cross-
-   *  provider fallback hits its own endpoint even though AgentRunner
-   *  only knows about the primary's model. */
-  function paramsFor(cand: RotatingCandidate, params: CompletionParams): CompletionParams {
-    const out: CompletionParams = { ...params, model: cand.modelId };
-    // A fallback model can have a different output cap than the primary.
-    // Carry the candidate's OWN cap (when known) instead of the primary's:
-    // a smaller-cap fallback would otherwise get a request the provider
-    // rejects, and a bigger-cap fallback would be silently truncated.
-    const candidateCap = typeof cand.maxOutputTokens === 'number' && cand.maxOutputTokens > 0
-      ? cand.maxOutputTokens
-      : undefined;
-    if (maxOutputTokensCeiling !== undefined) {
-      const requestedCap = typeof out.maxTokens === 'number' && out.maxTokens > 0
-        ? out.maxTokens
-        : undefined;
-      const caps = [maxOutputTokensCeiling, candidateCap, requestedCap]
-        .filter((value): value is number => value !== undefined);
-      out.maxTokens = Math.min(...caps);
-    } else if (candidateCap !== undefined) {
-      out.maxTokens = candidateCap;
-    }
-    return out;
-  }
-
-  function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    if (ms <= 0 || signal?.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      signal?.addEventListener?.('abort', () => {
-        clearTimeout(timer);
-        resolve();
-      }, { once: true });
-    });
-  }
-
-  async function streamOne(cand: RotatingCandidate, params: CompletionParams): Promise<{
-    iterator: AsyncIterator<StreamEvent>;
-    buffered: StreamEvent[];
-  } | { rotatable: true; err: unknown } | { rotatable: false; err: unknown }> {
-    let provider: LLMProvider;
-    try {
-      provider = await cand.build();
-    } catch (err) {
-      // Build-time failure is effectively the same as auth failure —
-      // treat as rotatable if classify says so.
-      if (classifyKeyFailure(err)) return { rotatable: true, err };
-      return { rotatable: false, err };
-    }
-
-    await config.beforeDispatch?.();
-    const request = paramsFor(cand, params);
-    config.beforeModelDispatch?.();
-    const iter = provider.stream(request);
-    const iterator: AsyncIterator<StreamEvent> = (iter as AsyncIterable<StreamEvent>)[Symbol.asyncIterator]();
-    const buffered: StreamEvent[] = [];
-
-    // First-event budget: the whole preamble-drain phase must produce a
-    // content event within `firstEventTimeoutMs`, otherwise the candidate
-    // is treated as stalled and rotated away (a cold-start hang must not
-    // sit in the outer 30-min idle watchdog). Each `next()` races against
-    // the remaining budget, so preamble events don't reset the clock.
-    const deadline = Number.isFinite(firstEventTimeoutMs) && (firstEventTimeoutMs as number) > 0
-      ? Date.now() + (firstEventTimeoutMs as number)
-      : 0;
-    const signal = (params as { signal?: AbortSignal }).signal;
-
-    // Drain past pure-preamble events. Bounded by PREAMBLE_MAX so a
-    // misbehaving provider that endlessly emits `start`-like events can't
-    // stall us forever.
-    const PREAMBLE_MAX = 8;
-    for (let i = 0; i < PREAMBLE_MAX; i++) {
-      let step: IteratorResult<StreamEvent>;
-      try {
-        step = await nextEventOrTimeout(iterator, deadline, firstEventTimeoutMs, signal);
-      } catch (err) {
-        if (isFirstEventTimeout(err)) return { rotatable: true, err };
-        if (classifyKeyFailure(err)) return { rotatable: true, err };
-        return { rotatable: false, err };
-      }
-      if (step.done) {
-        // Stream ended with nothing but preamble. Not strictly a key
-        // failure — treat as non-rotatable (key works, response was
-        // just empty). Caller propagates an empty done state.
-        return { iterator, buffered };
-      }
-      const ev = step.value as StreamEvent;
-      const type = (ev as any)?.type;
-
-      // In-band error event — classify like a thrown error.
-      if (type === 'error') {
-        const err = (ev as any).error ?? new Error(String((ev as any).text ?? 'unknown stream error'));
-        if (classifyKeyFailure(err)) return { rotatable: true, err };
-        return { rotatable: false, err };
-      }
-
-      // Preamble → buffer and keep draining.
-      if (PREAMBLE_TYPES.has(type)) {
-        buffered.push(ev);
-        continue;
-      }
-
-      // First real content event — commit.
-      buffered.push(ev);
-      return { iterator, buffered };
-    }
-    // Hit PREAMBLE_MAX without seeing content or error. Commit anyway;
-    // subsequent failures will propagate to the caller, not rotate.
-    return { iterator, buffered };
-  }
+  const { paramsFor, sleep, streamOne } = prepareRotatingStream(maxOutputTokensCeiling, config, firstEventTimeoutMs, PREAMBLE_TYPES);
 
   return {
     id: providerId,
@@ -603,4 +494,118 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
       return false;
     },
   };
+}
+
+function prepareRotatingStream(maxOutputTokensCeiling: number | undefined, config: CreateRotatingProviderConfig, firstEventTimeoutMs: number, PREAMBLE_TYPES: Set<string>) {
+  /** Substitute in the candidate's own (provider, model) so a cross-
+   *  provider fallback hits its own endpoint even though AgentRunner
+   *  only knows about the primary's model. */
+  function paramsFor(cand: RotatingCandidate, params: CompletionParams): CompletionParams {
+    const out: CompletionParams = { ...params, model: cand.modelId };
+    // A fallback model can have a different output cap than the primary.
+    // Carry the candidate's OWN cap (when known) instead of the primary's:
+    // a smaller-cap fallback would otherwise get a request the provider
+    // rejects, and a bigger-cap fallback would be silently truncated.
+    const candidateCap = typeof cand.maxOutputTokens === 'number' && cand.maxOutputTokens > 0
+      ? cand.maxOutputTokens
+      : undefined;
+    if (maxOutputTokensCeiling !== undefined) {
+      const requestedCap = typeof out.maxTokens === 'number' && out.maxTokens > 0
+        ? out.maxTokens
+        : undefined;
+      const caps = [maxOutputTokensCeiling, candidateCap, requestedCap]
+        .filter((value): value is number => value !== undefined);
+      out.maxTokens = Math.min(...caps);
+    } else if (candidateCap !== undefined) {
+      out.maxTokens = candidateCap;
+    }
+    return out;
+  }
+
+  function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener?.('abort', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    });
+  }
+
+  async function streamOne(cand: RotatingCandidate, params: CompletionParams): Promise<{
+    iterator: AsyncIterator<StreamEvent>;
+    buffered: StreamEvent[];
+  } | { rotatable: true; err: unknown } | { rotatable: false; err: unknown }> {
+    let provider: LLMProvider;
+    try {
+      provider = await cand.build();
+    } catch (err) {
+      // Build-time failure is effectively the same as auth failure —
+      // treat as rotatable if classify says so.
+      if (classifyKeyFailure(err)) return { rotatable: true, err };
+      return { rotatable: false, err };
+    }
+
+    await config.beforeDispatch?.();
+    const request = paramsFor(cand, params);
+    config.beforeModelDispatch?.();
+    const iter = provider.stream(request);
+    const iterator: AsyncIterator<StreamEvent> = (iter as AsyncIterable<StreamEvent>)[Symbol.asyncIterator]();
+    const buffered: StreamEvent[] = [];
+
+    // First-event budget: the whole preamble-drain phase must produce a
+    // content event within `firstEventTimeoutMs`, otherwise the candidate
+    // is treated as stalled and rotated away (a cold-start hang must not
+    // sit in the outer 30-min idle watchdog). Each `next()` races against
+    // the remaining budget, so preamble events don't reset the clock.
+    const deadline = Number.isFinite(firstEventTimeoutMs) && (firstEventTimeoutMs as number) > 0
+      ? Date.now() + (firstEventTimeoutMs as number)
+      : 0;
+    const signal = (params as { signal?: AbortSignal }).signal;
+
+    // Drain past pure-preamble events. Bounded by PREAMBLE_MAX so a
+    // misbehaving provider that endlessly emits `start`-like events can't
+    // stall us forever.
+    const PREAMBLE_MAX = 8;
+    for (let i = 0; i < PREAMBLE_MAX; i++) {
+      let step: IteratorResult<StreamEvent>;
+      try {
+        step = await nextEventOrTimeout(iterator, deadline, firstEventTimeoutMs, signal);
+      } catch (err) {
+        if (isFirstEventTimeout(err)) return { rotatable: true, err };
+        if (classifyKeyFailure(err)) return { rotatable: true, err };
+        return { rotatable: false, err };
+      }
+      if (step.done) {
+        // Stream ended with nothing but preamble. Not strictly a key
+        // failure — treat as non-rotatable (key works, response was
+        // just empty). Caller propagates an empty done state.
+        return { iterator, buffered };
+      }
+      const ev = step.value as StreamEvent;
+      const type = (ev as any)?.type;
+
+      // In-band error event — classify like a thrown error.
+      if (type === 'error') {
+        const err = (ev as any).error ?? new Error(String((ev as any).text ?? 'unknown stream error'));
+        if (classifyKeyFailure(err)) return { rotatable: true, err };
+        return { rotatable: false, err };
+      }
+
+      // Preamble → buffer and keep draining.
+      if (PREAMBLE_TYPES.has(type)) {
+        buffered.push(ev);
+        continue;
+      }
+
+      // First real content event — commit.
+      buffered.push(ev);
+      return { iterator, buffered };
+    }
+    // Hit PREAMBLE_MAX without seeing content or error. Commit anyway;
+    // subsequent failures will propagate to the caller, not rotate.
+    return { iterator, buffered };
+  }
+  return { paramsFor, sleep, streamOne };
 }

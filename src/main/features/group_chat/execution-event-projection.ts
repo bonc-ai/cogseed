@@ -47,6 +47,7 @@ export interface TaskTerminalAuditInput {
   cogseedTaskId?: string;
   reuseTurnIds?: readonly string[];
   reuseTurnIdsTruncated?: boolean;
+  learningDenied?: boolean;
 }
 
 export function buildTaskTerminalAuditSnapshot<T extends TaskTerminalAuditInput>(input: T): Readonly<T> {
@@ -88,6 +89,8 @@ export interface TaskTerminalEvent {
   /** True when reuse_turn_ids is only the newest retained suffix. */
   reuse_turn_ids_truncated?: true;
   wake_request_id?: string;
+  /** True when the run was governed by learningPolicy === 'denied' (blocks legacy closure & auto-close). */
+  learning_denied?: true;
 }
 
 /** Audit event fields only; persistence and listeners stay in bus. */
@@ -117,5 +120,6 @@ export function buildTaskTerminalAuditEvent(
     ...(snapshot.wakeRequestId ? { wake_request_id: snapshot.wakeRequestId } : {}),
     ...(snapshot.reuseTurnIds !== undefined ? { reuse_turn_ids: [...snapshot.reuseTurnIds] } : {}),
     ...(snapshot.reuseTurnIdsTruncated ? { reuse_turn_ids_truncated: true as const } : {}),
+    ...(snapshot.learningDenied ? { learning_denied: true as const } : {}),
   });
 }

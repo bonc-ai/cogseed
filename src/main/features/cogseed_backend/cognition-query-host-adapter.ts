@@ -14,9 +14,9 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getActiveUserGeneration, getActiveUserId, hasActiveUser } from '../users';
-import { CATALOG_RETRIEVAL } from '../recall/catalog-params';
-import { catalogMatches, type CatalogMatch } from '../recall/catalog-relevance';
-import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
+import { CATALOG_RETRIEVAL } from '../cognition/catalog-params';
+import { catalogMatches, type CatalogMatch } from '../cognition/catalog-relevance';
+import type { RecallAbilityAssetRecord } from '../cognition/asset-types';
 import { createLogger } from '../../logger';
 import { esticogseedToolResultTokens } from '../../util/tool-result-cap';
 import type { CogSeedHostToolResult, CogSeedHostToolScope } from './office-adapter';
@@ -180,7 +180,11 @@ export function boundCognitionQueryResult(
 
 /** Rebuild the visible Markdown result without persisting a read receipt.
  * History calls this again so an old result cannot outlive document visibility or contents. */
-export async function currentRuntimeOntologyMdResult(input: Record<string, unknown>, derived: DerivedTaskScope) {
+export async function currentRuntimeOntologyMdResult(
+  input: Record<string, unknown>,
+  derived: DerivedTaskScope,
+  signal?: AbortSignal | null,
+) {
   const query = typeof input.query === 'string' ? input.query.trim() : '';
   const exactRule = MARKDOWN_RULE_ID.exec(query);
   if (!query || (!exactRule && query.length > 200)) return undefined;
@@ -190,7 +194,7 @@ export async function currentRuntimeOntologyMdResult(input: Record<string, unkno
   if (!explicitMarkdown && !shouldPreferOntologyMdForStanding(derived.userId)) return undefined;
   if (requestedModule) validateOntologyId(requestedModule.startsWith('md:') ? requestedModule.slice(3) : requestedModule);
 
-  const { boundOntologyMdTaskTopic, ontologyMdTaskContext, readOntologyMdTaskTopic } = await import('../cognition/ontology-md/task-read');
+  const { boundOntologyMdTaskTopic, ontologyMdTaskContext, readOntologyMdTaskTopicHybrid } = await import('../cognition/ontology-md/task-read');
   const { ONTOLOGY_TASK_USAGE_RECEIPT_POLICY } = await import('../cognition/ontology-md/task-query');
   const context = ontologyMdTaskContext({
     agentId: derived.agentId,
@@ -202,9 +206,9 @@ export async function currentRuntimeOntologyMdResult(input: Record<string, unkno
   const hasFilters = Boolean(input.at || input.entity_id || queries.length);
   if (exactRule && (hasFilters || requestedModule && requestedModule !== `md:${exactRule[1]}`)) return undefined;
   if (hasFilters) {
-    const { runOntologyMdTaskQuery } = await import('../cognition/ontology-md/query');
+    const { runOntologyMdTaskQueryHybrid } = await import('../cognition/ontology-md/query');
     const purpose = typeof input.purpose === 'string' && input.purpose ? input.purpose : undefined;
-    const result = runOntologyMdTaskQuery({
+    const result = await runOntologyMdTaskQueryHybrid({
       userId: derived.userId,
       context: { ...context, taskText: derived.taskText, purpose: purpose ?? derived.taskText },
       query,
@@ -217,21 +221,435 @@ export async function currentRuntimeOntologyMdResult(input: Record<string, unkno
         ? input.task_kind
         : inferOntologyTaskKind(purpose ?? derived.taskText),
       limits: HOST_ONTOLOGY_QUERY_LIMITS,
-    });
+    }, signal ? { signal } : {});
     return { ...boundCognitionQueryResult(result, HOST_ONTOLOGY_QUERY_MAX_CHARS - 500), source: 'ontology-md' as const,
       usageReceiptPolicy: ONTOLOGY_TASK_USAGE_RECEIPT_POLICY };
   }
   const moduleId = exactRule ? `md:${exactRule[1]}` : requestedModule;
-  const result = readOntologyMdTaskTopic(derived.userId, query, moduleId, context, exactRule?.[2]);
+  const result = await readOntologyMdTaskTopicHybrid(
+    derived.userId,
+    query,
+    moduleId,
+    context,
+    exactRule?.[2],
+    signal ? { signal } : {},
+  );
   return {
     ...boundOntologyMdTaskTopic(result, HOST_ONTOLOGY_QUERY_MAX_CHARS - 500),
     usageReceiptPolicy: ONTOLOGY_TASK_USAGE_RECEIPT_POLICY,
   };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeRequestedOntologyDocId(raw: string): string {
+  const value = raw.trim();
+  if (value.startsWith('md:')) return value.slice(3).trim();
+  if (value === 'mod-personal') return 'personal';
+  if (value.startsWith('mod-')) return value.slice(4).trim();
+  return value;
+}
+
+function summarizeDocRuleTitles(doc: import('../cognition/ontology-md/model').OntologyMdDocument): string[] | undefined {
+  const titles = doc.parsed.rules
+    .slice(0, 6)
+    .map((rule) => (rule.condition ? `${rule.title}（适用：${rule.condition.slice(0, 40)}）` : rule.title))
+    .filter(Boolean);
+  return titles.length ? titles : undefined;
+}
+
+/**
+ * Deterministically re-verifies a recorded `ontology_task_query` Markdown receipt against
+ * current active `ONTOLOGY.md` documents and caller scope — pure local reads, ZERO live
+ * embedding calls, so transient semantic degradation or score differences never cause false
+ * rejection while any edit (version bump or body change), archive, `owner_only` switch, or
+ * scope shift invalidates the receipt immediately.
+ */
+export async function verifyRuntimeOntologyMdReceipt(
+  input: Record<string, unknown>,
+  derived: DerivedTaskScope,
+  recorded: unknown,
+): Promise<boolean> {
+  if (!isPlainRecord(recorded) || recorded.source !== 'ontology-md') return false;
+  const query = typeof input.query === 'string' ? input.query.trim() : '';
+  const exactRule = MARKDOWN_RULE_ID.exec(query);
+  if (!query || (!exactRule && query.length > 200)) return false;
+  const requestedModule = typeof input.module_id === 'string' && input.module_id ? input.module_id : undefined;
+  const explicitMarkdown = Boolean(exactRule || requestedModule?.startsWith('md:'));
+  const { ontologyMdVisibleToTask, projectOntologyMdForBot, shouldPreferOntologyMdForStanding } = await import('../cognition/ontology-md/standing');
+  if (!explicitMarkdown && !shouldPreferOntologyMdForStanding(derived.userId)) return false;
+  if (requestedModule) {
+    try {
+      validateOntologyId(requestedModule.startsWith('md:') ? requestedModule.slice(3) : requestedModule);
+    } catch {
+      return false;
+    }
+  }
+  const { ontologyMdTaskContext } = await import('../cognition/ontology-md/task-read');
+  const context = ontologyMdTaskContext({
+    agentId: derived.agentId,
+    ...(derived.projectId && derived.resolvedWorkspaceId !== undefined ? { projectId: derived.projectId } : {}),
+    workspaceId: derived.workspaceId,
+    resolvedWorkspaceId: derived.resolvedWorkspaceId,
+  });
+  const queries = stringList(input.queries, 5).filter((value) => value.length <= 200);
+  const hasFilters = Boolean(input.at || input.entity_id || queries.length);
+  if (exactRule && (hasFilters || (requestedModule && requestedModule !== `md:${exactRule[1]}`))) return false;
+
+  const { listOntologiesMd, readOntologyMd } = await import('../cognition/ontology-md/store');
+  const { isOntologyMdRefId, mdCitationMarker, parseMdRecordRef, safeMdReadRefId } = await import('../cognition/ontology-md/ref-id');
+
+  const summaries = listOntologiesMd(derived.userId, { includeArchived: false });
+  const visibleDocs = new Map<string, import('../cognition/ontology-md/model').OntologyMdDocument>();
+  const scopeExcluded = {
+    ownerOnly: { modules: 0, records: 0 },
+    otherScope: { modules: 0, records: 0 },
+  };
+  for (const summary of summaries) {
+    const doc = readOntologyMd(derived.userId, summary.id);
+    if (!doc || doc.parsed.meta.status !== 'active') continue;
+    const { meta, rules, entities, concepts } = doc.parsed;
+    if (!ontologyMdVisibleToTask(meta, context)) {
+      const recordCount = rules.length + entities.length + concepts.length;
+      if (meta.access === 'owner_only') {
+        scopeExcluded.ownerOnly.modules += 1;
+        scopeExcluded.ownerOnly.records += recordCount;
+      } else {
+        scopeExcluded.otherScope.modules += 1;
+        scopeExcluded.otherScope.records += recordCount;
+      }
+      continue;
+    }
+    visibleDocs.set(doc.id, projectOntologyMdForBot(doc, context.agentId));
+  }
+
+  let targetDocId: string | undefined;
+  if (exactRule) {
+    targetDocId = exactRule[1];
+    if (!visibleDocs.has(targetDocId)) return false;
+  } else if (requestedModule) {
+    const normalizedId = normalizeRequestedOntologyDocId(requestedModule);
+    const matched = visibleDocs.get(normalizedId) ?? visibleDocs.get(requestedModule);
+    if (!matched) return false;
+    targetDocId = matched.id;
+  }
+
+  if (typeof input.entity_id === 'string' && input.entity_id) {
+    if (isOntologyMdRefId(input.entity_id)) {
+      const ref = parseMdRecordRef(input.entity_id);
+      if (!ref || ref.kind !== 'entity' || !visibleDocs.has(ref.docId)) return false;
+      if (targetDocId && ref.docId !== targetDocId) return false;
+    } else {
+      try {
+        validateOntologyId(input.entity_id);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  const docVersion = (doc: import('../cognition/ontology-md/model').OntologyMdDocument): number => (
+    Math.max(1, Math.trunc(doc.parsed.meta.version || 1))
+  );
+  const validDocForItem = (docId: unknown) => {
+    if (typeof docId !== 'string' || !docId) return null;
+    if (targetDocId && docId !== targetDocId) return null;
+    return visibleDocs.get(docId) ?? null;
+  };
+  const validFactStatementsCache = new Map<string, Set<string>>();
+  const validFactStatementsFor = (doc: import('../cognition/ontology-md/model').OntologyMdDocument): Set<string> => {
+    let set = validFactStatementsCache.get(doc.id);
+    if (set) return set;
+    set = new Set<string>();
+    for (const ent of doc.parsed.entities) {
+      const recId = safeMdReadRefId('entity', doc.id, ent.name, ent.anchorId);
+      for (const rel of ent.relations) set.add(`${recId}\0${ent.name} · ${rel.predicate} · ${rel.target}`);
+      for (const fact of ent.facts) set.add(`${recId}\0${ent.name} · ${fact.key} · ${fact.value}`);
+      if (ent.summary) set.add(`${recId}\0${ent.name} · 简介 · ${ent.summary}`);
+    }
+    for (const concept of doc.parsed.concepts) {
+      const recId = safeMdReadRefId('concept', doc.id, concept.name, concept.anchorId);
+      const statement = concept.boundary
+        ? `${concept.name} · 概念 · ${concept.description}（边界：${concept.boundary}）`
+        : `${concept.name} · 概念 · ${concept.description}`;
+      set.add(`${recId}\0${statement}`);
+    }
+    validFactStatementsCache.set(doc.id, set);
+    return set;
+  };
+  const validRecordIdsCache = new Map<string, Set<string>>();
+  const validRecordIdsFor = (doc: import('../cognition/ontology-md/model').OntologyMdDocument): Set<string> => {
+    let set = validRecordIdsCache.get(doc.id);
+    if (set) return set;
+    set = new Set<string>([`md:${doc.id}`]);
+    for (const rule of doc.parsed.rules) set.add(safeMdReadRefId('rule', doc.id, rule.title, rule.anchorId));
+    for (const ent of doc.parsed.entities) set.add(safeMdReadRefId('entity', doc.id, ent.name, ent.anchorId));
+    for (const concept of doc.parsed.concepts) set.add(safeMdReadRefId('concept', doc.id, concept.name, concept.anchorId));
+    validRecordIdsCache.set(doc.id, set);
+    return set;
+  };
+
+  // Shape 1: Topic query (`readOntologyMdTaskTopicHybrid` + `boundOntologyMdTaskTopic`).
+  if (recorded.mode === 'task') {
+    if (hasFilters || recorded.query !== query) return false;
+    if (!isDeepStrictEqual(recorded.scopeExcluded, {
+      ownerOnly: scopeExcluded.ownerOnly.modules,
+      otherScope: scopeExcluded.otherScope.modules,
+    })) return false;
+    if (!Array.isArray(recorded.modules) || !Array.isArray(recorded.rules)
+      || !Array.isArray(recorded.entities) || !Array.isArray(recorded.concepts)
+      || !Array.isArray(recorded.issues) || !Array.isArray(recorded.sources)
+      || !Array.isArray(recorded.availableModules)) return false;
+
+    for (const mod of recorded.modules) {
+      if (!isPlainRecord(mod)) return false;
+      const doc = validDocForItem(mod.id);
+      if (!doc) return false;
+      if (mod.version !== doc.parsed.meta.version
+        || mod.title !== doc.parsed.meta.title
+        || mod.description !== doc.parsed.meta.description
+        || mod.scope !== doc.parsed.meta.scope
+        || (mod.recordId !== undefined && mod.recordId !== `md:${doc.id}`)) return false;
+    }
+
+    const truncObj = isPlainRecord(recorded.truncated) ? recorded.truncated : {};
+    const availTrunc = typeof truncObj.availableModules === 'number'
+      && Number.isSafeInteger(truncObj.availableModules) && truncObj.availableModules >= 0
+      ? truncObj.availableModules
+      : 0;
+    if (exactRule) {
+      if (recorded.availableModules.length !== 0) return false;
+    } else {
+      if (recorded.availableModules.length + availTrunc !== visibleDocs.size) return false;
+      const seenAvail = new Set<string>();
+      for (const am of recorded.availableModules) {
+        if (!isPlainRecord(am)) return false;
+        const amId = am.id;
+        if (typeof amId !== 'string' || seenAvail.has(amId)) return false;
+        seenAvail.add(amId);
+        const doc = visibleDocs.get(amId);
+        if (!doc
+          || am.title !== doc.parsed.meta.title
+          || am.description !== doc.parsed.meta.description
+          || (am.recordId !== undefined && am.recordId !== `md:${doc.id}`)
+          || !isDeepStrictEqual(am.ruleTitles, summarizeDocRuleTitles(doc))) return false;
+      }
+    }
+
+    for (const r of recorded.rules) {
+      if (!isPlainRecord(r)) return false;
+      const recordId = r.recordId;
+      if (typeof recordId !== 'string') return false;
+      const doc = validDocForItem(r.ontologyId);
+      if (!doc) return false;
+      const ver = docVersion(doc);
+      if (r.version !== ver || r.ontologyTitle !== doc.parsed.meta.title) return false;
+      const hit = doc.parsed.rules.find((row) => safeMdReadRefId('rule', doc.id, row.title, row.anchorId) === recordId);
+      if (!hit
+        || hit.title !== r.title
+        || hit.body !== r.body
+        || hit.condition !== r.condition
+        || hit.exception !== r.exception
+        || hit.unconditional !== r.unconditional
+        || r.citation !== mdCitationMarker(doc.id, recordId, ver)) return false;
+      if (exactRule && !((hit.anchorId && hit.anchorId === exactRule[2]) || hit.title === exactRule[2])) return false;
+    }
+
+    for (const e of recorded.entities) {
+      if (!isPlainRecord(e)) return false;
+      const recordId = e.recordId;
+      if (typeof recordId !== 'string') return false;
+      const doc = validDocForItem(e.ontologyId);
+      if (!doc) return false;
+      const ver = docVersion(doc);
+      if (e.version !== ver || e.ontologyTitle !== doc.parsed.meta.title) return false;
+      const hit = doc.parsed.entities.find((row) => safeMdReadRefId('entity', doc.id, row.name, row.anchorId) === recordId);
+      if (!hit
+        || hit.name !== e.name
+        || hit.entityType !== e.entityType
+        || hit.summary !== e.summary
+        || !isDeepStrictEqual(hit.relations, e.relations)
+        || !isDeepStrictEqual(hit.facts, e.facts)
+        || e.citation !== mdCitationMarker(doc.id, recordId, ver)) return false;
+    }
+
+    for (const c of recorded.concepts) {
+      if (!isPlainRecord(c)) return false;
+      const recordId = c.recordId;
+      if (typeof recordId !== 'string') return false;
+      const doc = validDocForItem(c.ontologyId);
+      if (!doc) return false;
+      const ver = docVersion(doc);
+      if (c.version !== ver || c.ontologyTitle !== doc.parsed.meta.title) return false;
+      const hit = doc.parsed.concepts.find((row) => safeMdReadRefId('concept', doc.id, row.name, row.anchorId) === recordId);
+      if (!hit
+        || hit.name !== c.name
+        || hit.description !== c.description
+        || hit.boundary !== c.boundary
+        || c.citation !== mdCitationMarker(doc.id, recordId, ver)) return false;
+    }
+
+    for (const iss of recorded.issues) {
+      if (!isPlainRecord(iss)) return false;
+      const doc = validDocForItem(iss.ontologyId);
+      if (!doc || iss.ontologyTitle !== doc.parsed.meta.title) return false;
+      if (!doc.parsed.openIssues.some((row) => !row.resolved && row.text === iss.text)) return false;
+    }
+
+    for (const src of recorded.sources) {
+      if (!isPlainRecord(src)) return false;
+      const doc = validDocForItem(src.ontologyId);
+      if (!doc) return false;
+      if (!doc.parsed.sources.some((row) => row.tag === src.tag && row.label === src.label)) return false;
+    }
+
+    return true;
+  }
+
+  // Shape 2: Filtered task query (`runOntologyMdTaskQueryHybrid` + `boundCognitionQueryResult`).
+  if (recorded.queryScope === 'task_topic_search_not_owner_inventory') {
+    if (!hasFilters || recorded.query !== query) return false;
+    const recordedAt = recorded.at;
+    if (typeof input.at === 'string' && input.at) {
+      if (recordedAt !== input.at) return false;
+    } else if (typeof recordedAt !== 'string' || !isCalendarDate(recordedAt)) {
+      return false;
+    }
+    const currentRevision = [...visibleDocs.values()].reduce((max, doc) => Math.max(max, docVersion(doc)), 0);
+    if (recorded.revision !== currentRevision) return false;
+    if (!isDeepStrictEqual(recorded.scopeExcluded, scopeExcluded)) return false;
+    if (!Array.isArray(recorded.modules) || !Array.isArray(recorded.facts)
+      || !Array.isArray(recorded.uncertainFacts) || !Array.isArray(recorded.rules)
+      || !Array.isArray(recorded.records) || !Array.isArray(recorded.readRefs)) return false;
+
+    for (const mod of recorded.modules) {
+      if (!isPlainRecord(mod)) return false;
+      const doc = validDocForItem(mod.id);
+      if (!doc || mod.name !== doc.parsed.meta.title) return false;
+      const expectedScope = { kind: doc.parsed.meta.scope, ...(doc.parsed.meta.scopeId ? { id: doc.parsed.meta.scopeId } : {}) };
+      if (!isDeepStrictEqual(mod.scope, expectedScope)) return false;
+    }
+
+    const modTrunc = isPlainRecord(recorded.truncated) && typeof recorded.truncated.modules === 'number'
+      ? recorded.truncated.modules
+      : 0;
+    if (recorded.availableModules !== undefined) {
+      if (!Array.isArray(recorded.availableModules) || recorded.availableModules.length !== Math.min(visibleDocs.size, 20)) return false;
+      const seenAvail = new Set<string>();
+      for (const am of recorded.availableModules) {
+        if (!isPlainRecord(am)) return false;
+        const amId = am.id;
+        if (typeof amId !== 'string' || seenAvail.has(amId)) return false;
+        seenAvail.add(amId);
+        const doc = visibleDocs.get(amId);
+        if (!doc || am.name !== doc.parsed.meta.title) return false;
+        const expectedScope = { kind: doc.parsed.meta.scope, ...(doc.parsed.meta.scopeId ? { id: doc.parsed.meta.scopeId } : {}) };
+        if (!isDeepStrictEqual(am.scope, expectedScope)) return false;
+      }
+    } else if (!requestedModule && recorded.modules.length === 0 && modTrunc === 0 && visibleDocs.size > 0) {
+      return false;
+    }
+
+    for (const row of [...recorded.facts, ...recorded.uncertainFacts]) {
+      if (!isPlainRecord(row) || !isPlainRecord(row.module) || !isPlainRecord(row.source)) return false;
+      const doc = validDocForItem(row.module.id);
+      if (!doc || row.module.name !== doc.parsed.meta.title) return false;
+      const ver = docVersion(doc);
+      const recordId = row.source.recordId;
+      const statement = row.statement;
+      if (row.source.version !== ver || typeof recordId !== 'string' || typeof statement !== 'string') return false;
+      if (row.citation !== mdCitationMarker(doc.id, recordId, ver)) return false;
+      if (!validFactStatementsFor(doc).has(`${recordId}\0${statement}`)) return false;
+    }
+
+    for (const row of recorded.rules) {
+      if (!isPlainRecord(row) || !isPlainRecord(row.module) || !isPlainRecord(row.source)) return false;
+      const doc = validDocForItem(row.module.id);
+      if (!doc || row.module.name !== doc.parsed.meta.title) return false;
+      const ver = docVersion(doc);
+      const recordId = row.source.recordId;
+      if (row.source.version !== ver || typeof recordId !== 'string') return false;
+      if (row.citation !== mdCitationMarker(doc.id, recordId, ver)) return false;
+      const hit = doc.parsed.rules.find((r) => safeMdReadRefId('rule', doc.id, r.title, r.anchorId) === recordId);
+      if (!hit
+        || hit.title !== row.name
+        || hit.body !== row.requirement
+        || (hit.exception || '') !== row.exception
+        || (hit.unconditional ? 'required' : 'default') !== row.strength
+        || (hit.condition ? !isDeepStrictEqual(row.applicableWhen, [hit.condition]) : row.applicableWhen !== undefined)) {
+        return false;
+      }
+    }
+
+    for (const rec of recorded.records) {
+      if (!isPlainRecord(rec)) return false;
+      const doc = validDocForItem(rec.moduleId ?? rec.id);
+      if (!doc || rec.version !== docVersion(doc)) return false;
+    }
+
+    for (const ref of recorded.readRefs) {
+      if (!isPlainRecord(ref)) return false;
+      const recordId = ref.recordId;
+      if (typeof recordId !== 'string') return false;
+      const doc = validDocForItem(ref.moduleId);
+      if (!doc || ref.recordVersion !== docVersion(doc)) return false;
+      if (!validRecordIdsFor(doc).has(recordId)) return false;
+    }
+
+    return true;
+  }
+
+  // Shape 3: Direct record read (`manage` / `readOntologyMdRecord`).
+  if (recorded.mode === 'manage') {
+    if (recorded.accessible === false) return false;
+    const docId = typeof recorded.ontologyId === 'string' ? recorded.ontologyId : recorded.id;
+    const doc = validDocForItem(docId);
+    if (!doc || recorded.version !== doc.parsed.meta.version) return false;
+    if (recorded.kind === 'rule') {
+      const hit = doc.parsed.rules.find((r) => safeMdReadRefId('rule', doc.id, r.title, r.anchorId) === recorded.recordId);
+      return Boolean(hit && hit.title === recorded.title && hit.body === recorded.body
+        && (hit.condition ? hit.condition === recorded.condition : recorded.condition === undefined)
+        && (hit.exception ? hit.exception === recorded.exception : recorded.exception === undefined));
+    }
+    if (recorded.kind === 'entity') {
+      const hit = doc.parsed.entities.find((e) => safeMdReadRefId('entity', doc.id, e.name, e.anchorId) === recorded.recordId);
+      return Boolean(hit && hit.name === recorded.name
+        && isDeepStrictEqual(hit.relations, recorded.relations)
+        && isDeepStrictEqual(hit.facts, recorded.facts));
+    }
+    if (recorded.kind === 'concept') {
+      const hit = doc.parsed.concepts.find((c) => safeMdReadRefId('concept', doc.id, c.name, c.anchorId) === recorded.recordId);
+      return Boolean(hit && hit.name === recorded.name && hit.description === recorded.description
+        && (hit.boundary ? hit.boundary === recorded.boundary : recorded.boundary === undefined));
+    }
+    return typeof recorded.markdown === 'string' && recorded.markdown === doc.raw;
+  }
+
+  // Shape 4: Inventory (`queryOntologyMdInventory`).
+  if (recorded.mode === 'inventory') {
+    if (!Array.isArray(recorded.ontologies)) return false;
+    if (!isDeepStrictEqual(recorded.scopeExcluded, {
+      ownerOnly: scopeExcluded.ownerOnly.modules,
+      otherScope: scopeExcluded.otherScope.modules,
+    })) return false;
+    const expectedTotal = targetDocId ? (visibleDocs.has(targetDocId) ? 1 : 0) : visibleDocs.size;
+    if (recorded.total !== expectedTotal) return false;
+    return recorded.ontologies.every((item) => {
+      if (!isPlainRecord(item)) return false;
+      const doc = validDocForItem(item.ontologyId);
+      return Boolean(doc && item.version === doc.parsed.meta.version && item.title === doc.parsed.meta.title);
+    });
+  }
+
+  return false;
+}
+
 async function runOntologyTaskQueryTool(
   input: Record<string, unknown>,
   derived: DerivedTaskScope,
+  signal?: AbortSignal | null,
 ): Promise<CogSeedHostToolResult> {
   const query = typeof input.query === 'string' ? input.query.trim() : '';
   if (!query || ((query.length > 200 || query.startsWith('md-rule:')) && !MARKDOWN_RULE_ID.test(query)))
@@ -255,7 +673,7 @@ async function runOntologyTaskQueryTool(
   const taskKind = typeof input.task_kind === 'string' && input.task_kind
     ? input.task_kind
     : inferOntologyTaskKind(typeof input.purpose === 'string' && input.purpose ? input.purpose : derived.taskText);
-  const markdown = await currentRuntimeOntologyMdResult(input, derived);
+  const markdown = await currentRuntimeOntologyMdResult(input, derived, signal);
   if (markdown) {
     const { ontologyMdTopicRefs } = await import('../cognition/ontology-md/task-read');
     const { recordOntologyMdReadReceipt } = await import('../cognition/harness/cognition-harness');
@@ -268,8 +686,9 @@ async function runOntologyTaskQueryTool(
   if (query.startsWith('md-rule:')) {
     return { content: '[E_COGNITION_QUERY_INVALID_INPUT] Markdown rules require their own module and do not accept entity, date, or additional topic filters', isError: true };
   }
-  const { runOntologyTaskQuery } = await import('../cognition/ontology-md/task-query');
-  const result = await runOntologyTaskQuery({
+  const { runOntologyMdTaskQueryHybrid } = await import('../cognition/ontology-md/query');
+  const { ONTOLOGY_TASK_USE_BOUNDARY } = await import('../cognition/ontology-md/task-query');
+  const result = await runOntologyMdTaskQueryHybrid({
     userId: derived.userId,
     context,
     query,
@@ -280,7 +699,7 @@ async function runOntologyTaskQueryTool(
     ...(typeof input.entity_id === 'string' && input.entity_id ? { entityId: input.entity_id } : {}),
     ...(typeof input.purpose === 'string' && input.purpose ? { purpose: input.purpose } : {}),
     ...(taskKind ? { taskKind } : {}),
-  });
+  }, { useBoundary: ONTOLOGY_TASK_USE_BOUNDARY, ...(signal ? { signal } : {}) });
   const bounded = boundCognitionQueryResult(result);
   let readReceipt: 'recorded' | 'no_refs' | 'unavailable' = bounded.readRefs.length ? 'recorded' : 'no_refs';
   if (bounded.readRefs.length) {
@@ -443,7 +862,7 @@ async function runSearchAbilityAssetsTool(input: Record<string, unknown>, derive
   }
   const bodies = assets.filter(asset => typeof asset.statement === 'string');
   if (bodies.length) {
-    const { recordAssetAgentReads } = await import('../recall/agent-read-accounting');
+    const { recordAssetAgentReads } = await import('../cognition/agent-read-accounting');
     await recordAssetAgentReads({ userId: derived.userId, turnId: derived.taskId, spaceId: derived.spaceId },
       bodies.map(asset => ({ assetId: asset.id, assetVersion: asset.version })));
     if (!await revalidate()) return unavailable();
@@ -474,7 +893,7 @@ export async function runCognitionQueryHostTool(
     }
     return name === 'search_ability_assets'
       ? await runSearchAbilityAssetsTool(input, derived, scope, generation, signal)
-      : await runOntologyTaskQueryTool(input, derived);
+      : await runOntologyTaskQueryTool(input, derived, signal);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('cognition query host tool failed', { tool: name, error: message });

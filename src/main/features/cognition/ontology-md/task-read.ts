@@ -1,7 +1,12 @@
 import type { OntologyQueryReadRef } from '../ontology-shared/query-receipt';
 import { MD_RECORD_REF_RE } from './ref-id';
 import type { OntologyMdTaskScope } from './task-scope';
-import { queryOntologyMdByTopic, type OntologyMdTopicQueryResult } from './query';
+import {
+  queryOntologyMdByTopic,
+  queryOntologyMdByTopicHybrid,
+  type OntologyMdTopicQueryHybridOptions,
+  type OntologyMdTopicQueryResult,
+} from './query';
 
 /** Only the host's current conversation can establish an explicit workspace. */
 export function ontologyMdTaskContext(context: OntologyMdTaskScope = {}) {
@@ -19,6 +24,28 @@ export function ontologyMdTaskContext(context: OntologyMdTaskScope = {}) {
 export function readOntologyMdTaskTopic(userId: string, query: string, moduleId: string | undefined,
   context: OntologyMdTaskScope, ruleTitle?: string) {
   const result = queryOntologyMdByTopic(userId, { query, moduleId, context: ontologyMdTaskContext(context), ruleTitle });
+  return {
+    ...result,
+    modules: result.modules.map(row => ({ ...row, recordId: `md:${row.id}` })),
+    availableModules: result.availableModules.map(row => ({ ...row, recordId: `md:${row.id}` })),
+  };
+}
+
+export async function readOntologyMdTaskTopicHybrid(
+  userId: string,
+  query: string,
+  moduleId: string | undefined,
+  context: OntologyMdTaskScope,
+  ruleTitle?: string,
+  options: Omit<OntologyMdTopicQueryHybridOptions, 'query' | 'moduleId' | 'context' | 'ruleTitle'> = {},
+) {
+  const result = await queryOntologyMdByTopicHybrid(userId, {
+    ...options,
+    query,
+    moduleId,
+    context: ontologyMdTaskContext(context),
+    ruleTitle,
+  });
   return {
     ...result,
     modules: result.modules.map(row => ({ ...row, recordId: `md:${row.id}` })),

@@ -12,9 +12,7 @@
  * Pure: no IO, no model calls.
  */
 
-import { isP3FeatureEnabled, type P3FeatureFlags } from '../cognition/p3-feature-flags';
 import type { ExecutionRoute } from './execution-contract';
-import { classifyTaskIntent, type IntentClassifierModel } from './intent-classifier';
 
 export type RouteTurnKind = 'lightweight' | 'task';
 
@@ -34,9 +32,7 @@ export type RouteReasonCode =
   | 'entry_requires_task'
   | 'attachment_requires_task'
   | 'multi_step_text_requires_task'
-  | 'invalid_proposal_requires_task'
-  | 'local_intent_chitchat'
-  | 'local_intent_task';
+  | 'invalid_proposal_requires_task';
 
 export interface RouteDecision {
   kind: RouteTurnKind;
@@ -47,7 +43,9 @@ export interface RouteDecision {
 
 /** Host-visible tools whose use always means "this was a task, not a chat". */
 export const TASK_INDICATING_TOOLS: ReadonlySet<string> = new Set([
-  'write_file', 'edit_file', 'bash', 'run_skill', 'skill_run',
+  'write_file', 'edit_file', 'bash', 'exec', 'shell', 'run_command',
+  'run_skill', 'skill_run', 'skill_manage',
+  'create_artifact', 'edit_cognition',
   'cogseed_delegate', 'cogseed_join', 'dispatch_to', 'hand_off_to', 'run_worker',
   'publish_outputs',
   'ontology_task_query', 'cognition_ontology_query',
@@ -125,9 +123,6 @@ export function validateRouteProposal(input: {
   userText: string;
   attachmentKinds?: readonly string[];
   toolCalls?: readonly string[];
-  p3Flags?: Partial<P3FeatureFlags>;
-  intentModel?: IntentClassifierModel | null;
-  intentThresholds?: { highThreshold?: number; lowThreshold?: number };
 }): RouteDecision {
   const proposalKind = input.proposal?.kind;
   const upgrade = (reason: RouteReasonCode): RouteDecision => ({ kind: 'task', corrected: true, reason });
@@ -141,44 +136,17 @@ export function validateRouteProposal(input: {
   if ((input.attachmentKinds?.length ?? 0) > 0) return upgrade('attachment_requires_task');
   if (looksMultiStep(input.userText)) return upgrade('multi_step_text_requires_task');
 
-  const localRouterEnabled = isP3FeatureEnabled('localIntentRouter', input.p3Flags, { userId: input.userId });
-
   if (proposalKind === 'lightweight') {
     // A lightweight proposal is only accepted when the turn itself looks
     // lightweight. "It is probably simple" is not enough to skip retrieval.
     if (isLightweightTurnText(input.userText)) {
       return { kind: 'lightweight', corrected: false, reason: 'model_proposal_accepted' };
     }
-    if (localRouterEnabled) {
-      const classified = classifyTaskIntent(input.userText, {
-        userId: input.userId,
-        model: input.intentModel,
-        ...input.intentThresholds,
-        p3Flags: input.p3Flags,
-      });
-      if (classified.intent === 'chitchat') {
-        return { kind: 'lightweight', corrected: false, reason: 'local_intent_chitchat' };
-      }
-    }
     return upgrade('invalid_proposal_requires_task');
   }
 
   if (isLightweightTurnText(input.userText)) {
     return { kind: 'lightweight', corrected: false, reason: 'missing_proposal_lightweight' };
-  }
-  if (localRouterEnabled) {
-    const classified = classifyTaskIntent(input.userText, {
-      userId: input.userId,
-      model: input.intentModel,
-      ...input.intentThresholds,
-      p3Flags: input.p3Flags,
-    });
-    if (classified.intent === 'chitchat') {
-      return { kind: 'lightweight', corrected: false, reason: 'local_intent_chitchat' };
-    }
-    if (classified.intent === 'task') {
-      return { kind: 'task', corrected: false, reason: 'local_intent_task' };
-    }
   }
   return { kind: 'task', corrected: false, reason: 'missing_proposal_task' };
 }
@@ -241,9 +209,6 @@ export function decideTurnRecallPrefetch(input: {
   userText: string;
   attachmentKinds?: readonly string[];
   proposal?: RouteProposal | null;
-  p3Flags?: Partial<P3FeatureFlags>;
-  intentModel?: IntentClassifierModel | null;
-  intentThresholds?: { highThreshold?: number; lowThreshold?: number };
 }): TurnRecallPrefetchDecision {
   const decision = validateRouteProposal({
     ...(input.userId !== undefined ? { userId: input.userId } : {}),
@@ -251,9 +216,6 @@ export function decideTurnRecallPrefetch(input: {
     entry: input.entry,
     userText: input.userText,
     ...(input.attachmentKinds ? { attachmentKinds: input.attachmentKinds } : {}),
-    ...(input.p3Flags !== undefined ? { p3Flags: input.p3Flags } : {}),
-    ...(input.intentModel !== undefined ? { intentModel: input.intentModel } : {}),
-    ...(input.intentThresholds !== undefined ? { intentThresholds: input.intentThresholds } : {}),
   });
   if (decision.kind === 'lightweight') {
     return {
@@ -274,4 +236,30 @@ export function decideTurnRecallPrefetch(input: {
 /** The learning/formation model is never started for a lightweight exchange. */
 export function shouldRunLearningModel(turn: RouteTurnKind): boolean {
   return turn === 'task';
+}
+
+export interface KstarProcessToolSignals {
+  toolCalls: number;
+  toolNames: string[];
+}
+
+/** Collect tool starts from a persisted group-chat process trail. */
+export function collectKstarToolSignals(items: readonly unknown[]): KstarProcessToolSignals {
+  const names = new Set<string>();
+  let toolCalls = 0;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as { type?: unknown; event?: unknown };
+    if (row.type !== 'event' && row.type !== 'progress') continue;
+    const event = row.event;
+    if (!event || typeof event !== 'object') continue;
+    if ((event as { stream?: unknown }).stream !== 'tool') continue;
+    const data = (event as { data?: unknown }).data;
+    if (!data || typeof data !== 'object') continue;
+    if ((data as { phase?: unknown }).phase !== 'start') continue;
+    const name = (data as { name?: unknown }).name;
+    if (typeof name === 'string' && name.trim()) names.add(name.trim());
+    toolCalls += 1;
+  }
+  return { toolCalls, toolNames: [...names] };
 }

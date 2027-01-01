@@ -1,6 +1,5 @@
-import { z } from 'zod';
-import { eduSeedBotTarget, eduSeedRead, eduSeedWrite } from '../../shared/eduseed-bot-contract';
-import { confirmEduSeedWrite, prepareEduSeedWrite, readEduSeedBot, runEduSeedBot } from '../features/eduseed_bot';
+import { eduSeedBotTarget, eduSeedRead } from '../../shared/eduseed-bot-contract';
+import { readEduSeedBot, runEduSeedBot } from '../features/eduseed_bot';
 import { createEduSeedBot, deleteManagedEduSeedBot } from '../features/eduseed_bot_lifecycle';
 import { seedBuiltinPackagesForActiveUser } from '../features/builtin_packages_startup';
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
@@ -27,13 +26,5 @@ export const eduSeedBotHandlers = {
   'eduseed.bot.read': async (payload: unknown, { userId }: Context) => {
     const { botId, action } = eduSeedBotTarget.extend({ action: eduSeedRead }).parse(payload);
     return { result: await runEduSeedBot(userId, action, botId) };
-  },
-  'eduseed.bot.preview': async (payload: unknown, { userId }: Context) => {
-    const { botId, action } = eduSeedBotTarget.extend({ action: eduSeedWrite }).parse(payload);
-    return { preview: prepareEduSeedWrite(userId, action, botId) };
-  },
-  'eduseed.bot.confirm': async (payload: unknown, { userId }: Context) => {
-    const { botId, token } = eduSeedBotTarget.extend({ token: z.string().uuid() }).parse(payload);
-    return { result: await confirmEduSeedWrite(userId, token, botId) };
   },
 };

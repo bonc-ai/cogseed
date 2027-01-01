@@ -93,6 +93,15 @@ export const p3394ExternalHandlers = {
       const { unsuppressNodeProjection } = await import('../features/p3394_bridge/team-projection');
       unsuppressNodeProjection(cli);
     } catch { /* best effort */ }
+    // 同时恢复版本迁移 tombstone 的同 CLI 旧 agent 启用开关：投影层会复用
+    // 这个既有 agent，若不恢复，它虽已在线却因 enabled=false 无法出现在
+    // 「协作助手 → 已接入的外部智能体」候选里（canAssociateWorkspaceAgent 拒绝）。
+    try {
+      const { restoreMigrationTombstonedCliAgents } = await import('../features/version_migration');
+      const { getActiveUserId } = await import('../features/users');
+      const restored = await restoreMigrationTombstonedCliAgents(getActiveUserId(), cli);
+      if (restored.length) void reconcileAfterP3394Change({ ok: true });
+    } catch { /* best effort */ }
     return { ok: true, gateway: result.value };
   },
   'p3394.external.stop': async (args: { cli?: unknown }) => {

@@ -10,6 +10,7 @@ import * as path from 'node:path';
 
 import { hubContentStatus, isHubContentDisabled } from '../../../shared/hub-content-status';
 import { createLogger } from '../../logger';
+import { logErrorRef } from '../../util/log-redact';
 import { userMarketplaceAgentDir } from '../../paths';
 import { readJson, writeJson } from '../../storage';
 import { currentAppVersion, postJson } from '../marketplace';
@@ -37,6 +38,30 @@ interface RefreshCacheEntry {
 
 const _recent = new Map<string, RefreshCacheEntry>();
 const _inFlight = new Map<string, Promise<ContentStatusRefreshResult>>();
+// All narrow lookups use the same Hub. Parallel failures share one window.
+let retryAt = 0;
+let backoffMs = 0;
+let suppressed = 0;
+
+const NETWORK_CODES = new Set([
+  'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function unreachable(error: unknown): boolean {
+  let transportFailure = false;
+  for (let depth = 0; error && typeof error === 'object' && depth < 6; depth++) {
+    const detail = error as Record<string, unknown>;
+    // HTTP and decoder errors take precedence over incidental words or nested causes.
+    if (detail.status !== undefined || detail.httpStatus !== undefined || detail.marketplaceCode !== undefined
+      || detail.name === 'SyntaxError' || error instanceof SyntaxError) return false;
+    if (NETWORK_CODES.has(String(detail.code)) || detail.name === 'AbortError'
+      || /^marketplace:\/marketplace\/(?:agents|skills)\/list timed out after \d+s$/.test(String(detail.message))) {
+      transportFailure = true;
+    }
+    error = detail.cause;
+  }
+  return transportFailure;
+}
 
 function _key(userId: string, kind: MarketplaceContentKind, contentId: string): string {
   return `${userId}:${kind}:${contentId}`;
@@ -80,6 +105,11 @@ async function _refreshOnce(
   const installed = await _installedRow(userId, kind, contentId);
   if (!installed) return _localResult(false, '');
   const localStatus = hubContentStatus(installed);
+  if (Date.now() < retryAt) {
+    suppressed++;
+    return _localResult(true, localStatus);
+  }
+  let received = false;
   try {
     const endpoint = kind === 'agent' ? 'agents' : 'skills';
     const response = await postJson<{ list?: unknown[] }>(
@@ -87,6 +117,10 @@ async function _refreshOnce(
       { app_version: currentAppVersion(), page: 1, size: 100, ids: [contentId] },
       { timeoutMs: STATUS_LOOKUP_TIMEOUT_MS, retries: 0 },
     );
+    received = true;
+    retryAt = backoffMs = 0;
+    if (suppressed) log.debug('Hub status refresh resumed', { suppressed });
+    suppressed = 0;
     const row = (Array.isArray(response.list) ? response.list : [])
       .find((candidate) => _catalogIdentity(candidate) === contentId);
     const status = hubContentStatus((row && typeof row === 'object' ? row : {}) as { status?: unknown; state?: unknown });
@@ -95,10 +129,20 @@ async function _refreshOnce(
     else await observeHubSkillStatus(userId, contentId, { status });
     return _localResult(true, status, true);
   } catch (error) {
+    if (!received && unreachable(error)) {
+      if (Date.now() < retryAt) {
+        suppressed++;
+        return _localResult(true, localStatus);
+      }
+      backoffMs = Math.min(120_000, backoffMs * 2 || 30_000);
+      retryAt = Date.now() + backoffMs;
+      log.warn('narrow Hub status refresh failed; preserving local observation', { kind, backoffMs, suppressed });
+      suppressed = 0;
+      return _localResult(true, localStatus);
+    }
     log.warn('narrow Hub status refresh failed; preserving local observation', {
       kind,
-      content_id: contentId,
-      error: error instanceof Error ? error.message : String(error),
+      error: logErrorRef(error),
     });
     return _localResult(true, localStatus);
   }
@@ -120,7 +164,9 @@ export async function refreshMarketplaceContentStatus(
   const pending = _inFlight.get(key);
   if (pending) return pending;
   const run = _refreshOnce(userId, kind, contentId).then((result) => {
-    _recent.set(key, { checkedAt: Date.now(), result });
+    // A local fallback must not extend the process backoff or mask recovery.
+    if (result.checked || !result.installed || Date.now() >= retryAt) _recent.set(key, { checkedAt: Date.now(), result });
+    else _recent.delete(key);
     return result;
   }).finally(() => {
     if (_inFlight.get(key) === run) _inFlight.delete(key);
@@ -130,6 +176,7 @@ export async function refreshMarketplaceContentStatus(
 }
 
 export function _resetContentStatusRefreshCacheForTests(): void {
+  retryAt = backoffMs = suppressed = 0;
   _recent.clear();
   _inFlight.clear();
 }

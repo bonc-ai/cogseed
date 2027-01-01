@@ -20,7 +20,7 @@ export type AccountMigrationSupplement = 'library_metadata' | 'marketplace_insta
 export interface AccountMigrationEntry {
   sourceRelPath: string;
   targetRelPath: string;
-  objectKind: 'conversation_file' | 'account_config' | 'agent' | 'space_meta' | 'space_marker' | 'space_conversation_file' | 'project_meta' | 'project_conversation_file' | 'personal_bot_shelf' | 'personal_bot_shelf_visibility' | 'personal_bot_rules' | 'runtime_task' | 'runtime_session' | 'runtime_task_events' | 'runtime_request_claim' | 'pending_result_delivery' | 'kstar_episode' | 'kstar_review' | 'kstar_observation_log' | 'routine_config' | 'routine_ledger' | 'cognition_store' | 'cognition_version_stream' | 'personal_ontology' | 'routing_rules' | 'legacy_ability_asset' | 'legacy_ability_version' | 'library_file' | 'space_library_file' | 'library_reference' | 'attachment' | AccountMigrationSupplement;
+  objectKind: 'conversation_file' | 'account_config' | 'agent' | 'space_meta' | 'space_marker' | 'space_conversation_file' | 'project_meta' | 'project_conversation_file' | 'personal_bot_shelf' | 'personal_bot_shelf_visibility' | 'personal_bot_rules' | 'runtime_task' | 'runtime_session' | 'runtime_task_events' | 'runtime_request_claim' | 'pending_result_delivery' | 'kstar_episode' | 'kstar_review' | 'kstar_envelope' | 'kstar_observation_log' | 'routine_config' | 'routine_ledger' | 'cognition_store' | 'cognition_version_stream' | 'personal_ontology' | 'routing_rules' | 'legacy_ability_asset' | 'legacy_ability_version' | 'library_file' | 'space_library_file' | 'library_reference' | 'attachment' | AccountMigrationSupplement;
   sourceIdHint: string;
   scopeKey: string;
   /** Attachment target owner. Undefined is the legacy global owner. */

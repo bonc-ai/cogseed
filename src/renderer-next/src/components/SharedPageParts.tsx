@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { Glyph } from './Icon';
 import { controlAttrs } from './SharedFormControls';
 
@@ -22,6 +22,24 @@ export function SharedPageTitle({ title, className }: { title: string; className
   </header></div>;
 }
 
+export function SharedModuleHeader({
+  title, titleId, tabs, actions, className,
+}: {
+  title: string;
+  titleId?: string;
+  tabs?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+}) {
+  const label = title.trim();
+  if (!label) throw new TypeError('Module header requires a title');
+  return <header className={['module-header', className].filter(Boolean).join(' ')}>
+    <h1 id={titleId} className="sr-only">{label}</h1>
+    {tabs && <div className="module-header__tabs">{tabs}</div>}
+    {actions && <div className="module-header__actions">{actions}</div>}
+  </header>;
+}
+
 export function SharedEmptyState({ title, icon, status }: { title: string; icon?: string; status?: Record<string, string> }) {
   if (!title.trim()) throw new TypeError('Empty state requires a title');
   const kind = icon ? 'explained' : 'quiet';
@@ -37,7 +55,8 @@ function checkItems<T extends string>(label: string, items: Choice<T>[]) {
   }
 }
 
-export function SharedTabs<T extends string>({ label, value, items, className, onChange, vertical, hostClassName }: Choices<T> & {
+export function SharedTabs<T extends string>({ label, value, items, className, onChange, onReselect, vertical, hostClassName }: Choices<T> & {
+  onReselect?: (value: T) => void;
   vertical?: boolean; hostClassName?: string;
 }) {
   checkItems(label, items);
@@ -71,7 +90,8 @@ export function SharedTabs<T extends string>({ label, value, items, className, o
         disabled={item.disabled} onKeyDown={navigate} onClick={event => {
           if (item.attrs?.['aria-disabled'] === 'true') return;
           event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-          if (!selected) onChange(item.value);
+          if (selected) onReselect?.(item.value);
+          else onChange(item.value);
         }}>
         <span className="ui-tab__label">{item.label}</span>
         {item.count != null && item.count !== '' && <span className="ui-tab__count">{item.count}</span>}
@@ -102,7 +122,7 @@ export function Badge({ label, attrs }: { label: string; attrs?: Record<string, 
 }
 
 export function StatusPill({ tone, label, check }: {
-  tone: 'success' | 'critical' | 'neutral'; label: string; check?: boolean;
+  tone: 'success' | 'attention' | 'critical' | 'neutral'; label: string; check?: boolean;
 }) {
   if (!label.trim()) throw new TypeError('Status requires visible text');
   return <span role="status" className={`ui-status-pill ui-status-pill--${tone}`}>

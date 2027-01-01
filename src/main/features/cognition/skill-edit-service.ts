@@ -1,4 +1,4 @@
-import { captureHostTaskAction, assertHostTaskAction } from '../recall/task-learning-boundary';
+import { captureHostTaskAction, assertHostTaskAction } from './task-learning-boundary';
 import { createHash } from 'node:crypto';
 /**
  * 任务内修改认知技能正文：只对已纳入认知的自建技能开放，系统自带技能只读。

@@ -1,43 +1,12 @@
-import { useMemo, useRef } from 'react';
+import { useMemo, type MouseEvent } from 'react';
 import { renderMarkdown } from './markdown';
-import { documentButton } from './documentControls';
 
-const flashTimers = new WeakMap<HTMLElement, number>();
-
-function flashNode(el: HTMLElement) {
-  const prev = flashTimers.get(el);
-  if (prev !== undefined) window.clearTimeout(prev);
-  el.classList.remove('is-flash');
-  void el.offsetWidth;
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  el.classList.add('is-flash');
-  flashTimers.set(el, window.setTimeout(() => {
-    el.classList.remove('is-flash');
-    flashTimers.delete(el);
-  }, 1_200));
-}
-
-type WikiKind = 'entity' | 'ontology' | 'skill';
-type Reference = { kind: WikiKind | 'source'; target: string; anchor?: string };
-
-function parseOntologyRefTarget(value: string): { target: string; anchor?: string } {
-  const hashIdx = value.indexOf('#');
-  if (hashIdx < 0) return { target: value.trim() };
-  const target = value.slice(0, hashIdx).trim();
-  const anchor = value.slice(hashIdx + 1).trim();
-  return anchor ? { target, anchor } : { target };
-}
-
-function wikiReference(value: string): Reference {
-  const prefixed = /^(skill|ontology):(.+)$/i.exec(value.trim());
-  if (!prefixed) return { kind: 'entity', target: value.trim() };
-  const kind = prefixed[1].toLowerCase() as 'skill' | 'ontology';
-  if (kind === 'ontology') {
-    const parsed = parseOntologyRefTarget(prefixed[2]);
-    return { kind: 'ontology', target: parsed.target, ...(parsed.anchor ? { anchor: parsed.anchor } : {}) };
-  }
-  return { kind: 'skill', target: prefixed[2].trim() };
-}
+export type MarkdownHeadingItem = {
+  id: string;
+  level: 2 | 3;
+  text: string;
+  line?: number;
+};
 
 function highlightTextNodes(content: DocumentFragment, rawQuery: string) {
   const clean = rawQuery.replace(/^(?:适用(?:条件|范围|场景)?|condition)\s*[：:]\s*/i, '').trim();
@@ -46,7 +15,7 @@ function highlightTextNodes(content: DocumentFragment, rawQuery: string) {
   const matcher = new RegExp(escaped, 'gi');
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
-      return node.parentElement?.closest('pre,code,a,button,textarea,mark,.cognition-ontmd-wikilink,.cognition-ontmd-cite')
+      return node.parentElement?.closest('pre,code,a,button,textarea,mark')
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
   });
@@ -73,24 +42,247 @@ function highlightTextNodes(content: DocumentFragment, rawQuery: string) {
   }
 }
 
-function referenceDocument(markdown: string, title: string, highlightQuery?: string) {
-  const prepared = markdown.replace(/\s*<!--\s*@?id\s*:\s*([a-z0-9_-]{4,40})\s*-->/gi, (_, anchorId: string) =>
+const SOURCE_ENTRY_LINE_RE = /^[-*]\s+(?:\*\*)?\[S\d+\](?:\*\*)?(?:\s|$)/;
+
+function stripSourcesSection(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  let skippingSources = false;
+  let inSourceItem = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      if (skippingSources) {
+        skippingSources = false;
+        inSourceItem = false;
+      }
+      out.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const h2Match = /^##\s+(.+?)\s*$/.exec(line);
+      if (h2Match) {
+        const heading = h2Match[1].replace(/<!--[\s\S]*?-->/g, '').trim().toLowerCase();
+        if (/^(?:来源登记|来源|sources?)$/.test(heading)) {
+          skippingSources = true;
+          inSourceItem = false;
+          continue;
+        }
+        skippingSources = false;
+        inSourceItem = false;
+      } else if (/^#\s+/.test(line)) {
+        skippingSources = false;
+        inSourceItem = false;
+      } else if (skippingSources) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          inSourceItem = false;
+          continue;
+        }
+        if (SOURCE_ENTRY_LINE_RE.test(trimmed)) {
+          inSourceItem = true;
+          continue;
+        }
+        if (inSourceItem && /^\s{2,}/.test(line)) {
+          continue;
+        }
+        skippingSources = false;
+        inSourceItem = false;
+        if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('');
+      }
+    }
+    if (!skippingSources) out.push(line);
+  }
+  return out.join('\n').trimEnd();
+}
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+export function encodeUtf8Hex(value: string): string {
+  const bytes = utf8Encoder.encode(value);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function decodeUtf8Hex(hex: string): string {
+  if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    throw new Error('Invalid UTF-8 hex');
+  }
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return utf8Decoder.decode(bytes);
+}
+
+export function cleanOntologyInlineLine(line: string, enableInlineRefs: boolean): string {
+  const cleaned = line.split(/(`[^`]*`)/g).map((part, idx) => {
+    if (idx % 2 === 1) return part;
+    return part
+      .replace(/\[\[(ontology:|skill:)?([^\]]+)\]\]/gi, (_, prefix: string | undefined, inner: string) => {
+        const pipeIdx = inner.indexOf('|');
+        const rawTarget = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+        const label = (pipeIdx >= 0 ? inner.slice(pipeIdx + 1) : rawTarget).trim() || rawTarget;
+        if (enableInlineRefs && prefix && rawTarget) {
+          const kind = prefix.toLowerCase().startsWith('skill') ? 'skill' : 'ontology';
+          return `%%ONTMD_REF:${kind}:${encodeUtf8Hex(rawTarget)}:${encodeUtf8Hex(label)}%%`;
+        }
+        return label;
+      })
+      .replace(/\s*\[S\d+\](?!\()/g, '');
+  }).join('');
+  return cleaned.replace(/[ \t]+$/g, '');
+}
+
+const LEGACY_RULE_META_QUOTE_RE = /^>\s*(适用条件|适用范围|适用场景|适用|例外|condition|when|applies\s+when|exception)\s*[：:]\s*(.+)$/i;
+
+function normalizeLegacyRuleMetaQuote(line: string): string | null {
+  const match = LEGACY_RULE_META_QUOTE_RE.exec(line.trim());
+  if (!match) return null;
+  const label = match[1].trim();
+  const value = match[2].trim();
+  const sep = /[\u4e00-\u9fff]/.test(label) ? '：' : ': ';
+  return `- **${label}**${sep}${value}`;
+}
+
+function prepareOntologyMarkdown(markdown: string, enableInlineRefs: boolean): string {
+  const withoutSources = stripSourcesSection(markdown);
+  const lines = withoutSources.split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  let lastWasRuleMeta = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (/^\s*```/.test(rawLine)) {
+      inFence = !inFence;
+      lastWasRuleMeta = false;
+      out.push(rawLine);
+      continue;
+    }
+    if (inFence) {
+      out.push(rawLine);
+      continue;
+    }
+    const cleaned = cleanOntologyInlineLine(rawLine, enableInlineRefs);
+    const normalizedMeta = normalizeLegacyRuleMetaQuote(cleaned);
+    if (normalizedMeta) {
+      const prev = out.length > 0 ? out[out.length - 1].trim() : '';
+      if (prev && !lastWasRuleMeta && !/^[-*]\s+/.test(prev) && !/^#{1,6}\s+/.test(prev)) {
+        out.push('');
+      }
+      out.push(normalizedMeta);
+      lastWasRuleMeta = true;
+      continue;
+    }
+    if (lastWasRuleMeta) {
+      const trimmed = cleaned.trim();
+      if (trimmed && !/^[-*]\s+/.test(trimmed) && !/^#{1,6}\s+/.test(trimmed)) {
+        out.push('');
+      }
+      lastWasRuleMeta = false;
+    }
+    out.push(cleaned);
+  }
+  return out.join('\n');
+}
+
+/** Extract clean H2/H3 outline entries directly from raw Markdown text. */
+export function extractMarkdownHeadings(markdown: string, stripSources = true): MarkdownHeadingItem[] {
+  const source = stripSources ? stripSourcesSection(markdown) : markdown;
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const headings: MarkdownHeadingItem[] = [];
+  let inFence = false;
+  let seq = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^(#{2,3})\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const level = match[1].length as 2 | 3;
+    const text = match[2]
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\[\[(?:ontology:|skill:)?([^\]|]+)(?:\|([^\]]+))?\]\]/gi, (_, target: string, alias?: string) => (alias || target).trim())
+      .replace(/\s*\[S\d+\](?!\()/g, '')
+      .replace(/`([^`]+)`/g, '$1')
+      .trim();
+    if (!text) continue;
+    seq += 1;
+    headings.push({ id: `ontmd-toc-${seq}`, level, text, line: i + 1 });
+  }
+  return headings;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => (
+    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;'
+  ));
+}
+
+export function replaceInlineRefPlaceholders(html: string): string {
+  return html.replace(
+    /%%ONTMD_REF:(skill|ontology):([0-9a-f]+):([0-9a-f]+)%%/g,
+    (match, kind: string, targetEnc: string, labelEnc: string) => {
+      try {
+        const target = decodeUtf8Hex(targetEnc);
+        const label = decodeUtf8Hex(labelEnc);
+        return `<a href="#cognition-ref" class="cognition-ontmd-inline-ref" data-cognition-inline-kind="${kind}" data-cognition-inline-target="${escapeHtmlAttr(target)}">${escapeHtmlAttr(label)}</a>`;
+      } catch {
+        return match;
+      }
+    },
+  );
+}
+
+function renderDocument(
+  markdown: string,
+  title: string,
+  highlightQuery?: string,
+  stripOntologyMarkers?: boolean,
+  enableInlineRefs = false,
+) {
+  const normalized = stripOntologyMarkers ? prepareOntologyMarkdown(markdown, enableInlineRefs) : markdown;
+  const prepared = normalized.replace(/\s*<!--\s*@?id\s*:\s*([a-z0-9_-]{4,40})\s*-->/gi, (_, anchorId: string) =>
     ` %%ONTMD_ANCHOR:${anchorId}%%`,
   );
   const template = document.createElement('template');
-  template.innerHTML = renderMarkdown(prepared).replace(
+  let html = renderMarkdown(prepared).replace(
     /%%ONTMD_ANCHOR:([a-z0-9_-]{4,40})%%/gi,
     (_, anchorId: string) => `<span class="cognition-ontmd-anchor" data-ontmd-anchor="${anchorId}" aria-hidden="true"></span>`,
   );
+  if (enableInlineRefs) {
+    html = replaceInlineRefPlaceholders(html);
+  }
+  template.innerHTML = html;
   const content = template.content;
 
   const leading = content.firstElementChild;
   if (leading?.tagName === 'H1' && leading.textContent?.trim() === title.trim()) leading.remove();
+  let tocSeq = 0;
   for (const heading of content.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')) {
     const anchorEl = heading.querySelector<HTMLElement>('.cognition-ontmd-anchor[data-ontmd-anchor]');
     if (anchorEl?.dataset.ontmdAnchor) heading.dataset.ontmdAnchor = anchorEl.dataset.ontmdAnchor;
     heading.dataset.ontmdHeading = (heading.textContent ?? '')
       .replace(/\[\[(?:ontology:|skill:)?([^\]]+)\]\]/gi, '$1').replace(/\[S\d+\]/g, '').trim();
+    if (heading.tagName === 'H2' || heading.tagName === 'H3') {
+      tocSeq += 1;
+      heading.dataset.ontmdTocId = `ontmd-toc-${tocSeq}`;
+    }
+  }
+  for (const table of content.querySelectorAll<HTMLTableElement>('table')) {
+    if (table.parentElement?.classList.contains('cognition-ontmd-table-wrap')) continue;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'cognition-ontmd-table-wrap';
+    table.replaceWith(wrapper);
+    wrapper.append(table);
   }
   for (const tr of content.querySelectorAll<HTMLElement>('tr')) {
     if (tr.querySelector('th') && !tr.querySelector('td')) continue;
@@ -104,98 +296,54 @@ function referenceDocument(markdown: string, title: string, highlightQuery?: str
   }
   for (const row of content.querySelectorAll<HTMLElement>('li')) {
     const text = row.textContent ?? '';
-    const tag = /^\s*\[(S\d+)\]/.exec(text)?.[1];
-    if (tag) {
-      row.dataset.ontmdSource = tag;
-      continue;
-    }
     const anchorEl = row.querySelector<HTMLElement>('.cognition-ontmd-anchor[data-ontmd-anchor]');
     if (anchorEl?.dataset.ontmdAnchor) row.dataset.ontmdAnchor = anchorEl.dataset.ontmdAnchor;
     const cleanLi = text.replace(/^\s*\[[ xX]\]\s*/, '')
       .replace(/\[\[(?:ontology:|skill:)?([^\]]+)\]\]/gi, '$1').replace(/\s*\[S\d+\]\s*/g, '').trim();
     if (cleanLi) row.dataset.ontmdHeading = cleanLi;
   }
-
-  const references: Reference[] = [];
-  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      return node.parentElement?.closest('pre,code,a,button,textarea')
-        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
-    },
-  });
-  const textNodes: Text[] = [];
-  while (walker.nextNode()) textNodes.push(walker.currentNode as Text);
-  for (const node of textNodes) {
-    const raw = node.data;
-    const inSourceDef = Boolean(node.parentElement?.closest('[data-ontmd-source]'));
-    const pattern = /\[\[([^\]]+)\]\]|\[(S\d+)\]/g;
-    const fragment = document.createDocumentFragment();
-    let cursor = 0;
-    for (const match of raw.matchAll(pattern)) {
-      if (match[2] && inSourceDef) continue;
-      const ref: Reference = match[2] ? { kind: 'source', target: match[2] } : wikiReference(match[1]);
-      if (!ref.target) continue;
-      const source = ref.kind === 'source';
-      const label = source
-        ? `[${ref.target}]`
-        : ref.kind === 'ontology' && ref.anchor
-          ? `${ref.target}#${ref.anchor}`
-          : ref.target;
-      const button = document.createElement('template');
-      button.innerHTML = documentButton({
-        label,
-        className: source ? 'cognition-ontmd-cite' : `cognition-ontmd-wikilink is-${ref.kind}`,
-        role: 'ghost',
-        attrs: {
-          'data-ontmd-ref': String(references.push(ref) - 1),
-          ...(source
-            ? { 'data-ontmd-cite': ref.target }
-            : {
-                'data-ontmd-wikilink': ref.kind,
-                'data-ontmd-target': ref.target,
-                ...(ref.anchor ? { 'data-ontmd-ref-anchor': ref.anchor } : {}),
-              }),
-        },
-      });
-      fragment.append(raw.slice(cursor, match.index), button.content);
-      cursor = match.index + match[0].length;
-    }
-    if (cursor) {
-      fragment.append(raw.slice(cursor));
-      node.replaceWith(fragment);
-    }
-  }
   if (highlightQuery) highlightTextNodes(content, highlightQuery);
-  return { html: template.innerHTML, references };
+  return template.innerHTML;
 }
 
-export function OntologyMarkdown({ markdown, title, highlightQuery, onOpenOntology, onOpenSkill }: {
+export function OntologyMarkdown({
+  markdown,
+  title,
+  highlightQuery,
+  stripOntologyMarkers,
+  onOpenSkill,
+  onOpenOntology,
+}: {
   markdown: string;
   title: string;
   highlightQuery?: string;
-  onOpenOntology?: (id: string, anchor?: string) => void;
+  stripOntologyMarkers?: boolean;
   onOpenSkill?: (skillId: string) => void;
+  onOpenOntology?: (ontologyTarget: string) => void;
 }) {
-  const host = useRef<HTMLDivElement>(null);
-  const { html, references } = useMemo(
-    () => referenceDocument(markdown, title, highlightQuery),
-    [highlightQuery, markdown, title],
+  const enableInlineRefs = Boolean(onOpenSkill || onOpenOntology);
+  const html = useMemo(
+    () => renderDocument(markdown, title, highlightQuery, stripOntologyMarkers, enableInlineRefs),
+    [enableInlineRefs, highlightQuery, markdown, stripOntologyMarkers, title],
   );
-  return <div ref={host} className="cognition-ontmd-prose markdown-body" data-ontology-ontmd-prose
-    dangerouslySetInnerHTML={{ __html: html }}
-    onClick={event => {
-      const button = event.target instanceof Element ? event.target.closest<HTMLElement>('button[data-ontmd-ref]') : null;
-      const ref = button ? references[Number(button.dataset.ontmdRef)] : undefined;
-      if (!ref) return;
-      if (ref.kind === 'skill') { onOpenSkill?.(ref.target); return; }
-      if (ref.kind === 'ontology') { onOpenOntology?.(ref.target, ref.anchor); return; }
-      const candidates = Array.from(host.current?.querySelectorAll<HTMLElement>('[data-ontmd-anchor],[data-ontmd-heading]') ?? []);
-      const target = ref.kind === 'source'
-        ? host.current?.querySelector<HTMLElement>(`[data-ontmd-source="${ref.target}"]`)
-        : candidates.find(el => el.dataset.ontmdAnchor === ref.target)
-          ?? candidates.find(el => el.dataset.ontmdHeading === ref.target)
-          ?? candidates.find(el => el.dataset.ontmdHeading?.includes(ref.target));
-      if (!target) return;
-      flashNode(target);
-    }} />;
+
+  const handleClick = (event: MouseEvent<HTMLDivElement>) => {
+    const link = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[data-cognition-inline-kind]');
+    if (!link) return;
+    event.preventDefault();
+    const kind = link.dataset.cognitionInlineKind;
+    const target = link.dataset.cognitionInlineTarget;
+    if (!target) return;
+    if (kind === 'skill') onOpenSkill?.(target);
+    else if (kind === 'ontology') onOpenOntology?.(target);
+  };
+
+  return (
+    <div
+      className="cognition-ontmd-prose markdown-body"
+      data-ontology-ontmd-prose
+      onClick={enableInlineRefs ? handleClick : undefined}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
 }

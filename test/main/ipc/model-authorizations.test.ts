@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 const source = fs.readFileSync(path.join(process.cwd(), 'src/main/ipc/index.ts'), 'utf8');
-const shim = fs.readFileSync(path.join(process.cwd(), 'src/renderer/modules/ipc-shim.js'), 'utf8');
+const shim = fs.readFileSync(path.join(process.cwd(), 'src/renderer-next/src/api/desktopSettings.ts'), 'utf8');
 
 describe('model authorization IPC contract', () => {
   it('registers every unified workflow channel', () => {

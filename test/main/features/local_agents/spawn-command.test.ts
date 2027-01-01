@@ -250,7 +250,7 @@ describe('spawn-command · node fallback (WorkBuddy codebuddy without system nod
   });
 });
 
-// 对照 Orkas 的事故记录（2026-10-08 审计 P0）：Electron 的进程控制变量是「我们的」，
+// 对照 早期版本 的事故记录（2026-10-08 审计 P0）：Electron 的进程控制变量是「我们的」，
 // 不是 CLI 的。CLI agent 会跑任意用户命令，从它启动的 Electron 应用若继承
 // ELECTRON_RUN_AS_NODE，会以纯 Node 启动然后「秒退」——agent 把这假失败当真去 debug。
 describe('buildCliSpawnEnv › Electron 进程控制变量不得泄漏给 CLI', () => {

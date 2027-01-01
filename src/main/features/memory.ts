@@ -20,7 +20,7 @@ import { readOntologySharedFacts } from './cognition/shared-memory-ontology';
 import { writeTextAtomicSync, safeId } from '../storage';
 import { createLogger } from '../logger';
 import { isPromptInjectionQuarantined } from '../util/cognition-sensitivity';
-import { notifyCognitionWrite } from './recall/store-events';
+import { notifyCognitionWrite } from './cognition/store-events';
 import {
   assertCognitionMemoryTransaction,
   withCognitionMemoryTransaction,

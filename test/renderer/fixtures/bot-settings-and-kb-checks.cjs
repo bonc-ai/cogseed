@@ -15,17 +15,25 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
   fs.writeFileSync(messages, JSON.stringify({ id: sourceId, ts: new Date().toISOString(), from: 'user',
     to: [assistant.agent_id], text: '同一会话的合成原消息' }) + '\n');
   const seen = selector => run('Boolean(document.querySelector(' + JSON.stringify(selector) + '))');
-  const click = selector => run('document.querySelector(' + JSON.stringify(selector) + ').click()');
+  const click = async selector => {
+    await check('available control: ' + selector, () => seen(selector + ':not(:disabled)'));
+    await run('document.querySelector(' + JSON.stringify(selector) + ').click()');
+  };
   const set = (selector, value) => run('(() => {const e=document.querySelector(' + JSON.stringify(selector)
     + '); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),"value").set.call(e,' + JSON.stringify(value)
     + '); for (const type of ["input","change"]) e.dispatchEvent(new Event(type,{bubbles:true}));})()');
   const invoke = (channel, payload = {}) => run('window.cogseed.invoke(' + JSON.stringify(channel) + ',' + JSON.stringify(payload) + ')');
   const entries = async () => (await invoke('auth.listEntries', { includeUnavailable: true })).entries;
   const picker = '[data-bot-model-picker] select';
-  const pickerState = () => run('(() => {const s=document.querySelector(' + JSON.stringify(picker)
-    + ');return {values:[...s.options].map(o=>o.value),label:s.options[0].textContent,value:s.value,disabled:s.disabled};})()');
+  const pickerState = () => run(`(() => {
+    const select = document.querySelector(${JSON.stringify(picker)});
+    return { values: [...select.options].map(option => option.value), labels: [...select.options].map(option => option.text),
+      label: select.closest('label').querySelector('.bot-model-field').textContent, value: select.value,
+      description: select.getAttribute('aria-description'), disabled: select.disabled };
+  })()`);
   const input = '[data-composer-input]';
   const draft = '同一会话的合成草稿，暂不发送';
+  window.setContentSize(1280, 820);
   await window.loadFile(entry);
   const assistantSelector = '[data-assistant-shell-id="' + assistant.agent_id + '"]';
   await check('assistant for model refresh', () => seen(assistantSelector));
@@ -33,6 +41,8 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
   await check('original fixture message', () => seen('[data-thread-message-id="' + sourceId + '"]'));
   await set(input, draft);
   await check('model starts unconfigured', async () => (await pickerState()).label.includes('未配置'));
+  assert.ok(await seen('[data-bot-configure-model]'));
+  assert.ok(await seen('[data-composer-send]:disabled'));
   await run('window.originalModelComposer = document.querySelector("[data-composer-input]")');
 
   const configuration = '[data-bot-settings-panel="configuration"]';
@@ -49,7 +59,17 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
   };
   const [first, second] = (await invoke('auth.listModels', { provider: 'deepseek' })).models.slice(0, 2);
   const activate = async model => {
-    await openSettings();
+    if (model === first) {
+      await click('[data-bot-configure-model]');
+      await check('setup links directly to the model configuration', () => seen(form + ' select option[value="deepseek"]'));
+    } else {
+      await click('[data-bot-model-settings]');
+      await check('footer shortcut opens configuration', () => seen(form + ' select option[value="deepseek"]'));
+      await click('[data-bot-settings-tab="general"]');
+      await check('general settings panel', () => seen('[data-bot-settings-panel="general"]'));
+      await click('[data-bot-model-settings]');
+      await check('shortcut follows the selected tab', () => seen(form + ' select option[value="deepseek"]'));
+    }
     await set(form + ' select', 'deepseek');
     const option = 'option[value="' + model.id + '"]';
     await check('listed model ' + model.id, () => seen(form + ' select ' + option));
@@ -60,6 +80,8 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
     await back();
     await check('authorized model appears in the existing composer', async () =>
       (await pickerState()).values.includes(JSON.stringify(['deepseek', model.id])));
+    assert.equal(await seen('[data-bot-configure-model]'), false);
+    assert.ok(await seen('[data-composer-send]:not(:disabled)'));
   };
   await activate(first);
   await activate(second);
@@ -77,7 +99,17 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
   await back();
   await check('new default is first in original picker', async () =>
     (await pickerState()).values[1] === JSON.stringify(['deepseek', nextDefault.id]));
+  const following = await pickerState();
+  assert.equal(following.value, '');
+  assert.equal(following.label, nextDefault.name);
+  assert.equal(following.description, nextDefault.name);
+  assert.deepEqual(following.labels.slice(0, 2), ['跟随默认配置', nextDefault.name]);
+  assert.equal(following.labels.filter(label => label.includes(nextDefault.name)).length, 1);
   await set(picker, JSON.stringify(['deepseek', nextDefault.id]));
+  await check('pinning the default model keeps its name but no longer follows settings', async () => {
+    const fixed = await pickerState();
+    return fixed.value === JSON.stringify(['deepseek', nextDefault.id]) && fixed.label === nextDefault.name && !fixed.description;
+  });
   await openSettings();
   for (const model of [models.find(model => model.id === activeDefault), nextDefault]) {
     await check('model removal control', () => clickedSettingsAction(model, '.desktop-settings-danger'));
@@ -90,6 +122,22 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
     const state = await pickerState();
     return state.disabled && state.value === '' && state.values.length === 1 && state.label.includes('未配置');
   });
+  assert.ok(await seen('[data-bot-configure-model]'));
+  assert.equal(await seen('[data-bot-new-session], [data-bot-recent], [data-composer-target-space], .assistant-sidebar [data-bot-space-add]'), false);
+  assert.ok(await seen('[data-bot-create-open]'));
+  await click('[data-thread-panel-toggle="tasks"]');
+  assert.ok(await seen('#assistant-thread-panel [data-bot-space-add]'));
+  await click('[data-bot-detail-tab="history"]');
+  const historyEntry = `[data-bot-detail-history-open="${conversation.conversation_id}"]`;
+  await click(historyEntry);
+  await check('history stays read only', () => seen('[data-thread-history-source] ~ .thread-history [data-thread-message-id="' + sourceId + '"]'));
+  assert.ok(await seen('#react-composer-form[hidden]'));
+  await click('[data-thread-history-close]');
+  await check('return to original draft and history control', () => run(
+    'document.querySelector("#react-composer-form:not([hidden]) [data-composer-input]")?.value === ' + JSON.stringify(draft)
+    + ' && document.activeElement === document.querySelector(' + JSON.stringify(historyEntry) + ')'));
+  await click('[data-thread-panel-close]');
+  assert.equal((await load('features/personal_bot.ts').listPersonalBotSessions(owner, assistant.agent_id)).length, 1);
 
   const library = load('features/contexts.ts').libraryRootAbsForUser(owner);
   const folder = 'PreviewAcceptance';
@@ -103,6 +151,14 @@ module.exports = async function checkDesktopRepairs({ window, entry, load, run, 
   await openBotModule(run, 'kb');
   const folderButton = 'button[data-kb-dir-path="' + folder + '"]';
   await check('real knowledge tree', () => seen(folderButton));
+  assert.equal(await seen('[data-kb-graph-review]'), false);
+  assert.equal(await run('document.querySelectorAll(".assistant-sidebar [aria-current=page]").length'), 1);
+  assert.ok(await seen('.bot-account-panel [data-chip-action="kb"][aria-current="page"]'));
+  await click('[data-bot-back-thread]');
+  await check('module back returns to the original draft', () => run('document.querySelector("[data-composer-input]")?.value === ' + JSON.stringify(draft)));
+  assert.equal(await run('document.querySelector("[data-composer-input]").value'), draft);
+  await openBotModule(run, 'kb');
+  await check('knowledge tree restored', () => seen(folderButton));
   const refresh = await run('document.querySelector("[data-kb-refresh]").getAttribute("aria-label")');
   assert.equal(refresh, '刷新知识库');
   await click('[data-kb-tab="notes"]');

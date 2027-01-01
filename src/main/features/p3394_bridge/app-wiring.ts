@@ -1,3 +1,4 @@
+import type { P3394ChannelListenerResult } from './channel-adapter';
 import { captureSessionAccountGuard } from '../../model/core-agent/session-store';
 /**
  * Desktop P3394 loopback transport. No listener, token creation, gateway
@@ -266,101 +267,7 @@ export async function startP3394AppBridge(createTransport: P3394AppTransportFact
     });
   }
 
-  // Default: messages enter the normal conversation flow and are visible in
-  // the UI. COGSEED_P3394_CONVERSATION=0 switches to the cogseed-task backend.
-  const adapter = conversation
-    ? new P3394ConversationRuntimeAdapter({
-        userId: () => { bridgeAccount(); return userId; },
-        assertCurrent: bridgeAccount,
-        recoverRequest: async (uid, request) => {
-          bridgeAccount();
-          const evidence = await recoverP3394ConversationRequest(uid, request);
-          bridgeAccount();
-          return evidence;
-        },
-        bus: groupChatBus,
-        // Peer display names come from the registry (Hermes, …); auto-registered
-        // senders fall back to their agent id.
-        displayNameFor: (agentId) => {
-          const resolved = bridge.registry.resolve(agentId);
-          return resolved.ok ? resolved.value.identity.display_name : undefined;
-        },
-        teamAgentIdForPeer: projectedTeamAgentId,
-        // §12 resource endpoint: pull p3394-object parts from the sender's
-        // registered endpoint (authenticated object fetch).
-        fetchObject: (senderAgentId, digest) => {
-          const peer = bridge.registry.resolve(senderAgentId);
-          if (peer.ok === false || !peer.value.endpoints || peer.value.endpoints.length === 0) {
-            return Promise.resolve(null);
-          }
-          return fetchP3394ObjectFromEndpoint(peer.value.endpoints[0], digest, token);
-        },
-      })
-    : new (await import('./cogseed-runtime-adapter')).P3394CogseedRuntimeAdapter({ userId: () => userId });
-
-  // 决策 2 两段式（第二段）：后台结果走独立通道落回发起会话——按 job_id
-  // 幂等（`appendProjectedAgentMessage` 的 turn_id 即 job_id），不触发额外模型
-  // 回合；会话已被删除时返回 null → 上层按「丢弃不重试」处理。
-  const deliverBackgroundResultToConversation = async (input: P3394BackgroundResultInput, authorize?:()=>Promise<()=>void>): Promise<'delivered' | 'discarded'> => {
-    // Bound jobs require the separately installed original-execution consumer.
-    // This compatibility projection/neutral settler can never authorize them.
-    if (input.job.hostBindingError || input.job.hostBinding && !authorize) throw new Error('p3394_owned_background_consumer_required');
-    const uid = userId;
-    if (!uid) return 'discarded';
-    const cid = input.job.conversation_id || stableCid(input.job.session_id);
-    const actorId = input.job.hostBinding?.actorId || projectedTeamAgentId(input.job.peer) || p3394PeerActorId(input.job.peer);
-    const headingKey = input.result.outcome === 'completed'
-      ? 'p3394.background.completed'
-      : input.result.outcome === 'timeout'
-        ? 'p3394.background.timeout'
-        : 'p3394.background.failed';
-    const heading = t(headingKey, { job_id: input.result.job_id });
-    const detail = input.result.summary
-      || input.result.error?.message
-      || (input.result.outcome === 'timeout' ? t('p3394.background.retry_hint') : '');
-    const text = [heading, detail, ...(input.result.artifacts ?? [])].filter(Boolean).join('\n');
-    const appended = await groupChatBus.appendProjectedAgentMessage({
-      uid,
-      cid,
-      ...(authorize?{authorize}:{}),
-      agentId: actorId,
-      // Deterministic idempotency key: a duplicate phase 2 must reuse the same
-      // projected message instead of creating a second bubble.
-      turnId: backgroundResultTurnId(input.result.job_id),
-      text,
-      ...(input.result.outcome !== 'completed' ? { failureKind: 'runtime' as const } : {}),
-    });
-    // Decision 1B/2: tell the backend the job finished so it can close the task
-    // (`background` → completed/failed). Delivery already happened; this must not
-    // fail the turn if the task is gone.
-    await settleBackgroundJob({
-      uid,
-      job_id: input.result.job_id,
-      outcome: input.result.outcome,
-      ...(input.result.summary ? { summary: input.result.summary } : {}),
-      ...(input.result.error?.message ? { errorMessage: input.result.error.message } : {}),
-    });
-    return appended ? 'delivered' : 'discarded';
-  };
-  const hub = new P3394OutboundHub({
-    captureAccountGuard:uid=>{bridgeAccount();const guard=captureSessionAccountGuard(uid);return()=>{bridgeAccount();guard();};},
-    // Service peers are visible to the host sender only; the hub requires a
-    // per-call signed serviceDelivery and refuses every legacy svc send.
-    listPeers: () => bridge.registry.list(),
-    userId: () => userId,
-    deliverBackgroundResult: deliverBackgroundResultToConversation,
-    deliverOwnedBackgroundResult:(uid,input)=>consumeP3394OwnedBackgroundResult(uid,input,deliverBackgroundResultToConversation,()=>{try{bridgeAccount();return activeHandle?.channel===channel;}catch{return false;}}),
-    revalidateDeliveredBackground:true,
-    retainBackgroundUncertainty:retainLocalBackgroundUncertainty,
-    // A turn may bind its P3394 session to the user-visible conversation
-    // (`bindSessionCid`); persist that binding with the job so phase 2 reaches
-    // the same conversation after a restart.
-    conversationIdFor: (sessionId) => (
-      adapter instanceof P3394ConversationRuntimeAdapter
-        ? adapter.conversationIdForSession(sessionId)
-        : stableCid(sessionId)
-    ),
-  });
+  const { hub, adapter } = await createBridgeHub(userId, { conversation, bridgeAccount, bridge, token, channel });
 
   const serviceReceiver = new P3394ServiceReceiver({ userId,assertCurrent:bridgeAccount,bus:groupChatBus,
     sendOnce:(peer,envelope,cancelFor,delegation,serviceDelivery) => hub.sendOnce(peer,envelope,cancelFor,delegation,serviceDelivery) });
@@ -437,7 +344,138 @@ export async function startP3394AppBridge(createTransport: P3394AppTransportFact
     admit: input => admitted ?? bridge.send(input), consume: consumePersonalBotDelegationEnvelope,
     assertCurrent: bridgeAccount,
   });
-  const unsubscribe = channel.subscribe(async (envelope, authentication) => {
+  const unsubscribe = subscribeBridgeChannel(userId, {
+    channel, bridgeAccount, bridge, manifestOf, serviceReceiver, hub, consumeOwnedDelegation, endpoint,
+    token, executor
+  });
+
+  const handle: P3394AppBridgeHandle = {
+    endpoint,
+    port,
+    token,
+    channel,
+    registry: bridge.registry,
+    ownerUserId:userId,
+    assertCurrentAccount:bridgeAccount,
+    // conversation 模式下出站会话绑定（对端回复回当前对话）。
+    ...(adapter instanceof P3394ConversationRuntimeAdapter
+      ? {
+          bindSessionCid: (sessionId: string, cid: string) => {
+            return (adapter as P3394ConversationRuntimeAdapter).bindSession(sessionId, cid);
+          },
+        }
+      : {}),
+    close: async () => {
+      unsubscribe();
+      serviceReceiver.close();
+      clearInterval(recoveryTimer);
+      await Promise.all([channel.close(), hub.close()]);
+    },
+  };
+  try {
+    bridgeAccount();
+    await connect();
+    bridgeAccount();
+  } catch (error) {
+    log.error('P3394 bridge transport start failed', { error: error instanceof Error ? error.message : String(error) });
+    await handle.close();
+    return null;
+  }
+  void serviceReceiver.recover().catch(() => { log.warn('Service receiver recovery deferred'); });
+  recoveryTimer = setInterval(recover, 30_000);
+  recoveryTimer.unref();
+  log.info('P3394 bridge transport ready', {
+    endpoint: handle.endpoint,
+    result_file: resultFile,
+  });
+  // §12 Transactional Outbox：启动重放上次运行未确认的出站信封
+  // （at-least-once；对端按 idempotency_key 幂等）。
+  try {
+    const outcome = await hub.replayOutbox();
+    if (outcome.replayed > 0 || outcome.failed > 0) {
+      log.info('P3394 outbox replay done', outcome);
+    }
+  } catch (error) {
+    log.warn('P3394 outbox replay failed', { error: error instanceof Error ? error.message : String(error) });
+  }
+  // 决策 2 · 第 4 步：扫未投递的后台作业——已完成的补发一次，未完成未超时
+  // 的重挂 watchdog，超时的补发 timeout。job_id 幂等，重复不会二次入站。
+  try {
+    const outcome = await hub.replayBackgroundJobs();
+    if (outcome.replayed || outcome.timedOut || outcome.delivered || outcome.isolated) {
+      log.info('P3394 background job replay done', outcome);
+    }
+  } catch (error) {
+    log.warn('P3394 background job replay failed', { error: error instanceof Error ? error.message : String(error) });
+  }
+  return { handle, hub };
+}
+
+async function authorizeServiceEnvelope(userId: string, {
+  service, bridgeAccount, envelope, senderRecord, registeredSender, bridge, manifestOf,
+  serviceReceiver, hub, consumeOwnedDelegation
+}: {
+  service: Extract<import('./channel-adapter').P3394ChannelAuthentication, { kind: 'service-bot' }>;
+  bridgeAccount: () => void;
+  envelope: P3394Envelope;
+  senderRecord: import('./registry').P3394PeerRecord;
+  registeredSender: ReturnType<P3394BridgeKernel['registry']['resolve']>;
+  bridge: P3394BridgeKernel;
+  manifestOf: (id: string) => P3394BridgeManifest;
+  serviceReceiver: P3394ServiceReceiver;
+  hub: P3394OutboundHub;
+  consumeOwnedDelegation: (envelope: P3394Envelope, admitted?: import("./channel-adapter").P3394ChannelListenerResult) => Promise<P3394ChannelListenerResult>;
+}): Promise<P3394ChannelListenerResult> {
+  const pin = await getServicePeerPin(userId, service.pin.id);
+  bridgeAccount();
+  if (!pin || pin.publicKey !== service.pin.publicKey || publicServiceAgentId(pin) !== envelope.sender.agent_id
+    || envelope.recipients.length !== 1 || envelope.recipients[0].agent_id !== publicServiceAgentId(service.target)
+    || senderRecord && (senderRecord.disabled || senderRecord.service_pin_id !== pin.id)) {
+    return { ok: false, error: { message: 'p3394_service_pin_changed' } };
+  }
+  // This registry row comes from the confirmed pin, never a remote hello.
+  if (!registeredSender.ok) {
+    const registered = bridge.registry.register({ identity: { agent_id: publicServiceAgentId(pin), display_name: pin.botId }, manifest: manifestOf(publicServiceAgentId(pin)),
+      endpoints: [pin.endpoint], expected_identity: pin.applicationId, locality: 'external', service_pin_id: pin.id, trust_policy: 'owner-pinned-service' });
+    if (!registered.ok) return registered;
+  }
+  // Authenticated requests and replies share kernel admission only. Native
+  // execution is a separate exact guest lane, never ConversationRuntime.
+  const recipientId = publicServiceAgentId(service.target);
+  const recipient = bridge.registry.list().find(peer => peer.identity.agent_id === recipientId);
+  if (recipient && (recipient.disabled || recipient.service_pin_id || recipient.trust_policy !== 'local-service-bot')) {
+    return { ok: false, error: { message: 'p3394_service_target_conflict' } };
+  }
+  if (!recipient) {
+    const registered = bridge.registry.register({ identity: { agent_id: recipientId, display_name: service.target.botId },
+      manifest: manifestOf(recipientId), locality: 'in_process', trust_policy: 'local-service-bot' });
+    if (!registered.ok) return registered;
+  }
+  return consumeAuthenticatedServiceIngress(envelope,service,{
+    admit:input => bridge.send(input),
+    receive:(input,principal) => serviceReceiver.receive(input,principal),
+    tryResolveReply:input => hub.tryResolveReply(input),
+    delegation:(input,admitted) => consumeOwnedDelegation(input,admitted),
+    assertCurrent:bridgeAccount,
+  });
+}
+
+function subscribeBridgeChannel(userId: string, {
+  channel, bridgeAccount, bridge, manifestOf, serviceReceiver, hub, consumeOwnedDelegation, endpoint,
+  token, executor
+}: {
+  channel: P3394AppIngressChannel;
+  bridgeAccount: () => void;
+  bridge: P3394BridgeKernel;
+  manifestOf: (id: string) => P3394BridgeManifest;
+  serviceReceiver: P3394ServiceReceiver;
+  hub: P3394OutboundHub;
+  consumeOwnedDelegation: (envelope: P3394Envelope, admitted?: import("./channel-adapter").P3394ChannelListenerResult) => Promise<P3394ChannelListenerResult>;
+  endpoint: string;
+  token: string;
+  executor: P3394BridgeExecutor;
+}) {
+  return channel.subscribe(async (envelope, authentication) => {
     bridgeAccount();
     // Only the existing local bearer lane may bootstrap hello identities.
     // It is not an account/BOT identity and cannot impersonate a pinned peer.
@@ -447,40 +485,10 @@ export async function startP3394AppBridge(createTransport: P3394AppTransportFact
     if (!service && (!['local-bearer', 'legacy-bearer'].includes(authentication?.kind ?? '') || senderRecord?.service_pin_id || isPublicServiceAgentId(envelope.sender.agent_id))) {
       return { ok: false, error: { message: 'p3394_service_identity_required' } };
     }
-    if (service) {
-      const pin = await getServicePeerPin(userId, service.pin.id);
-      bridgeAccount();
-      if (!pin || pin.publicKey !== service.pin.publicKey || publicServiceAgentId(pin) !== envelope.sender.agent_id
-        || envelope.recipients.length !== 1 || envelope.recipients[0].agent_id !== publicServiceAgentId(service.target)
-        || senderRecord && (senderRecord.disabled || senderRecord.service_pin_id !== pin.id)) {
-        return { ok: false, error: { message: 'p3394_service_pin_changed' } };
-      }
-      // This registry row comes from the confirmed pin, never a remote hello.
-      if (!registeredSender.ok) {
-        const registered = bridge.registry.register({ identity: { agent_id: publicServiceAgentId(pin), display_name: pin.botId }, manifest: manifestOf(publicServiceAgentId(pin)),
-          endpoints: [pin.endpoint], expected_identity: pin.applicationId, locality: 'external', service_pin_id: pin.id, trust_policy: 'owner-pinned-service' });
-        if (!registered.ok) return registered;
-      }
-      // Authenticated requests and replies share kernel admission only. Native
-      // execution is a separate exact guest lane, never ConversationRuntime.
-      const recipientId = publicServiceAgentId(service.target);
-      const recipient = bridge.registry.list().find(peer => peer.identity.agent_id === recipientId);
-      if (recipient && (recipient.disabled || recipient.service_pin_id || recipient.trust_policy !== 'local-service-bot')) {
-        return { ok: false, error: { message: 'p3394_service_target_conflict' } };
-      }
-      if (!recipient) {
-        const registered = bridge.registry.register({ identity: { agent_id: recipientId, display_name: service.target.botId },
-          manifest: manifestOf(recipientId), locality: 'in_process', trust_policy: 'local-service-bot' });
-        if (!registered.ok) return registered;
-      }
-      return consumeAuthenticatedServiceIngress(envelope,service,{
-        admit:input => bridge.send(input),
-        receive:(input,principal) => serviceReceiver.receive(input,principal),
-        tryResolveReply:input => hub.tryResolveReply(input),
-        delegation:(input,admitted) => consumeOwnedDelegation(input,admitted),
-        assertCurrent:bridgeAccount,
-      });
-    }
+    if (service) return await authorizeServiceEnvelope(userId, {
+      service, bridgeAccount, envelope, senderRecord, registeredSender, bridge, manifestOf,
+      serviceReceiver, hub, consumeOwnedDelegation
+    });
     if (envelope.reply_to) {
       const ownedDelegation = await consumeOwnedDelegation(envelope);
       bridgeAccount();
@@ -685,67 +693,111 @@ export async function startP3394AppBridge(createTransport: P3394AppTransportFact
     bridgeAccount();
     return result;
   });
+}
 
-  const handle: P3394AppBridgeHandle = {
-    endpoint,
-    port,
-    token,
-    channel,
-    registry: bridge.registry,
-    ownerUserId:userId,
-    assertCurrentAccount:bridgeAccount,
-    // conversation 模式下出站会话绑定（对端回复回当前对话）。
-    ...(adapter instanceof P3394ConversationRuntimeAdapter
-      ? {
-          bindSessionCid: (sessionId: string, cid: string) => {
-            return (adapter as P3394ConversationRuntimeAdapter).bindSession(sessionId, cid);
-          },
-        }
-      : {}),
-    close: async () => {
-      unsubscribe();
-      serviceReceiver.close();
-      clearInterval(recoveryTimer);
-      await Promise.all([channel.close(), hub.close()]);
-    },
+async function createBridgeHub(userId: string, { conversation, bridgeAccount, bridge, token, channel }: {
+  conversation: boolean;
+  bridgeAccount: () => void;
+  bridge: P3394BridgeKernel;
+  token: string;
+  channel: P3394AppIngressChannel;
+}) {
+  // Default: messages enter the normal conversation flow and are visible in
+  // the UI. COGSEED_P3394_CONVERSATION=0 switches to the cogseed-task backend.
+  const adapter = conversation
+    ? new P3394ConversationRuntimeAdapter({
+        userId: () => { bridgeAccount(); return userId; },
+        assertCurrent: bridgeAccount,
+        recoverRequest: async (uid, request) => {
+          bridgeAccount();
+          const evidence = await recoverP3394ConversationRequest(uid, request);
+          bridgeAccount();
+          return evidence;
+        },
+        bus: groupChatBus,
+        // Peer display names come from the registry (Hermes, …); auto-registered
+        // senders fall back to their agent id.
+        displayNameFor: (agentId) => {
+          const resolved = bridge.registry.resolve(agentId);
+          return resolved.ok ? resolved.value.identity.display_name : undefined;
+        },
+        teamAgentIdForPeer: projectedTeamAgentId,
+        // §12 resource endpoint: pull p3394-object parts from the sender's
+        // registered endpoint (authenticated object fetch).
+        fetchObject: (senderAgentId, digest) => {
+          const peer = bridge.registry.resolve(senderAgentId);
+          if (peer.ok === false || !peer.value.endpoints || peer.value.endpoints.length === 0) {
+            return Promise.resolve(null);
+          }
+          return fetchP3394ObjectFromEndpoint(peer.value.endpoints[0], digest, token);
+        },
+      })
+    : new (await import('./cogseed-runtime-adapter')).P3394CogseedRuntimeAdapter({ userId: () => userId });
+
+  // 决策 2 两段式（第二段）：后台结果走独立通道落回发起会话——按 job_id
+  // 幂等（`appendProjectedAgentMessage` 的 turn_id 即 job_id），不触发额外模型
+  // 回合；会话已被删除时返回 null → 上层按「丢弃不重试」处理。
+  const deliverBackgroundResultToConversation = async (input: P3394BackgroundResultInput, authorize?:()=>Promise<()=>void>): Promise<'delivered' | 'discarded'> => {
+    // Bound jobs require the separately installed original-execution consumer.
+    // This compatibility projection/neutral settler can never authorize them.
+    if (input.job.hostBindingError || input.job.hostBinding && !authorize) throw new Error('p3394_owned_background_consumer_required');
+    const uid = userId;
+    if (!uid) return 'discarded';
+    const cid = input.job.conversation_id || stableCid(input.job.session_id);
+    const actorId = input.job.hostBinding?.actorId || projectedTeamAgentId(input.job.peer) || p3394PeerActorId(input.job.peer);
+    const headingKey = input.result.outcome === 'completed'
+      ? 'p3394.background.completed'
+      : input.result.outcome === 'timeout'
+        ? 'p3394.background.timeout'
+        : 'p3394.background.failed';
+    const heading = t(headingKey, { job_id: input.result.job_id });
+    const detail = input.result.summary
+      || input.result.error?.message
+      || (input.result.outcome === 'timeout' ? t('p3394.background.retry_hint') : '');
+    const text = [heading, detail, ...(input.result.artifacts ?? [])].filter(Boolean).join('\n');
+    const appended = await groupChatBus.appendProjectedAgentMessage({
+      uid,
+      cid,
+      ...(authorize?{authorize}:{}),
+      agentId: actorId,
+      // Deterministic idempotency key: a duplicate phase 2 must reuse the same
+      // projected message instead of creating a second bubble.
+      turnId: backgroundResultTurnId(input.result.job_id),
+      text,
+      ...(input.result.outcome !== 'completed' ? { failureKind: 'runtime' as const } : {}),
+    });
+    // Decision 1B/2: tell the backend the job finished so it can close the task
+    // (`background` → completed/failed). Delivery already happened; this must not
+    // fail the turn if the task is gone.
+    await settleBackgroundJob({
+      uid,
+      job_id: input.result.job_id,
+      outcome: input.result.outcome,
+      ...(input.result.summary ? { summary: input.result.summary } : {}),
+      ...(input.result.error?.message ? { errorMessage: input.result.error.message } : {}),
+    });
+    return appended ? 'delivered' : 'discarded';
   };
-  try {
-    bridgeAccount();
-    await connect();
-    bridgeAccount();
-  } catch (error) {
-    log.error('P3394 bridge transport start failed', { error: error instanceof Error ? error.message : String(error) });
-    await handle.close();
-    return null;
-  }
-  void serviceReceiver.recover().catch(() => { log.warn('Service receiver recovery deferred'); });
-  recoveryTimer = setInterval(recover, 30_000);
-  recoveryTimer.unref();
-  log.info('P3394 bridge transport ready', {
-    endpoint: handle.endpoint,
-    result_file: resultFile,
+  const hub = new P3394OutboundHub({
+    captureAccountGuard:uid=>{bridgeAccount();const guard=captureSessionAccountGuard(uid);return()=>{bridgeAccount();guard();};},
+    // Service peers are visible to the host sender only; the hub requires a
+    // per-call signed serviceDelivery and refuses every legacy svc send.
+    listPeers: () => bridge.registry.list(),
+    userId: () => userId,
+    deliverBackgroundResult: deliverBackgroundResultToConversation,
+    deliverOwnedBackgroundResult:(uid,input)=>consumeP3394OwnedBackgroundResult(uid,input,deliverBackgroundResultToConversation,()=>{try{bridgeAccount();return activeHandle?.channel===channel;}catch{return false;}}),
+    revalidateDeliveredBackground:true,
+    retainBackgroundUncertainty:retainLocalBackgroundUncertainty,
+    // A turn may bind its P3394 session to the user-visible conversation
+    // (`bindSessionCid`); persist that binding with the job so phase 2 reaches
+    // the same conversation after a restart.
+    conversationIdFor: (sessionId) => (
+      adapter instanceof P3394ConversationRuntimeAdapter
+        ? adapter.conversationIdForSession(sessionId)
+        : stableCid(sessionId)
+    ),
   });
-  // §12 Transactional Outbox：启动重放上次运行未确认的出站信封
-  // （at-least-once；对端按 idempotency_key 幂等）。
-  try {
-    const outcome = await hub.replayOutbox();
-    if (outcome.replayed > 0 || outcome.failed > 0) {
-      log.info('P3394 outbox replay done', outcome);
-    }
-  } catch (error) {
-    log.warn('P3394 outbox replay failed', { error: error instanceof Error ? error.message : String(error) });
-  }
-  // 决策 2 · 第 4 步：扫未投递的后台作业——已完成的补发一次，未完成未超时
-  // 的重挂 watchdog，超时的补发 timeout。job_id 幂等，重复不会二次入站。
-  try {
-    const outcome = await hub.replayBackgroundJobs();
-    if (outcome.replayed || outcome.timedOut || outcome.delivered || outcome.isolated) {
-      log.info('P3394 background job replay done', outcome);
-    }
-  } catch (error) {
-    log.warn('P3394 background job replay failed', { error: error instanceof Error ? error.message : String(error) });
-  }
-  return { handle, hub };
+  return { hub, adapter };
 }
 
 /** Restore the managed CLI gateways against the connected legacy endpoint before publishing it. */
@@ -794,6 +846,14 @@ const requestedGateways = new Set<{ cli: string; epoch: number }>();
 
 function managementRegistry(): P3394PeerRegistry {
   return activeHandle?.registry ?? new P3394PeerRegistry({ filePath: p3394StateFile('p3394-peers.json') });
+}
+
+/** Drop live endpoint/heartbeat fields for a gateway that was explicitly
+ * stopped. The peer stays in the management list (disabled state, identity
+ * and history preserved) but no longer reports online during the heartbeat
+ * grace window. */
+export function retireManagedPeerEndpoints(ids: readonly string[]): void {
+  managementRegistry().retireManagedEndpoints(ids);
 }
 
 function watchAccount(): void {
@@ -850,8 +910,14 @@ function reconcileBridge(requestedCli?: string): Promise<P3394AppBridgeHandle | 
       .map(peer => peer.identity.agent_id));
     const blockedClis = new Set(disabledPeers);
     let enabled = false;
-    for (const { agent, enable_state } of rows) {
+    for (const { agent, enable_state, raw_disabled_reason } of rows) {
       if (agent.runtime?.kind !== 'p3394-gateway') continue;
+      // 版本迁移（1.5.0→2.1.0）把旧 CLI agent 做了 tombstone
+      // （disabled_reason='cli-runtime-retired'），本意只是让旧 agent 不再被调度
+      // （见 gateway-dispatch-gate.ts），不是用户停用这条 CLI。若把它算进
+      // blockedClis，新版「外接智能体」页点「接入」会被永久挡死
+      // （p3394_bridge_unavailable）。
+      if (raw_disabled_reason === 'cli-runtime-retired') continue;
       if (enable_state === 'known' && agent.enabled && agent.interaction_mode !== 'management_only'
           && !disabledPeers.has(agent.runtime.cli)) enabled = true;
       else blockedClis.add(agent.runtime.cli);
@@ -1397,7 +1463,19 @@ async function captureLegacyFlatBackgroundDelivery(uid:string,input:Pick<P3394Ba
     if(isDeepStrictEqual(current,rootInput))return;
     if(!pending&&!cancelOnly&&rootInput.status==='running'&&current.status==='completed'
       &&typeof current.updatedAt==='string'&&Number.isFinite(Date.parse(current.updatedAt))
-      &&isDeepStrictEqual(current,{...rootInput,status:'completed',updatedAt:current.updatedAt})){
+      // Older roots only wrote updatedAt. Current convergence stamps both
+      // fields in one write. No independent terminal timestamp is admissible.
+      &&rootInput.terminalAt===undefined
+      &&isDeepStrictEqual(current,{
+        ...rootInput,status:'completed',updatedAt:current.updatedAt,
+        ...(current.terminalAt===undefined?{}:{terminalAt:current.updatedAt}),
+        // Root terminal publication may bind the exact durable reply that was
+        // already observed on the child task. Admit only that one additional
+        // field. Any other root mutation remains a fence failure.
+        ...(rootInput.groupChatMessageId===undefined&&task!.groupChatMessageId
+          &&current.groupChatMessageId===task!.groupChatMessageId
+          ?{groupChatMessageId:task!.groupChatMessageId}:{}),
+      })){
       rootInput=current;
       return;
     }

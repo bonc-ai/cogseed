@@ -96,11 +96,8 @@ export async function startOrdinaryInstance(
   const runId = input.runId || executionRunIdForRequest(input.requestId);
   let kstarOrigin: KstarExecutionOrigin | undefined;
   if (input.kstarOrigin && input.runtimeSessionId) {
-    const { readCogSeedTask } = await import('../cogseed_backend/task-store');
-    const { validateHostExecutionOrigin } = await import('./host-execution-origin');
-    const host = await readCogSeedTask(userId, input.taskId).catch(() => null);
-    if (host && host.requestId === input.requestId && host.runtimeSessionId === input.runtimeSessionId
-      && await validateHostExecutionOrigin(userId, host, input.kstarOrigin)) {
+    const { validateKstarExecutionOrigin } = await import('./execution-contract');
+    if (validateKstarExecutionOrigin(input.kstarOrigin)) {
       kstarOrigin = Object.freeze({ ...input.kstarOrigin });
     }
   }

@@ -42,7 +42,7 @@ const capabilityDirectory = (connected) => ({
   connections: [],
   next_action: connected ? 'none' : 'connect',
 });
-const invoked = { confirms: 0, reads: 0, signIns: 0 };
+const invoked = { reads: 0, signIns: 0 };
 let window;
 let eduConnected = false;
 const packageEvent = () => window.webContents.send('packages:eduseed-bot-changed', {});
@@ -134,7 +134,6 @@ ipcMain.handle('cogseed.invoke', async (event, { channel, payload = {} }) => {
   if (!handler) return { ok: false, error: 'unsupported fixture channel' };
   try {
     const result = await handler(payload, { userId: uid });
-    if (channel === 'eduseed.bot.confirm') invoked.confirms++;
     if (channel === 'eduseed.bot.read') invoked.reads++;
     if (channel === 'eduseed.bot.create' || channel === 'eduseed.bot.delete') packageEvent();
     return { ok: true, ...result };
@@ -165,13 +164,22 @@ app.whenReady().then(async () => {
   } });
   const run = code => window.webContents.executeJavaScript(code, true);
   const node = selector => `document.querySelector(${JSON.stringify(selector)})`;
-  const click = selector => run(`${node(selector)}.click()`);
+  const click = async selector => {
+    await check(`control ready: ${selector}`, () => run(`Boolean(${node(selector)} && !${node(selector)}.disabled)`));
+    await run(`${node(selector)}.click()`);
+  };
   const check = async (label, predicate) => {
     for (let attempt = 0; attempt < 240; attempt++) {
       if (await predicate()) return;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
-    throw new Error(label);
+    const state = await run(`JSON.stringify({
+      tabs: document.querySelector('[data-bot-connections-tab][aria-selected=true]')?.dataset.botConnectionsTab,
+      error: document.querySelector('[role=alert]')?.textContent?.slice(0,120),
+      plugin: !!document.querySelector('[data-edu-card]'),
+      install: !!document.querySelector('[data-eduseed-install]')
+    })`);
+    throw new Error(`${label} ${state}`);
   };
 
   await window.loadFile(rendererEntry);
@@ -207,7 +215,15 @@ app.whenReady().then(async () => {
   await check('EduSeed is available to install in the plugin page', () => run(`Boolean(${node('[data-eduseed-install]')})`));
   await installFixture();
   await openBotModule(run, 'workspace');
+  await check('workspace replaced the plugin directory', () => run(`!${node('[data-edu-card]')}`));
   await openPlugin();
+  await check('EduSeed shows the built-in platform without manual key UI', () => run(`
+    !${node('[data-plugin-config-key]')}
+      && !${node('[data-plugin-config-server]')}
+      && !${node('[data-plugin-legacy-clear]')}
+      && !/旧版密钥|旧版手工|API Key|迁移到联合授权/.test(document.body.textContent)
+      && document.body.textContent.includes('https://eduseed-bot-fixture.invalid/edu')
+  `));
   const denied = await run("window.cogseed.invoke('eduseed.bot.read', { botId: 'missing', action: { action: 'list-challenges' } })");
   if (denied.code !== 'E_EDUSEED_AUTH_REQUIRED') throw new Error('connected course data without OAuth');
   await click('[data-eduseed-hub-sign-in]');
@@ -272,6 +288,13 @@ app.whenReady().then(async () => {
   await check('challenge detail opened', () => run(`Boolean(${node('[data-eduseed-list="challenge"]')})`));
   await click('[data-eduseed-back]');
   await check('challenge board restored from detail', () => run(`Boolean(${node('[data-eduseed-board="challenges"]')}) && Boolean(${node('[data-eduseed-result]')}?.textContent.includes('合成挑战'))`));
+  const readsBeforeRefresh = invoked.reads;
+  await click('[data-eduseed-refresh]');
+  await check('refresh re-reads the active board', () => run(`
+    ${node('[data-eduseed-refresh]')}?.disabled === false
+      && ${node('[data-eduseed-result]')}?.textContent.includes('合成挑战')
+  `));
+  if (invoked.reads <= readsBeforeRefresh) throw new Error('refresh did not re-read the course board');
   const bypass = await load('features/plugin_ui.ts').dispatchPluginUiInvoke(uid, packageName, 'runtime', {
     skill: 'eduseed-student-submit', command: 'list-challenges',
   });
@@ -293,6 +316,12 @@ app.whenReady().then(async () => {
   `));
   await click('[data-eduseed-workbench]');
   await check('workbench opens with its unbound state', () => run(`Boolean(${node('[data-eduseed-bot] [data-eduseed-state]')})`));
+  await check('education workbench keeps the current assistant and the shared sidebar', () => run(`
+    ${node(shelf)}?.getAttribute('aria-current') === 'page' && !!${node('[data-bot-sidebar-collapse]')}
+    && getComputedStyle(${node('main.workspace')}).borderRadius === '0px'`));
+  await click('[data-bot-sidebar-collapse]');
+  await check('education workbench collapses the directory', () => run(`!!${node('[data-bot-sidebar-expand]')}`));
+  await click('[data-bot-sidebar-expand]');
   await openPlugin();
   if (load('features/eduseed_bot.ts').readEduSeedBot(uid).bot.state !== 'unbound') throw new Error('authorization did not disconnect');
   if (!attachAuthorization().ok) throw new Error('fixture OAuth reconnect failed');

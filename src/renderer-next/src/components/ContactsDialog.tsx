@@ -1,8 +1,11 @@
 import { useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { SharedButton } from './SharedFormControls';
 
-export function ContactsDialog({ title, description, children, footer, onClose, initialFocus, alert = false }: {
+export function ContactsDialog({ title, description, children, footer, onClose, initialFocus, alert = false, closeLabel, busy }: {
   title: string;
+  closeLabel?: string;
+  busy?: boolean;
   description?: string;
   children: ReactNode;
   footer: ReactNode;
@@ -32,6 +35,8 @@ export function ContactsDialog({ title, description, children, footer, onClose, 
       data-contacts-dialog data-contacts-dialog-kind={alert ? 'alert' : 'form'}
       onCancel={event => { event.preventDefault(); onClose(); }}>
       <header className="contacts-dialog-head">
+        {closeLabel && <SharedButton label={closeLabel} iconOnly icon="x" role="ghost" disabled={busy}
+          attrs={{ 'data-dialog-close': '' }} onClick={onClose} />}
         <h2 id={titleId}>{title}</h2>
         {description && <p id={descriptionId}>{description}</p>}
       </header>

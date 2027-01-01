@@ -40,7 +40,7 @@ app.whenReady().then(async () => {
   load('features/users.ts').activateUser(uid);
   const { createCogSeedRuntimeController } = load('features/cogseed_backend/runtime-controller.ts');
   const { createCogSeedTask, readCogSeedTask } = load('features/cogseed_backend/task-store.ts');
-  const { readRuntimeResultContent } = load('features/recall/runtime-result-content.ts');
+  const { readRuntimeResultContent } = load('features/cognition/runtime-result-content.ts');
   const { createNativeRuntimeSession } = load('features/cogseed_runtime/kernel/session-store.ts');
   async function runOriginalController(label, prompt, { seedNativeSession = false } = {}) {
     const controller = createCogSeedRuntimeController();

@@ -11,13 +11,6 @@
   <link rel="stylesheet" href="./tokens.css" />
   <link rel="stylesheet" href="./style.css" />
   <link rel="stylesheet" href="./workspace.css" />
-  <link rel="stylesheet" href="./recall-local.css" />
-  <link rel="stylesheet" href="./cognition-assets.css" />
-  <link rel="stylesheet" href="./modules/cognition-assets/settings.css" />
-  <link rel="stylesheet" href="./modules/cognition-activity.css" />
-  <link rel="stylesheet" href="./modules/cognition-assets/library.css" />
-  <link rel="stylesheet" href="./modules/cognition-assets/prototype.css" />
-  <link rel="stylesheet" href="./modules/cognition-assets/details.css" />
   <link rel="stylesheet" href="./ui-components.css" />
   <link rel="stylesheet" href="./shell-navigation.css" />
   <link rel="stylesheet" href="./plugins.css" />
@@ -41,7 +34,6 @@
     <nav class="app-rail" id="app-rail" data-i18n-aria-label="rail.label" aria-label="主导航">
       <div class="app-rail-titlebar" aria-hidden="true"></div>
       <div class="app-rail-items" id="app-rail-items"></div>
-      <div class="assistant-shell-shortcuts" id="assistant-shell-shortcuts"></div>
       <div class="app-rail-footer">
         <!-- 用户状态 + 设置入口：account-chip.js 渲染。初始 hidden，拿到
              status DTO 后按登录状态显示；status 拿不到则降级为「设置」形态
@@ -56,15 +48,9 @@
            their no-drag rectangles follow the band in DOM order (Electron
            applies app-region rectangles in document order). -->
       <div class="sidebar-titlebar">
-        <div class="bot-shell-brand" id="bot-shell-brand" hidden>
-          <span class="bot-shell-brand-name">CogSeed</span>
-          <span class="bot-shell-brand-pill" data-i18n="personal_bot.shell_brand_pill">BOT 主会话</span>
-        </div>
         <div class="app-shell-tools sidebar-tools" id="app-shell-tools"></div>
       </div>
       <div class="sidebar-module" data-sidebar-for="task">
-        <div class="assistant-shell-context" id="assistant-shell-context"></div>
-        <div id="assistant-shell-task-content">
         <div class="sidebar-actions" id="new-chat-action">
         </div>
         <div class="sidebar-actions" id="personal-bot-nav"></div>
@@ -72,7 +58,6 @@
           <div id="personal-bot-search-root"></div>
           <ul class="personal-bot-directory-list" id="personal-bot-shelf-list"></ul>
         </div>
-        <div class="personal-bot-thread-sidebar" id="personal-bot-thread-sidebar" hidden></div>
         <div class="sidebar-conversation-nav">
           <div class="sidebar-section sidebar-conversations-section">
             <div class="conversation-list" id="conversation-list">
@@ -80,10 +65,6 @@
             </div>
           </div>
         </div>
-        </div>
-        <div class="assistant-shell-automation" id="assistant-shell-automation" hidden></div>
-        <div class="bot-shell-footer" id="bot-shell-footer"></div>
-        <div class="sidebar-account-slot" id="sidebar-account-slot"></div>
       </div>
       <div class="sidebar-module" data-sidebar-for="kb" id="sidebar-kb-nav" hidden></div>
       <div class="sidebar-module" data-sidebar-for="recall" id="sidebar-recall-nav" hidden></div>
@@ -97,7 +78,6 @@
           <button type="button" class="connections-tab sidebar-nav-item" role="tab" aria-selected="false" tabindex="-1" data-connections-tab="touchpoints" data-i18n="connections.tab.touchpoints">IM</button>
         </div>
       </div>
-      <div class="sidebar-module" data-sidebar-for="run-center" id="sidebar-run-center-nav" hidden></div>
       <div class="sidebar-module" data-sidebar-for="settings" hidden>
         <nav class="settings-tabs sidebar-nav" aria-label="设置" data-i18n-aria-label="settings.title">
           <button type="button" class="settings-back-btn" id="settings-back-btn">
@@ -163,32 +143,11 @@
             </div>
           </div>
         </header>
-        <div id="personal-bot-thread-header" hidden></div>
         <div class="new-chat-center">
           <div class="new-chat-header">
             <h2 class="new-chat-greeting" id="new-chat-greeting"></h2>
           </div>
           <div class="personal-bot-start-choices" id="personal-bot-choices"></div>
-          <section id="personal-bot-thread" hidden>
-            <div id="personal-bot-thread-filters"></div>
-            <div id="personal-bot-thread-scroll" tabindex="0" data-i18n-aria-label="personal_bot.thread_history_filter">
-              <div id="personal-bot-thread-pager"></div>
-              <div id="personal-bot-thread-status" aria-live="polite"></div>
-              <div id="personal-bot-thread-log"></div>
-            </div>
-          </section>
-          <template id="personal-bot-thread-template">
-            <article class="chat-message personal-bot-thread-message">
-              <header class="personal-bot-thread-origin">
-                <span data-thread-actor></span>
-                <span data-thread-stamp></span>
-                <time></time>
-              </header>
-              <div class="chat-bubble"><div class="markdown-body"></div></div>
-              <div data-thread-actions></div>
-            </article>
-          </template>
-          <div id="personal-bot-thread-composer-status" aria-live="polite"></div>
           <div class="new-chat-input-wrapper">
             <div class="new-chat-input-area">
               <!-- 松鼠趴卧（与会话对话框同款）：绝对定位压在输入框上沿，
@@ -315,12 +274,6 @@
               </div>
               <div class="chat-header-actions ui-page-header__actions">
                 <div class="personal-bot-focus-actions" id="personal-bot-focus-actions" hidden></div>
-                <button type="button" class="chat-header-details-btn" id="run-center-return-btn"
-                        data-i18n-title="run_center.return_to_center"
-                        data-i18n-aria-label="run_center.return_to_center"
-                        title="返回运行与协作" aria-label="返回运行与协作" hidden>
-                  <span data-ui-icon="chevron-left" data-ui-icon-class="chat-header-details-icon"></span>
-                </button>
                 <button type="button" class="chat-header-details-btn" id="chat-agent-status-btn"
                         data-i18n-title="chat.agent_status.toggle_title"
                         data-i18n-aria-label="chat.agent_status.toggle_title"
@@ -350,7 +303,6 @@
             <div id="chat-history" class="chat-history">
               <div class="empty" data-chat-empty data-i18n="chat.empty">No messages yet...</div>
             </div>
-            <div id="personal-bot-origin-continuation" aria-live="polite" hidden></div>
             <div class="chat-input-wrapper">
               <!-- 请示条留在输入区（和这次会话绑定）；跨方消息卡是页面级浮层，
                    挂在 body 上，见文件末尾。 -->
@@ -1012,11 +964,6 @@
         </div>
       </section>
 
-      <!-- Run Center: private Task/Event projections only, loaded on demand. -->
-      <section class="panel" id="panel-run-center">
-        <div id="run-center-root"></div>
-      </section>
-
       <!-- Workspace Center (空间中心：任务/产物/资产三 tab，由 workspace.js 渲染) -->
       <section class="panel ui-resource-page" id="panel-workspace">
         <div class="ws-view" id="ws-view"></div>
@@ -1525,7 +1472,7 @@
            p3394-gateway — one protocol for ANY external agent (Hermes,
            Claude Code, Codex, OpenClaw, WorkBuddy, user-built agents). -->
       <div class="skill-modal-panel" data-agent-panel="external">
-        <!-- 2026-10-20 改版：本机识别到的智能体做成卡片选择（agent-ext-pick，由 local-agents.js 渲染），
+        <!-- 2026-10-20 改版：本机识别到的智能体做成卡片选择（agent-ext-pick，旧 classic 选择器已退役），
              选中后才出现自动填好的名称 / 简介和（Claude Code、Codex 的）模型供应商。 -->
         <div class="form-row">
           <div class="agent-ext-pick-head">
@@ -1894,114 +1841,19 @@
     Adding new code: put it in the module whose section it belongs to, or add a
     new file and insert it here in the right position.
   -->
-  <script src="./modules/logger.js"></script>
-  <script src="./modules/state.js"></script>
-  <script src="./modules/dialogs.js"></script>
-  <script src="./modules/ipc-shim.js"></script>
-  <script src="./modules/lazy-features.js"></script>
-  <script src="./modules/i18n.js"></script>
-  <script src="./modules/chat-use.js"></script>
-  <script src="./modules/user-error.js"></script>
-  <script src="./modules/model-guard.js"></script>
-  <script src="./modules/interactive-tour.js"></script>
-  <script src="./modules/continue-work.js"></script>
-  <script src="./modules/boot.js"></script>
-  <script src="./modules/avatar.js"></script>
-  <script src="./modules/avatar-picker.js"></script>
-  <script src="./modules/chat-input-form.js"></script>
-  <script src="./modules/chat-lightbox.js"></script>
-  <script src="./modules/icons.js"></script>
-  <script src="./modules/ui-button.js"></script>
-  <script src="./modules/ui-user-menu.js"></script>
-  <script src="./modules/ui-sidebar-tools.js"></script>
-  <script src="./modules/ui-app-rail.js"></script>
-  <script src="./modules/app-shell.js"></script>
-  <script src="./modules/ui-segmented-control.js"></script>
-  <script src="./modules/ui-tabs.js"></script>
-  <script src="./modules/ui-status.js"></script>
-  <script src="./modules/ui-card.js"></script>
-  <script src="./modules/ui-structure.js"></script>
-  <script src="./modules/ui-form.js"></script>
-  <script src="./modules/composer-draft-state.js"></script>
-  <script src="./modules/ui-empty.js"></script>
-  <script src="./modules/ui-page-header.js"></script>
-  <script src="./modules/ui-modal.js"></script>
-  <script src="./modules/ui-drawer.js"></script>
-  <script src="./modules/composer-popovers.js"></script>
-  <script src="./modules/file-operation-policy.js"></script>
-  <script src="./modules/chat-file-viewer.js"></script>
-  <script src="./modules/md-view-edit.js"></script>
-  <script src="./modules/text-view-edit.js"></script>
-  <script src="./modules/context-menu.js"></script>
-  <script src="./modules/chat-side-host.js"></script>
-  <script src="./modules/chat-aside.js"></script>
-  <script src="./modules/chat-side-browser.js"></script>
-  <script src="./modules/strip-structural-blocks.js"></script>
-  <script src="./modules/chat-path-links.js"></script>
-  <script src="./modules/name-limit.js"></script>
-  <script src="./modules/conv-bucket.js"></script>
-  <script src="./modules/recall-projection-card.js"></script>
-  <!-- 外接 CLI 执行控制（能力表/模型扫描客户端/窗口解析）。须在
-       conversation-metrics.js 与 model-chip.js 之前加载（两者消费
-       window.cliExecControl）。 -->
-  <script src="./modules/cli-exec-control.js"></script>
   <!-- 纯函数模块：window.conversationMetrics（消息/会话 token 用量格式化）。
        必须在 conversation.js 之前加载（其消费方是 _mountMsgMeta）。 -->
-  <script src="./modules/conversation-metrics.js"></script>
   <!-- 多 Agent 选择：会话成员 / 正文点名标记 / 按来源模型配置。加载在
        conversation.js 与 agents.js 之前——两者在初始化时直接读 window.composerMembers。 -->
-  <script src="./modules/contacts.js"></script>
-  <script src="./modules/a2a-message-marks.js"></script>
-  <script src="./modules/relay-inbox.js"></script>
-  <script src="./modules/consultation-card.js"></script>
-  <script src="./modules/a2a-compose-guards.js"></script>
-  <script src="./modules/composer-members.js"></script>
-  <script src="./modules/member-work-state.js"></script>
-  <script src="./modules/conversation.js"></script>
-  <script src="./modules/kb-glossary-manager.js"></script>
-  <script src="./modules/kb-transcript-correct.js"></script>
-  <script src="./modules/kb-meeting-refs.js"></script>
-  <script src="./modules/anchored-source-view.js"></script>
-  <script src="./modules/chat-citation.js"></script>
-  <script src="./modules/artifact-security.js"></script>
-  <script src="./modules/chat-artifact.js"></script>
-  <script src="./modules/conversation-info.js"></script>
-  <script src="./modules/run-center-model.js"></script>
-  <script src="./modules/run-center-global.js"></script>
-  <script src="./modules/queue-draft.js"></script>
-  <script src="./modules/connectors.js"></script>
-  <script src="./modules/connections.js"></script>
-  <script src="./modules/interactive-cli.js"></script>
-  <script src="./modules/chat-stream.js"></script>
-  <script src="./modules/search.js"></script>
-  <script src="./modules/user-workspace.js"></script>
-  <script src="./modules/model-chip.js"></script>
-  <script src="./modules/stt-input.js"></script>
-  <script src="./modules/local-agents.js"></script>
   <!-- DOMPurify must load before utils.js so inline connector SVGs are sanitized, not disabled. -->
   <script src="./vendor/dompurify/purify.min.js"></script>
-  <script src="./modules/name-sort.js"></script>
   <script src="../shared/hub-content-status.js"></script>
-  <script src="./modules/personal-bot-navigation.js"></script>
-  <script src="./modules/personal-bot.js"></script>
-  <script src="./modules/personal-bot-thread.js"></script>
-  <script src="./modules/personal-bot-directory.js"></script>
-  <script src="./modules/assistant-management.js"></script>
-  <script src="./modules/assistant-shell.js"></script>
-  <script src="./modules/agents.js"></script>
   <!-- Dashboard 卡片渲染器先于 utils.js 加载：utils 桥接 window.DashboardRenderer。 -->
-  <script src="./modules/dashboard.js"></script>
-  <script src="./modules/utils.js"></script>
-  <script src="./modules/validation-report-view.js"></script>
-  <script src="./modules/oss.js"></script>
-  <script src="./modules/settings_tabs.js"></script>
   <!-- In-app update reminders: banner + Settings › 通用 › 更新 group. Resident
        (like account-chip.js) so the banner can surface on any view; it only
        consumes `updates:*` push events and `updates.*` IPC channels. -->
-  <script src="./modules/updater.js"></script>
   <!-- 左下角共享 UserMenu。account-chip.js 只负责真实账号状态与动作，
        结构由 ui-user-menu.js 统一渲染，不新增 IPC 通道。 -->
-  <script src="./modules/account-chip.js"></script>
 
   <!--
     MathJax v3.2.2 — TeX → CommonHTML.
@@ -2039,9 +1891,5 @@
       },
     };
   </script>
-  <script src="./modules/math.js"></script>
-  <script src="./modules/sidebar-resize.js"></script>
-  <!-- A2A 跨方消息提示卡：页面级浮层（右上角），任何视图/会话下都在。 -->
-  <div id="a2a-relay-strip" class="a2a-inbox-host" hidden></div>
 </body>
 </html>

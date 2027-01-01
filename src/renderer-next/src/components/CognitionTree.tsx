@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { listOntologyMd, type OntologyMdSummary } from '../api/cognitionOntology';
 import {
-  buildGrowthQueue,
   isSkillEvolutionPending,
-  readCognitionGrowthCandidates,
   readCognitionInbox,
   readCognitionSkills,
   readNightlyStatus,
   readSkillEvolutionProposals,
 } from '../api/cognitionWorkspace';
-import { listKstarEpisodes } from '../api/kstar';
+import { listBotKstarEnvelopes, listPendingBotKstarEnvelopes } from '../api/kstar';
 import type { useI18n } from '../i18n';
 import { Icon } from './Icon';
 import './cognition-tree.css';
@@ -173,7 +171,6 @@ function renderBotanicalLeaf(leaf: LeafSpec, idx: number) {
   return (
     <g
       key={idx}
-      className="ca-svg-leaf"
       transform={`translate(${leaf.x} ${leaf.y}) rotate(${leaf.angle}) scale(${leaf.sx} ${sy})`}
       opacity={leaf.opacity ?? 0.93}
     >
@@ -401,7 +398,7 @@ function InteractiveTreeSvg({
         <ellipse cx="260" cy="278" rx={stage === 'mature' ? 18 : stage === 'young' ? 14 : 11} ry="3.2" fill="var(--ca-collar-shadow)" opacity="0.55" />
 
         {/* 地下有机收细根系（主根与细密侧须） */}
-        <g className="ca-svg-roots-net" fill="none" strokeLinecap="round">
+        <g fill="none" strokeLinecap="round">
           <path d="M256,280 C244,302 222,318 188,327" stroke="url(#caRootGrad)" strokeWidth={rich ? '4.8' : '3.6'} />
           <path d="M260,281 C260,306 258,326 255,347" stroke="url(#caRootGrad)" strokeWidth={rich ? '4.2' : '3.2'} />
           <path d="M264,280 C278,302 300,318 334,327" stroke="url(#caRootGrad)" strokeWidth={rich ? '4.8' : '3.6'} />
@@ -589,22 +586,20 @@ export function CognitionTree({ t, accountGeneration, onNavigate, pendingCount, 
       setError('');
     }
     try {
-      const [ontologies, skills, candidates, inbox, evolution, episodes, nightly] = await Promise.all([
+      const [ontologies, skills, inbox, evolution, envelopes, nightly] = await Promise.all([
         listOntologyMd(true),
         readCognitionSkills().catch(() => []),
-        readCognitionGrowthCandidates().catch(() => []),
         readCognitionInbox().catch(() => []),
         readSkillEvolutionProposals().catch(() => []),
-        listKstarEpisodes(50).then(res => res.episodes).catch(() => []),
+        listBotKstarEnvelopes({ limit: 80 }).catch(() => []),
         readNightlyStatus().catch(() => null),
       ]);
       if (!current()) return;
       const { modules, records } = ontologyRecordsCount(ontologies);
       const activeSkills = skills.filter(skill => skill.status === 'active').length;
-      const queue = buildGrowthQueue(candidates, inbox);
       const pendingEvolution = evolution.filter(isSkillEvolutionPending).length;
-      const pendingReviews = episodes.filter(ep => ep.canConfirm === true).length;
-      const pending = queue.attention.length + queue.inboxRows.length + pendingEvolution + pendingReviews;
+      const pendingReviews = listPendingBotKstarEnvelopes(envelopes).length;
+      const pending = inbox.length + pendingEvolution + pendingReviews;
       const nightlyFailed = nightly?.lastRun?.failed ?? nightly?.recentRuns?.[0]?.failed ?? 0;
       setSnapshot({
         modules,

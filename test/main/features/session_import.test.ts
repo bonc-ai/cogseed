@@ -383,7 +383,7 @@ describe('session_import › full pipeline (importClaudeSession)', () => {
 
     const { importClaudeSession } = await import('../../../src/main/features/session_import/asset-router');
     const chats = await import('../../../src/main/features/chats');
-    const recall = await import('../../../src/main/features/recall/candidate-service');
+    const scanStore = await import('../../../src/main/features/cognition/scan/store');
 
     // B+ fast import: the click returns instantly (extractionPending), no
     // model call, no cognitions yet.
@@ -401,9 +401,9 @@ describe('session_import › full pipeline (importClaudeSession)', () => {
     const after = await chats.getMessages(TEST_UID, res.conversationId!);
     expect(after[0].text).toContain('CI 缓存 key');
 
-    // Import context is continuable, but it does not produce any cognition candidate.
-    expect(await recall.listRecallCandidates(TEST_UID)).toEqual([]);
-    expect(await (await import('../../../src/main/features/recall/asset-service')).listAbilityAssets(TEST_UID)).toEqual([]);
+    // Import context is continuable, but it does not produce any cognition proposal or asset.
+    expect(await scanStore.listCognitionScanProposals(TEST_UID)).toEqual([]);
+    expect(await (await import('../../../src/main/features/cognition/asset-service')).listAbilityAssets(TEST_UID)).toEqual([]);
 
     // Cleanup staged file.
     fs.rmSync(filePath, { force: true });
@@ -478,9 +478,9 @@ describe('session_import › prefetch (read+extract cache)', () => {
     const res = await mod.importClaudeSession({ userId: TEST_UID, filePath });
     expect(res.ok).toBe(true);
     expect(res.cognitions).toEqual({ personal: 0, fact: 0, rule: 0, template: 0, skill_method: 0 });
-    const recall = await import('../../../src/main/features/recall/candidate-service');
-    expect(await recall.listRecallCandidates(TEST_UID)).toEqual([]);
-    expect(await (await import('../../../src/main/features/recall/asset-service')).listAbilityAssets(TEST_UID)).toEqual([]);
+    const scanStore = await import('../../../src/main/features/cognition/scan/store');
+    expect(await scanStore.listCognitionScanProposals(TEST_UID)).toEqual([]);
+    expect(await (await import('../../../src/main/features/cognition/asset-service')).listAbilityAssets(TEST_UID)).toEqual([]);
     expect(extractCalls).toBe(1); // still 1 — the slow half was skipped.
 
     fs.rmSync(filePath, { force: true });

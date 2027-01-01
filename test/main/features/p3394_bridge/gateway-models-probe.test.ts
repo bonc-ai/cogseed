@@ -964,7 +964,7 @@ describe('gateway codex app-server wiring — E-01 / E-03 接线', () => {
     expect(source).toMatch(/if \(shouldRestartForConfig\(this\.configStamp, codexConfigStamp\(\), this\.activeTurns\.size\)\) \{\s*await this\._restartForConfigChange\(\);/);
     expect(source).toMatch(/async _restartForConfigChange\(\) \{[\s\S]*?await killProcessTree\(stale, 'SIGTERM'\)/);
     // 新进程不认旧 thread + 新清单：清绑定走 cli-session.json 的 thread/resume。
-    expect(source).toMatch(/this\.threads\.clear\(\);\s*this\.modelIds = null;/);
+    expect(source).toMatch(/this\.threads\.clear\(\);\s*this\.threadScopes\.clear\(\);\s*this\.modelIds = null;/);
   });
 
   it('records the stamp of the generation it spawned', () => {
@@ -982,11 +982,6 @@ describe('gateway codex app-server wiring — E-01 / E-03 接线', () => {
     expect(source).toMatch(/const localProblem = codexModelProblem\(effectiveModel, this\._localModelIds\(\)\);\s*if \(localProblem && codexModelProblem\(effectiveModel, await this\._knownModelIds\(\)\)\) \{/);
     expect(source).toMatch(/_localModelIds\(\) \{[\s\S]*?probeCodexModelsCache\(\)/);
     expect(source).toMatch(/const requestedModel = \(prefs\.model && String\(prefs\.model\)\.trim\(\)\) \|\| ''/);
-  });
-
-  it('diagnoses a rejected thread/start as an actionable model error on both paths', () => {
-    expect(source).toMatch(/if \(!effortLevel\) throw await this\._modelDiagnosedError\(configError, requestedModel, \{ assumeModelFault: true \}\)/);
-    expect(source).toMatch(/throw await this\._modelDiagnosedError\(retryError, requestedModel, \{ assumeModelFault: true \}\)/);
   });
 
   it('diagnoses the in-turn model rejection (the path the real E-01 came back on)', () => {

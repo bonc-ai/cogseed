@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { invokeContract } from './bridge';
+import { invalidateBotComposerModelCache } from './composerTools';
 
 export const thinkingLevel = z.enum(['auto', 'off', 'low', 'high']);
 export const localExecMode = z.enum(['workspace_approval', 'all_files_approval', 'all_files_auto']);
@@ -23,7 +24,10 @@ export function fitThreadWindow(compact: boolean, details: boolean) {
 const enabled = z.object({ enabled: z.boolean() });
 const level = z.object({ level: thinkingLevel });
 const localExec = z.object({ mode: localExecMode });
-const a2a = z.object({ discoverable: z.boolean(), assistantQuestions: z.boolean() });
+const a2a = z.object({
+  discoverable: z.boolean(), assistantQuestions: z.boolean(),
+  source: z.enum(['hub', 'local', 'unavailable']).optional(),
+});
 export const generalSettings = {
   load: () => Promise.all([
     desktopSetting('prefs.getThinkingLevel', level),
@@ -50,9 +54,12 @@ export const generalSettings = {
 };
 
 const recycleBatch = z.object({
+  kind: z.string().optional(),
+  source: z.string().optional(),
   id: z.string(),
   label: z.string().optional(),
   display_title: z.string().optional(),
+  display_summary: z.string().optional(),
   created_at_ms: z.number(),
   paths_preview: z.array(z.string()).optional(),
   items: z.array(z.object({ path: z.string() })).optional(),
@@ -63,13 +70,15 @@ export const dataSettings = {
   openRoot: () => desktopSetting('app.openDataRoot', z.object({ ok: z.literal(true) })),
   list: () => desktopSetting('recycle.list', z.object({ batches: z.array(recycleBatch) })).then(result => result.batches),
   restore: (id: string) => desktopSetting('recycle.restore', z.object({
-    restored: z.number(), failed_paths: z.array(z.string()),
+    restored: z.number(), skipped_paths: z.array(z.string()).optional(), failed_paths: z.array(z.string()),
   }), { id }),
   remove: (id: string) => desktopSetting('recycle.delete', z.object({ deleted: z.boolean() }), { id }),
 };
 
 const entry = z.object({
   entryId: z.string(),
+  provider: z.string(),
+  profileId: z.string(),
   providerLabel: z.string(),
   model: z.string(),
   modelName: z.string().optional(),
@@ -96,9 +105,28 @@ export type DesktopModelEntry = z.infer<typeof entry>;
 export type DesktopModelAuthorization = z.infer<typeof modelAuthorization>;
 export const MODEL_ENTRIES_CHANGED = 'cogseed:model-entries-changed';
 
+const connectionResult = z.object({ ok: z.boolean(), durationMs: z.number().optional(), error: z.string().optional() });
+
+export async function testModelConnection(entry: DesktopModelEntry) {
+  const response = entry.provider.startsWith('cp:')
+    ? await desktopSetting('customProviders.model.test', connectionResult,
+      { providerId: entry.provider.slice(3), modelId: entry.model }, { acceptFailure: true })
+    : await desktopSetting('auth.testConnection', connectionResult,
+      { provider: entry.provider, model: entry.model, profileId: entry.profileId }, { acceptFailure: true });
+  if (response.ok) return { status: 'ok', durationMs: response.durationMs } as const;
+  const reason = response.error ?? '';
+  if (/\b(401|403|unauthorized|forbidden)\b|invalid api key|no credential|profile not found/i.test(reason)) return { status: 'auth' } as const;
+  if (/not supported|unsupported|no test-connection|not registered|no models registered/i.test(reason)) return { status: 'unsupported' } as const;
+  if (/network|fetch failed|ECONN|ENOTFOUND|ETIMEDOUT|timed? ?out|timeout/i.test(reason)) return { status: 'network' } as const;
+  return { status: 'failed' } as const;
+}
+
 async function notifyModelEntriesChanged<T>(operation: Promise<T>, changed: (result: T) => boolean): Promise<T> {
   const result = await operation;
-  if (changed(result)) window.dispatchEvent(new Event(MODEL_ENTRIES_CHANGED));
+  if (changed(result)) {
+    invalidateBotComposerModelCache();
+    window.dispatchEvent(new Event(MODEL_ENTRIES_CHANGED));
+  }
   return result;
 }
 
@@ -148,6 +176,9 @@ export const accountSettings = {
   desktopAccess: () => desktopSetting('hub-account.desktopAccess', z.object({
     state: z.enum(['ready', 'signed_out', 'unavailable']),
   })).then(result => result.state),
+  preferenceKey: () => desktopSetting('hub-account.preferenceKey', z.object({
+    key: z.string().min(1),
+  })).then(result => result.key),
   openLegal: (document: 'terms' | 'privacy') => desktopSetting('hub-account.openLegal',
     z.object({ opened: z.literal(true) }), { document }),
 };
@@ -466,4 +497,39 @@ export const updateSettings = {
   autoStatus: () => desktopSetting('updates.autoStatus', z.object({ status: autoUpdateStatus })).then(result => result.status),
   autoRetry: () => desktopSetting('updates.autoRetry', z.object({ status: autoUpdateStatus })).then(result => result.status),
   autoInstall: () => desktopSetting('updates.autoInstall', z.object({ status: autoUpdateStatus })).then(result => result.status),
+};
+
+const hubDevice = z.object({
+  device_id: z.string(),
+  device_name: z.string().optional(),
+  device_os: z.string().optional(),
+  is_current: z.boolean(),
+  first_seen_at: z.string().optional(),
+  last_seen_at: z.string().optional(),
+  active_sessions: z.number().optional(),
+  status: z.string().optional(),
+}).passthrough();
+const hubConsent = z.object({
+  consent_id: z.string(),
+  scope: z.string(),
+  granted: z.boolean(),
+  granted_at: z.string().nullable().optional(),
+  revoked_at: z.string().nullable().optional(),
+  consent_version: z.string().optional(),
+}).passthrough();
+
+export type HubDevice = z.output<typeof hubDevice>;
+export type HubConsent = z.output<typeof hubConsent>;
+
+export const hubAccountSecurity = {
+  devices: () => desktopSetting('hub-account.devices', z.object({ devices: z.array(hubDevice) }))
+    .then(result => result.devices),
+  revokeDevice: (deviceId: string) => desktopSetting('hub-account.revoke_device',
+    z.object({ revoked_sessions: z.number() }), { device_id: deviceId }),
+  consents: () => desktopSetting('hub-account.consents', z.object({ consents: z.array(hubConsent) }))
+    .then(result => result.consents),
+  setConsent: (scope: string) => desktopSetting('hub-account.set_consent',
+    z.object({ consent: hubConsent }), { scope }).then(result => result.consent),
+  revokeConsent: (scope: string) => desktopSetting('hub-account.revoke_consent',
+    z.object({ consent: hubConsent }), { scope }).then(result => result.consent),
 };

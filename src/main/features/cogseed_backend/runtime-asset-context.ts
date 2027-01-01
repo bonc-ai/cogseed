@@ -22,11 +22,8 @@ import type { AssetRuntimeContext } from '../cognition/runtime-eligibility';
 import { createLogger } from '../../logger';
 import { readDisabledSets } from '../component_enabled';
 import type { RuntimeContextItem } from '../cogseed_runtime/protocol';
-import {
-  buildConfirmedProjectionPromptContext,
-  buildDispatchedAssetsPromptBlock,
-} from '../recall/prompt-injection';
-import { runtimeResultAnchor } from '../recall/runtime-result-content';
+import { buildDispatchedAssetsPromptBlock } from '../cognition/harness/context-block';
+import { runtimeResultAnchor } from '../cognition/runtime-result-content';
 
 const log = createLogger('cogseed-backend:runtime-asset-context');
 
@@ -138,8 +135,8 @@ export async function buildDispatchedRuntimeAssetContextAssembly(
     if (!dispatched.promptBlock) return { items: [], assetIds: [] };
     const { taskId, executionId } = context;
     const recordDelivery = taskId && executionId ? async () => {
-      const { recordInjectionReceipt } = await import('../recall/injection-receipt');
-      await Promise.allSettled(dispatched.assets.map(asset => recordInjectionReceipt(userId, { taskRunId: taskId,
+      const { recordInjectionBatch } = await import('../cognition/injection-receipt');
+      await recordInjectionBatch(userId, dispatched.assets.map(asset => ({ taskRunId: taskId,
         assetId: asset.id, assetVersion: asset.version, boundary: 'real', status: 'injected', channel: 'runtime',
         messageId: runtimeResultAnchor(executionId) })));
     } : undefined;
@@ -188,14 +185,23 @@ export async function buildRuntimeAssetContextAssembly(
   let block: string;
   let citations: Array<{ assetId: string; version: string; projectionId: string }> = [];
   try {
-    const context = await buildConfirmedProjectionPromptContext(userId, conversationId,
-      { ...runtimeContext, ...(taskId ? { taskRunId: taskId } : {}) }, supplied);
-    for (const citation of context.citations) {
+    const { resolveConversationPinnedContext } = await import('../cognition/pinned-context');
+    const pinned = await resolveConversationPinnedContext(
+      userId,
+      conversationId,
+      { ...runtimeContext, ...(taskId ? { taskRunId: taskId } : {}) },
+      supplied,
+    );
+    for (const citation of pinned.citations) {
       supplied.add(citation.assetId);
       if (citation.recordId) supplied.add(citation.recordId);
     }
-    block = context.promptBlock;
-    citations = context.citations.map((citation) => ({ assetId: citation.assetId, version: citation.version, projectionId: citation.projectionId }));
+    block = pinned.promptBlock;
+    citations = pinned.citations.map((citation) => ({
+      assetId: citation.assetId,
+      version: citation.version,
+      projectionId: citation.projectionId,
+    }));
   } catch (error) {
     log.warn('runtime asset context assembly failed', { error: (error as Error).message });
     return { items: [], assetIds: [] };
@@ -248,8 +254,8 @@ export async function buildRuntimeAssetContextAssembly(
     // execution identity, so the receipt can use a stable terminal-result
     // anchor; historical three-argument callers retain their old receipt shape.
     try {
-      const { recordInjectionReceipt } = await import('../recall/injection-receipt');
-      await Promise.allSettled(citations.map((citation) => recordInjectionReceipt(userId, {
+      const { recordInjectionBatch } = await import('../cognition/injection-receipt');
+      await recordInjectionBatch(userId, citations.map((citation) => ({
         assetId: citation.assetId,
         assetVersion: citation.version,
         taskRunId: taskId,

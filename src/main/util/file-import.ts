@@ -84,6 +84,47 @@ export async function assertLocalImportTarget(root: string, target: string): Pro
   }
 }
 
+/**
+ * Check-copy-publish an owned file or directory without deleting a concurrent
+ * owner's target. The staged entry is published by an exclusive file link (or
+ * directory rename) only after the per-Library lock sees the target free; on
+ * failure cleanup touches only the staging path.
+ */
+export async function copyLocalEntryAtomic(
+  sourceAbs: string,
+  targetAbs: string,
+  options: { root: string; lockKey: string; recursive?: boolean },
+): Promise<{ published: boolean }> {
+  await assertLocalImportTarget(options.root, targetAbs);
+  await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
+  return withLocalImportLock(options.lockKey, async () => {
+    await assertLocalImportTarget(options.root, targetAbs);
+    if (fs.existsSync(targetAbs)) return { published: false };
+    const staged = path.join(
+      path.dirname(targetAbs),
+      `.cogseed-transfer-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`,
+    );
+    try {
+      await fsp.cp(sourceAbs, staged, {
+        recursive: options.recursive === true,
+        force: false,
+        errorOnExist: true,
+        dereference: false,
+      });
+      const st = await fsp.lstat(staged);
+      if (st.isDirectory()) {
+        await fsp.rename(staged, targetAbs);
+      } else {
+        // link never replaces an externally created regular file.
+        await fsp.link(staged, targetAbs);
+      }
+      return { published: true };
+    } finally {
+      await fsp.rm(staged, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}
+
 /** Copy without loading file bytes into the Electron main-process heap. */
 export async function copyLocalFileAtomic(
   source: string,

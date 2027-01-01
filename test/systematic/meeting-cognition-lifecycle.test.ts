@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { renderCognition } from '../renderer/helpers/cognition-renderer';
 let root: string, oldRoot: string | undefined;
 const uid = 'system-meeting-user', cid = 'meeting-lifecycle';
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-meeting-system-')); oldRoot = process.env.COGSEED_WORKSPACE_ROOT; process.env.COGSEED_WORKSPACE_ROOT = root; vi.resetModules(); });
@@ -46,7 +45,6 @@ describe('既有会议认知管理与对话只读边界', () => {
   expect(s.correctionTools.map(t => t.name)).toEqual(['transcript_corrections_query']);
   const doc = s.readOntologyMd(uid, 'meeting');
   expect(doc).not.toBeNull();
-  expect(renderCognition({ name: 'ontology' }, { ontologySnapshot: doc })).toContain('ca-ontology-mount');
   expect(doc!.parsed.meta).toMatchObject({ id: 'meeting', title: '9:30站会' });
   const before = doc!.parsed.meta.version;
   const read = payload(await s.tools[0].execute({ query: '9:30站会' }));

@@ -98,9 +98,21 @@ describe('authoritative invocation identity', () => {
     const session = new Session();
     const { runner, contexts } = setup(session, 'sequential', ['fresh-call'], 'observe', provider);
     let drained = false;
-    await runner.run({ message: 'initial request', drainSteer: () => {
-      if (drained) return []; drained = true; return ['new request after terminal response'];
-    } });
+    const applied: number[] = [];
+    const supplement = 'new request after terminal response';
+    await runner.run({
+      message: 'initial request',
+      drainSteer: () => {
+        if (drained) return [];
+        drained = true;
+        return [supplement];
+      },
+      onSteerApplied: () => {
+        applied.push(session.getMessages().filter(message => message.role === 'user'
+          && message.content.some(c => c.type === 'text' && c.text === supplement)).length);
+      },
+    });
+    expect(applied).toEqual([1]);
     const persisted = session.getMessages().find(message => message.content.some(c => c.type === 'tool_use' && c.id === 'fresh-call'));
     expect(persisted?.turnId).toBe(2);
     expect(contexts[0].invocation?.turnId).toBe(persisted?.turnId);

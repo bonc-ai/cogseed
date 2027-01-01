@@ -1,10 +1,13 @@
+import { STATUS_EVENT, EVENT_STATUS, canTransitionTask, canPurgeTask, isAttemptTerminal, isFinalTaskStatus } from './task-status';
 import { isTaskReviewReason } from '../../../shared/task-review';
 import { taskLearningMetadata, type TaskLearningMetadata } from './types';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
-import { genId12, nowIso, safeId, writeJson } from '../../storage';
-import { CogSeedTaskEventAppendUncertainError, appendCogSeedTaskEvent, readCogSeedTaskEvents } from './event-store';
+import { createLogger } from '../../logger';
+import { logErrorSummary, maskId } from '../../util/log-redact';
+import { genId12, nowIso, removeJsonlStream, safeId, writeJson } from '../../storage';
+import { CogSeedTaskEventAppendUncertainError, appendCogSeedTaskEvent, findCogSeedTaskEvent, readCogSeedTaskEvents } from './event-store';
 import { fileEditLock } from '../../util/locks';
 import { getOrCreateDeviceId } from '../../util/device_identity';
 import { parseMilestones } from './milestone-evidence';
@@ -544,29 +547,6 @@ export async function ensureCogSeedTaskCreationArtifacts(
   await repairTaskCreationArtifacts(userId, task);
 }
 
-const STATUS_EVENT: Readonly<Partial<Record<CogSeedTaskRecord['status'], CogSeedTaskEventType>>> = {
-  planned: 'task.planned',
-  queued: 'task.queued',
-  running: 'task.started',
-  waiting_user: 'task.waiting_user',
-  completed: 'task.completed',
-  failed: 'task.failed',
-  cancelled: 'task.cancelled',
-  recoverable: 'task.recoverable',
-};
-
-const EVENT_STATUS = new Map<CogSeedTaskEventType, CogSeedTaskRecord['status']>([
-  ['task.planned', 'planned'],
-  ['task.created', 'created'],
-  ['task.queued', 'queued'],
-  ['task.started', 'running'],
-  ['task.waiting_user', 'waiting_user'],
-  ['task.completed', 'completed'],
-  ['task.failed', 'failed'],
-  ['task.cancelled', 'cancelled'],
-  ['task.recoverable', 'recoverable'],
-]);
-
 function repairPayloadForTask(
   task: CogSeedTaskRecord,
   override: Record<string, unknown>,
@@ -603,20 +583,11 @@ export async function ensureCogSeedTaskLifecycleArtifact(
       throw new Error('native queued event requires original confirmed source');
     }
     const expectedType = STATUS_EVENT[task.status];
-    if (!expectedType) return false;
+    if (task.status === 'created') return false; // Creation is owned by the admission path.
     await authorize?.();
 
-    let afterSequence = 0;
-    let last: import('./types').CogSeedTaskEvent | undefined;
-    for (;;) {
-      const batch = await readCogSeedTaskEvents(userId, taskId, afterSequence, 500);
-      for (const event of batch) {
-        if (EVENT_STATUS.has(event.type)) last = event;
-      }
-      if (batch.length < 500) break;
-      afterSequence = batch[batch.length - 1].sequence;
-    }
-    if (authorize && ['completed','failed','cancelled'].includes(task.status)) {
+    const last = await findCogSeedTaskEvent(userId, taskId, event => EVENT_STATUS.has(event.type), { latest: true });
+    if (authorize && isAttemptTerminal(task.status)) {
       // A same-type latest event alone is not proof: the event lock verifies
       // exact task/session/refs/payload and rejects duplicate terminals.
       await appendCogSeedTaskEvent(userId, task.taskId, task.sessionId, expectedType,
@@ -629,7 +600,7 @@ export async function ensureCogSeedTaskLifecycleArtifact(
     }
 
     const lastStatus = last ? EVENT_STATUS.get(last.type) : undefined;
-    if (lastStatus === 'completed' || lastStatus === 'failed' || lastStatus === 'cancelled') {
+    if (lastStatus && isAttemptTerminal(lastStatus)) {
       throw new Error(`CogSeed task/event terminal state conflict: ${lastStatus} -> ${task.status}`);
     }
     await authorize?.();
@@ -686,7 +657,8 @@ export async function updateCogSeedTask(
 /** Persist one task mutation and its lifecycle event as one recoverable local
  * operation. Before-append failures restore the prior task under its lock.
  * Owned uncertain/postappend failures retain terminal JSON for exact event
- * replay; ordinary callers keep their existing rollback behavior. */
+ * replay. Ordinary terminal appends verify lost acknowledgements and
+ * deduplicate retries under the event lock, including after a rollback. */
 export async function updateCogSeedTaskWithEvent(
   userId: string,
   taskId: string,
@@ -767,9 +739,8 @@ export async function appendCogSeedTaskEventIfActive(
  *
  *   - run completed          → task completed (with a `task.completed` event)
  *   - run failed/blocked/... → task failed, carrying the run status as errorCode
- *   - waiting for the human  → left alone: `waiting_user` is a legitimate state,
- *                              not a stuck one (the read side reports it as
- *                              attention instead of progress).
+ *   - stopped                → cancelled, never failed
+ *   - blocked on input       → waiting_user, preserving an existing wait
  *
  * Returns the converged task, or null when there was nothing to converge.
  */
@@ -777,8 +748,10 @@ export async function convergeCogSeedTaskForRun(
   userId: string,
   input: {
     runId: string;
-    outcome: 'completed' | 'failed';
-    /** True when the run is blocked only because it awaits the user. */
+    outcome: 'completed' | 'failed' | 'cancelled' | 'waiting_user';
+    conversationId?: string;
+    /** Legacy callers could only signal a wait alongside a failed outcome.
+     * They do not own a transition, so keep their original no-op semantics. */
     waitingForUser?: boolean;
     errorCode?: string;
   },
@@ -786,37 +759,38 @@ export async function convergeCogSeedTaskForRun(
   assertCogSeedUserId(userId);
   if (input.waitingForUser) return null;
 
-  const tasks = await listCogSeedTasks(userId);
-  const open = tasks.filter((task) => (
-    task.executionKind === 'group-chat'
-    && task.groupChatRunId === input.runId
-    && !TERMINALS.has(task.status)
-  ));
-  if (!open.length) return null;
-  // A run owns one task; if several ever matched, converge the most recent.
-  const target = open.slice().sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt))).at(-1)!;
+  // A child can finish after the root. Never retarget a late callback to that
+  // child (or an older root) just because the actual owner has already ended.
+  const target = (await listCogSeedTasks(userId))
+    .filter(task => task.ownerId === userId && task.executionKind === 'group-chat'
+      && !task.parentTaskId && task.groupChatRunId === input.runId
+      && (!input.conversationId || task.conversationId === input.conversationId))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.taskId.localeCompare(a.taskId))[0];
+  const status = input.outcome;
+  if (!target || target.archivedAt || isAttemptTerminal(target.status)
+    || !canTransitionTask(target.status, status)) return null;
 
-  const now = new Date().toISOString();
+  let changed = false;
   const converged = await updateCogSeedTaskWithEvent(
-    userId,
-    target.taskId,
-    (current) => ({
-      ...current,
-      status: input.outcome === 'completed' ? 'completed' : 'failed',
-      updatedAt: now,
-      ...(input.outcome === 'completed'
-        ? {}
-        : { errorCode: input.errorCode || 'run_failed' }),
-    }),
-    {
-      type: input.outcome === 'completed' ? 'task.completed' : 'task.failed',
-      payload: { runId: input.runId, source: 'run-finalize' },
+    userId, target.taskId,
+    current => {
+      if (current.ownerId !== userId || current.archivedAt || current.parentTaskId
+        || current.executionKind !== 'group-chat' || current.groupChatRunId !== input.runId
+        || current.conversationId !== target.conversationId || current.executionId !== target.executionId
+        || current.lastResumeRequestId !== target.lastResumeRequestId || current.status !== target.status
+        || current.updatedAt !== target.updatedAt) return current;
+      const now = nowIso();
+      const next = { ...current, status, updatedAt: now };
+      if (isFinalTaskStatus(status)) next.terminalAt = now;
+      if (status === 'failed') next.errorCode = input.errorCode || 'run_failed';
+      else delete next.errorCode;
+      changed = true;
+      return next;
     },
+    { type: STATUS_EVENT[status], payload: { runId: input.runId, source: 'run-finalize' } },
   );
-  return { taskId: converged.taskId, status: converged.status };
+  return changed ? { taskId: converged.taskId, status: converged.status } : null;
 }
-
-const TERMINALS = new Set<CogSeedTaskRecord['status']>(['completed', 'failed', 'cancelled']);
 
 export function cogSeedTaskRequestIds(task: Pick<CogSeedTaskRecord, 'requestId' | 'lastResumeRequestId' | 'resumeRequestIds'>): Set<string> {
   const ids = new Set([task.requestId, ...(task.resumeRequestIds ?? [])]);
@@ -854,7 +828,12 @@ export async function readCogSeedTaskByRequestId(userId: string, requestId: stri
     });
   } catch (error) {
     if (isEnoent(error)) {
-      const orphaned = (await listCogSeedTasks(userId)).filter((task) => task.requestId === requestId || task.lastResumeRequestId === requestId);
+      // The request claim can disappear together with its task while a
+      // teardown/purge is in flight. This lookup is a best-effort idempotency
+      // fallback, so a directory entry that vanishes between readdir and read
+      // means there is no recoverable task for this request.
+      const orphaned = (await listCogSeedTasks(userId, 'dashboard'))
+        .filter((task) => task.requestId === requestId || task.lastResumeRequestId === requestId);
       if (orphaned.length > 1) throw new Error('multiple CogSeed tasks found for request ID');
       return orphaned[0] ?? null;
     }
@@ -880,7 +859,7 @@ export async function readCogSeedGroupChatTurnTask(userId: string, input: {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-export async function listCogSeedTasks(userId: string): Promise<CogSeedTaskRecord[]> {
+export async function listCogSeedTasks(userId: string, mode: 'strict' | 'dashboard' = 'strict'): Promise<CogSeedTaskRecord[]> {
   assertCogSeedUserId(userId);
   let entries: import('node:fs').Dirent[];
   try { entries = await fs.readdir(cogseedTasksDirectory(userId), { withFileTypes: true }); }
@@ -889,7 +868,12 @@ export async function listCogSeedTasks(userId: string): Promise<CogSeedTaskRecor
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const taskId = entry.name.slice(0, -'.json'.length);
-    tasks.push(await readCogSeedTask(userId, taskId).then((task) => { if (!task) throw new Error('CogSeed task disappeared during recovery'); return task; }));
+    // A purge may finish between listing the directory and opening this file.
+    // Only display snapshots can omit a vanished row. Recovery and pin checks
+    // require a complete scan. Parse, permission and validation errors propagate.
+    const task = await readCogSeedTask(userId, taskId);
+    if (task) tasks.push(task);
+    else if (mode !== 'dashboard') throw new Error('CogSeed task disappeared during recovery');
   }
   return tasks.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 }
@@ -927,20 +911,52 @@ export async function readCogSeedTaskProjectionRows(
 export interface CogSeedConversationPurgeReport {
   /** Tasks whose durable files were removed. */
   purgedTaskIds: string[];
-  /** Held back because a terminal result has not reached its destination yet. */
+  /** Protected, changed, or no longer available in the confirmed scope. */
   retainedTaskIds: string[];
   /** Could not be read or removed. Reported, never blindly deleted. */
   failedTaskIds: string[];
 }
 
+const purgeLog = createLogger('cogseed-backend:purge');
+
 export type CogSeedArchivedTaskPurgeReport = CogSeedConversationPurgeReport;
 
-function isRunCenterArchivedTask(task: Pick<CogSeedTaskRecord, 'status' | 'archivedAt'>): boolean {
-  // The board intentionally places cancelled terminal runs in the Archived
-  // column even though they predate the explicit archivedAt lifecycle field.
-  // Cleanup must follow the user's visible archive boundary, not just the
-  // newer persistence marker, or those cards can never be removed.
-  return !!task.archivedAt || task.status === 'cancelled';
+/** Both deletion paths follow the admission / lifecycle lock order. Hold the
+ * event lock through removal of the task so a queued append sees no owner. */
+async function purgeTaskFiles(
+  userId: string,
+  candidate: CogSeedTaskRecord,
+  scope: { kind: 'archive' } | { kind: 'conversation'; cid: string },
+): Promise<boolean> {
+  const { requestId, taskId } = candidate;
+  const claimFile = cogseedRequestClaimFile(userId, requestId);
+  const taskFile = cogseedTaskFile(userId, taskId);
+  const eventsFile = cogseedTaskEventsFile(userId, taskId);
+  return fileEditLock(claimFile).runExclusive(() => fileEditLock(taskFile).runExclusive(() =>
+    fileEditLock(eventsFile).runExclusive(async () => {
+      const task = await readCogSeedTask(userId, taskId);
+      if (!task || task.requestId !== requestId) return false;
+      if (scope.kind === 'archive') {
+        const { cogseedBrowserManager } = await import('./browser-manager');
+        if (!canPurgeTask(task, cogseedBrowserManager.hasOwned(task))) return false;
+      } else if (task.executionKind !== 'group-chat' || task.conversationId !== scope.cid
+        || task.resultDeliveryState === 'pending' || task.resultDeliveryState === 'pending-recovery') {
+        return false;
+      }
+      // A surviving claim must never point to a deleted task.
+      try {
+        const claim = validateClaim(userId, requestId, JSON.parse(await fs.readFile(claimFile, 'utf8')));
+        if (claim.taskId !== taskId) return false;
+        await fs.rm(claimFile, { force: true });
+      } catch (error) {
+        if (!isEnoent(error)) throw error;
+      }
+      await removeJsonlStream(eventsFile);
+      await fs.rm(cogseedTaskProjectionFile(userId, taskId), { force: true });
+      if (scope.kind === 'archive') await clearCogSeedSessionActiveTask(userId, task.sessionId, taskId);
+      await fs.rm(taskFile, { force: true });
+      return true;
+    })));
 }
 
 /** Permanently remove Run Center records that the current user already
@@ -949,52 +965,46 @@ function isRunCenterArchivedTask(task: Pick<CogSeedTaskRecord, 'status' | 'archi
  * session/conversation assets intentionally remain outside this boundary. */
 export async function purgeCogSeedArchivedTasks(
   userId: string,
+  taskIds?: readonly string[],
 ): Promise<CogSeedArchivedTaskPurgeReport> {
   assertCogSeedUserId(userId);
+  // The desktop always supplies the IDs from the confirmed view. Only an
+  // internal maintenance call may omit the filter. Never widen an empty set.
+  if (taskIds !== undefined && (!Array.isArray(taskIds) || !taskIds.length || taskIds.length > 500)) {
+    throw new Error('Expected 1 to 500 archived task IDs');
+  }
+  const requested = taskIds && new Set(taskIds.map(id => assertCogSeedTaskId(id)));
   const report: CogSeedArchivedTaskPurgeReport = { purgedTaskIds: [], retainedTaskIds: [], failedTaskIds: [] };
 
-  let entries: import('node:fs').Dirent[];
+  let entries: import('node:fs').Dirent[] = [];
   try { entries = await fs.readdir(cogseedTasksDirectory(userId), { withFileTypes: true }); }
-  catch (error) { if (isEnoent(error)) return report; throw error; }
+  catch (error) { if (!isEnoent(error)) throw error; }
 
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const taskId = entry.name.slice(0, -'.json'.length);
+    if (requested && !requested.delete(taskId)) continue;
     let candidate: CogSeedTaskRecord | null = null;
     try { candidate = await readCogSeedTask(userId, taskId); }
-    catch { report.failedTaskIds.push(taskId); continue; }
-    if (!candidate || !isRunCenterArchivedTask(candidate)) continue;
+    catch (error) {
+      purgeLog.warn('Archived task read failed', { taskId: maskId(taskId), error: logErrorSummary(error) });
+      report.failedTaskIds.push(taskId);
+      continue;
+    }
+    if (!candidate || (!requested && !candidate.archivedAt && candidate.status !== 'cancelled')) {
+      if (requested) report.retainedTaskIds.push(taskId);
+      continue;
+    }
 
-    const claimFile = cogseedRequestClaimFile(userId, candidate.requestId);
-    const taskFile = cogseedTaskFile(userId, taskId);
     try {
-      await fileEditLock(claimFile).runExclusive(async () => {
-        await fileEditLock(taskFile).runExclusive(async () => {
-          const task = await readCogSeedTask(userId, taskId);
-          if (!task) return;
-          if (!isRunCenterArchivedTask(task)) return;
-          if (task.resultDeliveryState === 'pending' || task.resultDeliveryState === 'pending-recovery') {
-            report.retainedTaskIds.push(taskId);
-            return;
-          }
-
-          try {
-            const claim = JSON.parse(await fs.readFile(claimFile, 'utf8')) as { taskId?: unknown };
-            if (claim?.taskId === taskId) await fs.rm(claimFile, { force: true });
-          } catch (error) {
-            if (!isEnoent(error) && !(error instanceof SyntaxError)) throw error;
-          }
-          await fs.rm(cogseedTaskEventsFile(userId, taskId), { force: true });
-          await fs.rm(cogseedTaskProjectionFile(userId, taskId), { force: true });
-          await clearCogSeedSessionActiveTask(userId, task.sessionId, taskId);
-          await fs.rm(taskFile, { force: true });
-          report.purgedTaskIds.push(taskId);
-        });
-      });
-    } catch {
+      const removed = await purgeTaskFiles(userId, candidate, { kind: 'archive' });
+      (removed ? report.purgedTaskIds : report.retainedTaskIds).push(taskId);
+    } catch (error) {
+      purgeLog.warn('Archived task removal failed', { taskId: maskId(taskId), error: logErrorSummary(error) });
       report.failedTaskIds.push(taskId);
     }
   }
+  if (requested) report.retainedTaskIds.push(...requested);
   return report;
 }
 
@@ -1031,27 +1041,13 @@ export async function purgeCogSeedGroupChatTasksByConversation(
     catch { report.failedTaskIds.push(taskId); continue; }
     if (!task) continue;
     if (task.executionKind !== 'group-chat' || task.conversationId !== cid) continue;
-    if (task.resultDeliveryState === 'pending' || task.resultDeliveryState === 'pending-recovery') {
-      report.retainedTaskIds.push(taskId);
-      continue;
-    }
     try {
-      // Claims are keyed by request id, so drop one only while it still points
-      // at this task. Removing it before the record keeps the failure modes
-      // ordered: a claim without a task falls back to a scan, while a task
-      // without a claim would make `readCogSeedTaskByRequestId` throw.
-      if (task.requestId) {
-        const claimFile = cogseedRequestClaimFile(userId, task.requestId);
-        try {
-          const claim = JSON.parse(await fs.readFile(claimFile, 'utf8')) as { taskId?: unknown };
-          if (claim?.taskId === taskId) await fs.rm(claimFile, { force: true });
-        } catch (error) { if (!isEnoent(error) && !(error instanceof SyntaxError)) throw error; }
-      }
-      await fs.rm(cogseedTaskEventsFile(userId, taskId), { force: true });
-      await fs.rm(cogseedTaskProjectionFile(userId, taskId), { force: true });
-      await fs.rm(cogseedTaskFile(userId, taskId), { force: true });
-      report.purgedTaskIds.push(taskId);
-    } catch { report.failedTaskIds.push(taskId); }
+      const removed = await purgeTaskFiles(userId, task, { kind: 'conversation', cid });
+      (removed ? report.purgedTaskIds : report.retainedTaskIds).push(taskId);
+    } catch (error) {
+      purgeLog.warn('Conversation task removal failed', { taskId: maskId(taskId), error: logErrorSummary(error) });
+      report.failedTaskIds.push(taskId);
+    }
   }
   return report;
 }
@@ -1096,7 +1092,11 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
     const run = await (await import('../group_chat/run_store')).readRun(userId, input.conversationId, input.groupChatRunId);
     if (run?.input_snapshot.personal_bot_root) {
       const owner = run.input_snapshot.personal_bot_owner_id!;
-      await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(userId, input.conversationId, run, [owner]);
+      // An invitation pins the owner separately from its sole recipient.
+      // The access check validates both without adding the owner as a recipient.
+      const targets = run.input_snapshot.collaboration_invite && run.input_snapshot.direct_delivery
+        ? run.input_snapshot.mention_agent_ids : [owner];
+      await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(userId, input.conversationId, run, targets);
       input = { ...input, agentId: owner, sessionId: (await import('../group_chat/state')).buildGmemberSessionId(input.conversationId, owner), groupChatActorKind: 'agent' };
     }
   }

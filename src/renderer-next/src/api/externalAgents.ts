@@ -10,10 +10,13 @@ const gateway = z.object({
   cli: z.string(),
   agent_id: z.string(),
   running: z.boolean(),
+  port: z.number().int().positive().max(65535).optional(),
+  pid: z.number().int().positive().optional(),
 });
 const peer = z.object({
   agent_id: z.string(),
   online: z.boolean(),
+  gateway_pid: z.number().int().positive().optional(),
   disabled: z.boolean(),
   endpoints: z.array(z.string()),
 });
@@ -24,7 +27,8 @@ const remoteNode = z.object({
   expected_identity: z.string().optional(),
   enabled: z.boolean(),
 });
-const snapshot = z.object({ entries: z.array(localCli), gateways: z.array(gateway), peers: z.array(peer) });
+const snapshot = z.object({ entries: z.array(localCli), gateways: z.array(gateway), peers: z.array(peer),
+  bound: z.record(z.array(z.string())).optional() });
 const addResult = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), node: remoteNode }),
   z.object({ ok: z.literal(false), error: z.object({ reason: z.string() }) }),
@@ -45,12 +49,18 @@ export async function readRemoteAgentNodes() {
   return result.nodes;
 }
 
-export async function startExternalAgent(cli: string) {
+export async function startExternalAgent(cli: string, alias?: string) {
   const result = await invokeContract({
     channel: 'p3394.external.start', result: z.object({ ok: z.literal(true), gateway }),
-  }, { cli });
+  }, { cli, ...(alias ? { alias } : {}) });
   if (result.gateway.cli !== cli) throw new Error('Gateway does not match requested CLI');
   return result.gateway;
+}
+
+export async function stopExternalAgent(cli: string) {
+  await invokeContract({
+    channel: 'p3394.external.stop', result: z.object({ ok: z.literal(true) }).passthrough(),
+  }, { cli });
 }
 
 export function addRemoteAgentNode(input: {
@@ -75,4 +85,39 @@ const probeResult = z.discriminatedUnion('ok', [
 
 export function testRemoteAgentNode(id: string) {
   return invokeContract({ channel: 'p3394.remote.test', result: probeResult, acceptFailure: true }, { id });
+}
+
+const peerToggleResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), agent_id: z.string(), disabled: z.boolean() }),
+  z.object({ ok: z.literal(false), error: z.string() }),
+]);
+
+export async function toggleExternalAgentPeer(agentId: string, disabled: boolean) {
+  const result = await invokeContract({ channel: 'p3394.peers.toggle', result: peerToggleResult, acceptFailure: true },
+    { agentId, disabled });
+  if (result.ok && (result.agent_id !== agentId || result.disabled !== disabled)) {
+    throw new Error('p3394_peer_toggle_mismatch');
+  }
+  return result;
+}
+
+const peerRevokeResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), removed: z.string() }),
+  z.object({ ok: z.literal(false), error: z.string() }),
+]);
+
+export async function revokeExternalAgentPeer(agentId: string) {
+  const result = await invokeContract({ channel: 'p3394.peers.revoke', result: peerRevokeResult, acceptFailure: true },
+    { agentId });
+  if (result.ok && result.removed !== agentId) throw new Error('p3394_peer_revoke_mismatch');
+  return result;
+}
+
+const remoteRemoveResult = z.discriminatedUnion('ok', [
+  z.object({ ok: z.literal(true), expected_identity: z.string().optional() }).passthrough(),
+  z.object({ ok: z.literal(false), error: z.object({ reason: z.string(), message: z.string().optional() }).passthrough() }),
+]);
+
+export async function removeRemoteAgentNode(id: string) {
+  return invokeContract({ channel: 'p3394.remote.remove', result: remoteRemoveResult, acceptFailure: true }, { id });
 }

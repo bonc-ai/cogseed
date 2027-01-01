@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 
 const repoRoot = resolve(import.meta.dirname, '..', '..');
-const releaseVersion = '2.1.0';
-const releaseDate = '2026-12-17';
+const releaseVersion = '2.2.0';
+const releaseDate = '2026-12-30';
 
 function readJson(relativePath: string): any {
   return JSON.parse(readFileSync(resolve(repoRoot, relativePath), 'utf8'));

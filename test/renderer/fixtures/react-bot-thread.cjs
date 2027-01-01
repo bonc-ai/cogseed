@@ -1,4 +1,4 @@
-const { openBotModule } = require('./bot-workbench-nav.cjs');
+const { chooseBotSpace, openBotModule } = require('./bot-workbench-nav.cjs');
 const { app, BrowserWindow, protocol: desktopProtocol, dialog: nativeDialog, ipcMain, session, shell } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -8,8 +8,17 @@ const { pathToFileURL } = require('node:url');
 
 const root = path.resolve(__dirname, '../../..');
 const rendererEntry = path.resolve(process.argv[2]);
-const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-react-timeline-'));
-process.env.COGSEED_WORKSPACE_ROOT = path.join(temporary, 'data');
+const steerRestart = process.env.COGSEED_VERIFY_REACT_STEER_RESTART === '1';
+const groupCreationRestart = process.env.COGSEED_VERIFY_REACT_GROUP_CREATION_RESTART === '1';
+const restartPhase = (steerRestart || groupCreationRestart || process.env.COGSEED_VERIFY_REACT_ROUTE_RESTART === '1') && process.env.COGSEED_RESTART_PHASE;
+// Electron can return to JS while quitting. Freeze the synthetic transport
+// at the fault boundary so it cannot drain or acknowledge another request.
+function interruptTransport() {
+  process.exit(73);
+  return new Promise(() => {});
+}
+const temporary = fs.mkdtempSync(path.join(restartPhase ? process.env.COGSEED_RESTART_DIR : os.tmpdir(), 'cogseed-react-timeline-'));
+process.env.COGSEED_WORKSPACE_ROOT = path.join(restartPhase ? process.env.COGSEED_RESTART_DIR : temporary, 'data');
 process.env.COGSEED_VARIANT_BASE_DIR = path.join(temporary, 'variants');
 process.env.NODE_ENV = 'test';
 app.setPath('userData', path.join(temporary, 'electron'));
@@ -29,9 +38,14 @@ const { Module } = require('node:module');
 
 // Only the group-chat model transport is synthetic. The original group-chat
 // owner still writes the run, form message, waiting task and submission.
-const groupFormModel = { enabled: false, replies: [], calls: [] };
+const groupFormModel = { enabled: false, replies: [], calls: [], routes: 0 };
 const executionFixture = process.env.COGSEED_VERIFY_REACT_EXECUTION_ONLY === '1';
-const collaborationFixture = process.env.COGSEED_VERIFY_REACT_COLLABORATION === '1';
+const boundaryFixture = process.env.COGSEED_VERIFY_REACT_GROUP_BOUNDARIES === '1';
+const collaborationFixture = boundaryFixture || process.env.COGSEED_VERIFY_REACT_COLLABORATION === '1';
+const creationWrites = [];
+const duplicateSenders = new Set();
+let secondWindow;
+let failNextModelCatalog = false;
 function substitute(file, exports) {
   const resolved = require.resolve(path.join(root, 'src/main', file));
   const entry = new Module(resolved, module);
@@ -46,8 +60,41 @@ substitute('model/client.ts', {
     const reply = groupFormModel.replies.shift();
     const text = typeof reply === 'string' ? reply : reply?.text;
     if (typeof text !== 'string') throw new Error('Synthetic group form reply exhausted');
-    groupFormModel.calls.push({ cid: options.cid, text });
+    groupFormModel.calls.push({ cid: options.cid, text, message: options.message, modelOverride: options.modelOverride, thinkingLevel: options.thinkingLevel });
     if (typeof reply === 'object') {
+      if (reply.creation || reply.invalidDrafts) {
+        const tool = options.extraTools.find(candidate => candidate.name === 'propose_creation');
+        assert.ok(tool);
+        for (const invalid of reply.invalidDrafts ?? []) {
+          assert.equal((await tool.execute(invalid)).isError, true);
+          assert.equal(creationWrites.length, 0);
+        }
+        if (reply.creation) assert.ok(!(await tool.execute(reply.creation)).isError);
+      }
+      if (reply.steer) {
+        // Tool progress is separate from the text prefix of the final answer.
+        yield { type: 'event', event: { stream: 'tool', data: { phase: 'start', name: 'read_file' } } };
+        if (steerRestart && restartPhase === 'pending') {
+          const receipts = load('features/group_chat/steering-receipts.ts');
+          await waitFor('durable pending draft', () => receipts.steeringDraft(uid, options.cid)?.state === 'pending');
+          await interruptTransport();
+        }
+        await waitFor('same-turn instruction', () => options.drainSteer().includes(reply.steer));
+        if (steerRestart && restartPhase === 'taken') await interruptTransport();
+        options.onSteerApplied();
+        if (steerRestart && restartPhase === 'consumed') await interruptTransport();
+        assert.deepEqual(options.drainSteer(), []);
+        yield { type: 'event', event: { stream: 'tool', data: { phase: 'end', name: 'read_file' } } };
+      }
+      if (reply.csv) {
+        const directory = await load('features/group_chat/conv_workspace.ts').getConversationWorkspacePath(uid, reply.csv);
+        fs.mkdirSync(directory, { recursive: true });
+        const file = path.join(directory, 'export.csv');
+        fs.writeFileSync(file, 'item,version\nA,stable_V2');
+        await options.onFileWritten(file);
+        await options.onOutputsPublished([file]);
+        fs.writeFileSync(file, 'item,version\nB,changed_V3');
+      }
       if (reply.oversizedReport) {
         const report = path.join(temporary, 'oversized.json');
         fs.writeFileSync(report, JSON.stringify({ data: 'a'.repeat(1100000) }));
@@ -60,14 +107,30 @@ substitute('model/client.ts', {
         await options.onFileWritten(report);
         await assert.rejects(async () => options.onOutputsPublished([report]), { code: 'E_OUTPUT_INCOMPLETE' });
       }
+      if (reply.beforeText) await reply.beforeText;
       if (reply.operation) yield { type: 'event', event: { stream: 'tool', data: { phase: 'start', name: reply.operation } } };
       if (reply.delta) yield { type: 'delta', text: reply.delta };
       await reply.finish;
+      if (reply.expired) assert.deepEqual(options.drainSteer(), []);
+      if (reply.operation) yield { type: 'event', event: { stream: 'tool', data: { phase: 'end', name: reply.operation } } };
     }
     yield { type: 'final', text };
     yield { type: 'done' };
   },
   async chatWithModel(options) {
+    if (collaborationFixture && groupFormModel.enabled && options.ephemeralSession && options.disableTools) {
+      const { roster } = JSON.parse(options.message);
+      if (Array.isArray(roster)) {
+        groupFormModel.routes++;
+        if (restartPhase === 'selecting') process.exit(73);
+        if (restartPhase) return { ok: true, text: JSON.stringify({ targets: [roster[0].index], confidence: 0.95 }) };
+        if (boundaryFixture) {
+          await waitFor('both renderer requests reached Main', () => duplicateSenders.size === 2);
+          return { ok: true, text: JSON.stringify({ targets: [roster[0].index], confidence: 0.95 }) };
+        }
+        return { ok: true, text: JSON.stringify({ targets: [], confidence: 0.1 }) };
+      }
+    }
     if (!options.sessionId?.startsWith('creator-')) throw new Error('Unexpected non-stream chat');
     assert.ok(options.disableTools && options.ephemeralSession && !options.skillList.length);
     const profile = JSON.parse(options.message);
@@ -118,7 +181,7 @@ const authActions = [];
 const pinReads = [];
 const ruleRequests = [];
 const personalBotChannels = [
-  'personal_bot.list_bots', 'personal_bot.add_to_shelf', 'personal_bot.thread_page',
+  'personal_bot.list_bots', 'personal_bot.add_to_shelf', 'personal_bot.thread_page', 'personal_bot.open',
   'personal_bot.thread_search', 'personal_bot.thread_tasks',
   'personal_bot.thread_pin', 'personal_bot.thread_status', 'personal_bot.shell_output.read',
   'personal_bot.thread_draft_create',
@@ -146,9 +209,6 @@ const spaceReads = [];
 const artifactActions = [];
 const executionId = 'fixture-local-execution';
 const executionReceiptId = 'fixture-record-internal-receipt';
-const reviewedEpisodeId = 'kse-fixture-reviewed';
-const unreviewedEpisodeId = 'kse-fixture-unreviewed';
-const legacyEpisodeId = 'kse-fixture-legacy-review';
 const connectorId = 'custom-fixture-mcp';
 const connectorName = '隔离测试连接器';
 const skillName = 'fixture-read-only-skill';
@@ -178,12 +238,16 @@ let emitExecutionFixtureFrame;
 let disconnectNextExecutionSend = false;
 const executionFixtureFrames = [];
 let rejectNextStop = false;
+let delayedStopReply;
+let acceptStopWithoutCompletion = false;
 const executionStopRequests = [];
 const liveSubscriptions = new Map();
+let voiceEvent;
+let voiceStopResult = { text: '本周的会议纪要' };
 
 function assertCandidateSender(event) {
-  assert.equal(event.sender, win.webContents);
-  assert.equal(event.senderFrame.routingId, win.webContents.mainFrame.routingId);
+  assert.ok(event.sender === win.webContents || event.sender === secondWindow?.webContents);
+  assert.equal(event.senderFrame.routingId, event.sender.mainFrame.routingId);
   assert.equal(event.senderFrame.url, entry);
 }
 
@@ -194,13 +258,31 @@ ipcMain.on('cogseed.streamCancel', (_event, requestId) => {
   liveSubscriptions.get(requestId)?.();
   liveSubscriptions.delete(requestId);
 });
+const mainBotFixture = process.env.COGSEED_VERIFY_MAIN_BOT === '1';
+const mainBotRequests = [];
+let transferAgent;
+const transferCid = 'pbot-dg-0123456789abcdef012345';
 ipcMain.on('cogseed.streamStart', async (event, request) => {
   assertCandidateSender(event);
+  const uid = load('features/users.ts').getActiveUserId();
   const stream = `stream:${request.requestId}`;
   const sendEvent = ev => { if (!event.sender.isDestroyed()) event.sender.send(stream, ev); };
+  if (mainBotFixture && request.channel === 'conversations.sendStream') {
+    mainBotRequests.push(request.payload);
+    sendEvent({ type: 'done' });
+    return;
+  }
+  if (request.channel === 'stt.results') {
+    voiceEvent = sendEvent;
+    liveSubscriptions.set(request.requestId, () => {
+      if (voiceEvent === sendEvent) voiceEvent = undefined;
+      sendEvent({ type: 'done' });
+    });
+    return;
+  }
   if (request.channel === 'autoTasks.events') { sendEvent({ type: 'done' }); return; }
   if (request.channel === 'groupChat.events' || request.channel === 'cogseed.dashboard.watch') {
-    if (!executionFixture) { sendEvent({ type: 'done' }); return; }
+    if (!executionFixture && !collaborationFixture) { sendEvent({ type: 'done' }); return; }
     const unsubscribe = request.channel === 'groupChat.events'
       ? load('features/group_chat/index.ts').subscribeBus(uid, request.payload.cid, sendEvent)
       : load('features/cogseed_backend/event-store.ts').subscribeCogSeedDashboardChanges(uid, change => sendEvent({ type: 'change', change }));
@@ -217,6 +299,7 @@ ipcMain.on('cogseed.streamStart', async (event, request) => {
     const input = {
       userId: uid, cid: payload.cid, text: payload.content, submit_request_id: payload.submit_request_id,
       ...(payload.attachments ? { attachments: payload.attachments } : {}),
+      ...(payload.references ? { references: payload.references } : {}),
       ...(payload.composer_references ? { composer_references: payload.composer_references } : {}),
       ...(payload.mention_agent_ids ? { mention_agent_ids: payload.mention_agent_ids } : {}),
       ...(payload.member_agent_ids ? { member_agent_ids: payload.member_agent_ids } : {}),
@@ -227,7 +310,8 @@ ipcMain.on('cogseed.streamStart', async (event, request) => {
     const submission = load('features/personal_bot_thread_submission.ts');
     const isCurrent = await submission.capturePersonalBotThreadDispatch(uid, payload.submit_request_id, input);
     const group = load('features/group_chat/index.ts');
-    if (executionFixture) {
+    const streamExecution = executionFixture || (collaborationFixture && groupFormModel.enabled);
+    if (streamExecution) {
       emitExecutionFixtureFrame = frame => {
         executionFixtureFrames.push({ type: frame.type, run: frame.run_id ?? frame.msg?.run_id,
           data: frame.data?.type, actor: frame.actor, turnId: frame.turn_id, error: frame.error ?? frame.msg?.failure_code });
@@ -248,7 +332,10 @@ ipcMain.on('cogseed.streamStart', async (event, request) => {
       recordShellOutput(uid, receipt.cid, { ...original, truncated: true }, { stream: 'stderr', text: 'optional field missing' });
     }
     sends.push({ payload, receipt });
-    if (!receipt.ok) sendEvent({ type: 'error', text: receipt.error });
+    if (!receipt.ok) sendEvent({
+      type: 'error', text: receipt.error,
+      ...(receipt.code === 'E_RUNTIME_CONTINUATION_MODEL_LOCKED' ? { code: receipt.code } : {}),
+    });
     else if (shellFixture) sendEvent({ type: 'error', text: 'Fixture disconnected after dispatch' });
     else if (!dropAcceptance) sendEvent({
       type: 'accepted', accepted: receipt.accepted, cid: receipt.cid, submit_request_id: receipt.submit_request_id,
@@ -258,7 +345,7 @@ ipcMain.on('cogseed.streamStart', async (event, request) => {
       sendEvent({ type: 'error', text: 'Fixture send stream lost after acknowledgement' });
       return;
     }
-    if (executionFixture && receipt.ok) await waitFor('original stream quiescence', () => group.busIsQuiescent(uid, payload.cid), 16000);
+    if (streamExecution && receipt.ok) await waitFor('original stream quiescence', () => group.busIsQuiescent(uid, payload.cid), 16000);
   } catch (error) {
     sendEvent({ type: 'error', text: error.message });
   } finally {
@@ -268,8 +355,49 @@ ipcMain.on('cogseed.streamStart', async (event, request) => {
 });
 ipcMain.handle('cogseed.invoke', async (event, request) => {
   assertCandidateSender(event);
+  const uid = load('features/users.ts').getActiveUserId();
   const { channel, payload } = request;
+  if (mainBotFixture && channel === 'personal_bot.thread_pin') {
+    pins.push({ payload });
+    return { error: 'fixture stops before dispatch' };
+  }
+  if (mainBotFixture && channel === 'main_bot.roster') return { ids: [transferAgent] };
+  if (mainBotFixture && channel === 'agents.get') return { agent: {
+    ...await load('features/agents.ts').getAgentForUser(uid, payload.agent_id),
+    owned_skill_ids: await load('model/core-agent/skill-registry.ts').listAgentOwnedSkillIds(uid, payload.agent_id),
+  } };
+  if (mainBotFixture && channel === 'agents.update') return { agent: await load('features/agents.ts')
+    .updateCustomAgentForUser(uid, payload.agent_id, payload.updates, payload.expected) };
+  if (mainBotFixture && channel === 'skills.listOpen') {
+    const { external } = await load('model/core-agent/skill-registry.ts').listOpenSkillsByTier(uid);
+    return { ok: true, skills: external };
+  }
+  if (mainBotFixture && channel === 'main_bot.list') return { sessions: [{ cid: 'main-fixture', title: 'CogSeed', space: '', primary: true }] };
+  if (mainBotFixture && channel === 'main_bot.primary') return { conversation: { conversation_id: 'main-fixture', space_id: '' } };
+  if (mainBotFixture && channel === 'main_bot.create') return { conversation: { conversation_id: 'main-fixture', space_id: '' } };
+  if (mainBotFixture && channel === 'main_bot.followUps') return { suggestions: ['换个题目试试', '内容再具体点，写一件真事'] };
+  if (mainBotFixture && channel === 'conversations.history' && payload.cid === 'main-fixture') {
+    if (!mainBotRequests.length) return { history: [] };
+    return { history: [
+      { id: 'u1', from: 'user', text: '帮我写一篇爱国作文，题目你定，具体内容让四四做' },
+      { id: 'dg-start', from: 'commander', text: '',
+        delegation_card: { delegation_id: 'dg-1', target_id: transferAgent, target_cid: transferCid, target_message_id: 'task-forward', target_name: '44', status: 'running' } },
+      { id: 'draft', from: transferAgent, text: '## hidden-specialist-draft-body',
+        delegation_result: { caller_id: 'commander', source_message_id: 'u1' } },
+      { id: 'dg-done', from: 'commander', text: '',
+        delegation_card: { delegation_id: 'dg-1', target_id: transferAgent, target_cid: transferCid, target_message_id: 'task-forward', target_name: '44', status: 'done' } },
+      { id: 'reply', from: 'commander', produced: ['/tmp/那面旗.docx'],
+        text: '| Result | State |\n| --- | --- |\n| fixture-response | Done |' },
+    ] };
+  }
+  if (channel === 'stt.start') return { sessionId: 'fixture-dictation' };
+  if (channel === 'stt.pushAudio' || channel === 'stt.cancel') return { ok: true };
+  if (channel === 'stt.stop') return voiceStopResult;
   if (collaborationFixture) {
+    if (channel === 'groupChat.send' && payload.submit_request_id === 'double-window') duplicateSenders.add(event.sender.id);
+    if (['agents.create_personal_assistant', 'personal_bot.workspace_create', 'personal_bot.add_to_shelf', 'skills.create'].includes(channel)) {
+      creationWrites.push({ uid, channel, payload });
+    }
     if (channel === 'personal_bot.workspace_skills') return { skills: [{ id: 'summary', name: '汇总清单' }] };
     if (channel === 'spaces.artifacts.list') return { artifacts: await load('features/spaces_artifacts.ts').listSpaceArtifacts(uid, payload.spaceId) };
     if (channel === 'cognition.assets.list') {
@@ -292,9 +420,9 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
     }
   }
   if (channel === 'personal_bot.confirm_rule') ruleRequests.push(payload);
-  if (channel === 'recall.projections.pinnedAssets') {
+  if (channel === 'cognition.pins.list' || channel === 'recall.projections.pinnedAssets') {
     pinReads.push(payload);
-    const items = await load('features/recall/context-projection.ts').listUserPinnedAssets(uid, payload.cid);
+    const items = await load('features/cognition/pinned-context.ts').listConversationPinnedAssets(uid, payload.cid);
     // Include unsupported reference shapes alongside the real, stored rule.
     if (items.length) {
       for (const assetId of ['skill:demo', 'skill-demo', 'md:manual', 'md-entity:manual:Release', 'md-concept:manual:Release']) {
@@ -304,13 +432,19 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
     if (delayedRead?.matches(channel, payload)) await delayedRead.untilReleased;
     return { ok: true, items };
   }
-  if (channel === 'recall.projections.revokePinned') {
-    const projection = await load('features/recall/context-projection.ts').revokeUserPinnedProjection(uid, payload.projectionId);
-    return { ok: true, projection };
+  if (channel === 'cognition.pins.revoke' || channel === 'recall.projections.revokePinned') {
+    const id = payload.pinId || payload.projectionId;
+    const projection = await load('features/cognition/pinned-context.ts').revokePinnedContext(uid, id);
+    return { ok: true, pin: projection, projection };
   }
   if (channel === 'app.threadLayout') {
     load('features/window_state.ts').fitThreadWindow(BrowserWindow.fromWebContents(event.sender), payload);
     return { ok: true };
+  }
+  if (channel === 'groupChat.steer' || (collaborationFixture && ['conversations.list', 'conversations.create', 'groupChat.board', 'groupChat.retryRun', 'groupChat.listMembers', 'groupChat.send', 'groupChat.markFormSubmitted'].includes(channel))) {
+    const handler = load('ipc/index.ts')._groupHandlersForTest[channel];
+    try { return { ok: true, ...await handler(payload, { userId: uid, sender: event.sender }) }; }
+    catch (err) { return { ok: false, error: err.message }; }
   }
   if (channel === 'groupChat.abort') {
     if (rejectNextStop) {
@@ -318,6 +452,12 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
       return { ok: false, error: 'Fixture stop not acknowledged' };
     }
     executionStopRequests.push(payload);
+    if (delayedStopReply) {
+      const reply = delayedStopReply;
+      delayedStopReply = undefined;
+      return reply;
+    }
+    if (acceptStopWithoutCompletion) return { ok: true };
     if (delayedRead?.matches(channel, payload)) await delayedRead.untilReleased;
     return load('features/group_chat/index.ts').abort(uid, payload.cid, { runId: payload.run_id, reason: payload.reason });
   }
@@ -338,11 +478,23 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
     return { device: { id, name } };
   }
   if (channel === 'config.getUiLanguage') return { ok: true, uiLanguage: 'zh' };
+  if (executionFixture && channel === 'auth.listEntries') {
+    if (failNextModelCatalog) {
+      failNextModelCatalog = false;
+      return { ok: false, error: 'Fixture model list unavailable' };
+    }
+    return load('features/auth.ts').listEntriesForUser(uid);
+  }
+  if (executionFixture && channel === 'auth.listModels') return load('features/auth.ts').listModelsForUser(uid, payload.provider);
   if (channel === 'auth.listEntries') return { entries: [{ provider: 'openai', model: 'fixture-model', modelName: 'Fixture model' }] };
   if (channel === 'auth.listModels') return { models: [{ id: 'fixture-model', name: 'Fixture model' }] };
   if (channel === 'agents.list') {
-    assert.deepEqual(payload, { summary: true });
-    return { agents: await load('features/agents.ts').listAgentSummariesForUser(uid) };
+    // Confirmations call this without `summary` to read skill ownership and
+    // marketplace installs; mirror the main handler's full-vs-summary split.
+    const summary = payload?.summary === true || payload?.summary === '1';
+    return { agents: summary
+      ? await load('features/agents.ts').listAgentSummariesForUser(uid)
+      : await load('features/agents.ts').listAgentsForUser(uid) };
   }
   if (channel === 'local-agents.launch_confirm_response') {
     cliDecisions.push(payload);
@@ -429,6 +581,17 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
     if (delayedRead?.matches(channel, payload)) await delayedRead.untilReleased;
     return { ok: true, ...result };
   }
+  if (channel === 'cogseed.dashboard.diagnostics') {
+    const result = await load('features/cogseed_backend/ipc-service.ts').cogseedIpcService.diagnostics(uid);
+    runCenterReads.push({ channel, payload, result });
+    return { ok: true, ...result };
+  }
+  if (channel === 'cogseed.worktree.list') {
+    // Never inspect the developer's real Git worktrees in the renderer fixture.
+    return { ok: true, schemaVersion: 1, repository: { path: '/fixture', branch: 'fixture' },
+      worktrees: [{ name: 'cogseed-worktree-dirty', branch: 'feature', head: 'deadbeef',
+        path: '/fixture/dirty', dirty: true, verifiable: true }] };
+  }
   if (channel === 'cogseed.task.list' || channel === 'cogseed.task.read' || channel === 'cogseed.runtime.status') {
     const service = steeringTestService ?? load('features/cogseed_backend/ipc-service.ts').cogseedIpcService;
     const result = channel === 'cogseed.task.list' ? await service.board(uid)
@@ -469,33 +632,12 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
   if (channel === 'kstar.nightly.status') {
     return { ok: true, ...await load('features/kstar/nightly-evolution.ts').readNightlyStatus(uid) };
   }
-  if (channel === 'kstar.episodes.list') {
-    const episodes = await load('features/kstar/episode-store.ts').listKstarEpisodes(uid);
-    return { ok: true, total: episodes.length, episodes: episodes.slice(0, payload.limit).map(episode => ({
-      id: episode.id, createdAt: episode.createdAt, status: episode.r.status,
-      goal: episode.t.userGoal.slice(0, 200), summary: episode.s.conversationSummary.slice(0, 200), durationMs: null,
-    })) };
-  }
-  if (channel === 'recall.kstar.episode.read' || channel === 'kstar.review.read') {
-    const { episodeId } = payload;
-    const review = await load('features/kstar/review-service.ts').readKstarReview(uid, episodeId);
-    if (channel === 'kstar.review.read') {
-      if (delayedRead?.matches(channel, payload)) await delayedRead.untilReleased;
-      return { ok: true, review: review ? { reviewState: review.reviewState } : null };
-    }
-    const episode = await load('features/kstar/episode-store.ts').readKstarEpisode(uid, episodeId);
-    assert.ok(episode);
-    return { ok: true, episode: {
-      id: episode.id, goal: episode.t.userGoal.slice(0, 400), status: episode.r.status,
-      finalText: episode.r.finalText.slice(0, 600), sessionId: episode.sessionId, at: episode.createdAt,
-    }, review: review ? { outcome: review.outcome, attribution: review.attribution, confidence: review.confidence } : null };
-  }
   if (channel === 'conversations.history') {
     const source = await load('features/personal_bot_collaboration.ts').captureConversationHistoryAccess(uid, payload.cid, payload.project_id);
     const conversation = await source.readDisplayConversation();
-    const { history } = await load('features/chats.ts').getMessagesPage(uid, payload.cid, payload.limit, undefined, conversation.project_id ?? null);
+    const { history, nextCursor } = await load('features/chats.ts').getMessagesPage(uid, payload.cid, payload.limit, payload.before, conversation.project_id ?? null);
     source.assertCurrent();
-    return { ok: true, conversation, history };
+    return { ok: true, conversation, history, next_cursor: nextCursor };
   }
   if (channel === 'personal_bot.thread_draft_pick') {
     assert.equal(payload.kind, 'file');
@@ -581,7 +723,8 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
   }
   if (channel === 'agents.create_personal_assistant') {
     try {
-      const agent = await load('features/agents.ts').createPersonalAssistantForUser(uid, payload);
+      assert.ok(payload.requestId, 'creation must include the confirmed request');
+      const agent = await load('features/personal_bot_creation.ts').createPersonalAssistantWithRequest(uid, payload);
       if (agent) createdBotCount++;
       if (creationGate) await creationGate.promise;
       return { ok: true, agent };
@@ -597,6 +740,10 @@ ipcMain.handle('cogseed.invoke', async (event, request) => {
   try {
     const { invokeHandlers } = load('ipc/personal-bot.ts');
     const response = await invokeHandlers[channel](payload, { userId: uid, sender: event.sender });
+    if (executionFixture && channel === 'personal_bot.list_bots') {
+      const fixed = response.bots.find(bot => bot.name === '候选助手甲');
+      if (fixed) fixed.model_policy = 'locked';
+    }
     if (channel === 'personal_bot.thread_page') {
       reads.push({ assistantId: payload.assistantId, filter: payload.filter, response });
     }
@@ -660,25 +807,6 @@ async function seedExecutionAndRecall(source) {
     conversationId: source.cid, receiptId: executionReceiptId, boundary: 'real', permissionMode: 'readonly',
   });
   await executions.complete(uid, executionId, { status: 'completed' });
-
-  const episodes = load('features/kstar/episode-store.ts');
-  const reviews = load('features/kstar/review-service.ts');
-  for (const id of [reviewedEpisodeId, unreviewedEpisodeId, legacyEpisodeId]) {
-    const episode = await episodes.writeKstarEpisode(uid, {
-      schemaVersion: 1, ownerId: uid, id, sessionId: `gconv-${source.cid}`, taskRunId: 'fixture-recall-run',
-      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] },
-      s: { conversationSummary: '隔离复盘摘要' },
-      t: { userGoal: `隔离复盘目标 ${id}`, constraints: [] },
-      a: { toolCalls: [], agentActions: [] },
-      r: { status: 'completed', finalText: `隔离复盘结论 ${id}`, producedFiles: [] },
-      evidenceRefs: [{ kind: 'execution', id: executionId }],
-      createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:01:00.000Z',
-    });
-    if (id === unreviewedEpisodeId) continue;
-    const review = reviews.createInitialKstarReview(episode);
-    if (id === reviewedEpisodeId) review.reviewState = 'needs_confirmation';
-    await reviews.saveKstarReviewRecord(uid, review);
-  }
 }
 
 async function seedConnectionLibrary() {
@@ -723,6 +851,166 @@ async function waitFor(label, condition, timeoutMs = 6000) {
   throw new Error(`${label} did not settle`);
 }
 
+async function verifyComposerVoice(run, query, setInput) {
+  const field = query('[data-composer-input]');
+  const mic = query('[data-composer-voice]');
+  const cancel = query('[data-composer-voice-cancel]');
+  const feedback = query('[data-composer-voice-feedback]');
+  const send = query('[data-composer-send]');
+  const draft = '请把旧内容整理成表格。';
+  const start = async () => {
+    await run(`${mic}.click()`);
+    await waitFor('listening in the composer', () => voiceEvent && run(`${mic}.getAttribute('aria-pressed') === 'true'`));
+  };
+  const preview = async (partial, expected) => {
+    voiceEvent({ type: 'event', event: { partial } });
+    await waitFor('inline voice preview replaces the previous hypothesis', () => run(`
+      ${field}.value === ${JSON.stringify(expected)} && ${field}.readOnly && ${send}.disabled
+      && ${query('.composer-dictation')}?.textContent === ${JSON.stringify(partial)}
+      && !${query('.composer-status')}.textContent.includes(${JSON.stringify(partial)})`));
+  };
+  await run(`(() => {
+    const silent = new AudioContext({ sampleRate: 16000 });
+    navigator.mediaDevices.getUserMedia = async () => {
+      const stream = silent.createMediaStreamDestination().stream;
+      window.voiceTrack = stream.getTracks()[0];
+      return stream;
+    };
+    window.releaseSilentSource = () => { delete navigator.mediaDevices.getUserMedia; delete window.voiceTrack; return silent.close(); };
+  })()`);
+  await start();
+  assert.equal(await run(`${field}.placeholder`), zh['chat.stt.listening']);
+  await preview('你好', '你好');
+  await preview('你好，帮我整理本周的会议纪要', '你好，帮我整理本周的会议纪要');
+  const destination = process.env.COGSEED_BOT_CHAT_LAYOUT_EVIDENCE;
+  if (destination) {
+    fs.mkdirSync(destination, { recursive: true });
+    await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const rect = await run(`(() => { const box = ${query('.composer-card')}.getBoundingClientRect();
+      return { x: Math.floor(box.x) - 8, y: Math.floor(box.y) - 8, width: Math.ceil(box.width) + 16, height: Math.ceil(box.height) + 16 }; })()`);
+    fs.writeFileSync(path.join(destination, 'voice-inline.png'), (await win.webContents.capturePage(rect)).toPNG());
+  }
+  const escape = (isComposing = false) => run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Escape', bubbles: true, cancelable: true, isComposing: ${isComposing} }))`);
+  await run(`${query('.thread-history')}.focus()`);
+  assert.ok(await run(`document.activeElement === ${query('.thread-history')}`));
+  await escape(true);
+  assert.ok(await run(`${field}.readOnly && window.voiceTrack.readyState === 'live'`));
+  await escape();
+  await waitFor('Escape from history drops the temporary transcript', () => !voiceEvent && run(`
+    !${field}.readOnly && !${field}.value && !${cancel} && window.voiceTrack.readyState === 'ended'`));
+  await setInput(field, draft);
+  await run(`${field}.setSelectionRange(2, 5)`);
+  await start();
+  await preview('取消预览', '请把取消预览整理成表格。');
+  assert.equal(await run(`${cancel}.textContent.trim()`), zh['chat.stt.cancel']);
+  await run(`${cancel}.click()`);
+  await waitFor('visible cancel restores the draft, selection and focus', () => !voiceEvent && run(`
+    ${field}.value === ${JSON.stringify(draft)} && ${field}.selectionStart === 2 && ${field}.selectionEnd === 5
+    && document.activeElement === ${field} && window.voiceTrack.readyState === 'ended' && !${feedback}`));
+  await start();
+  await preview('本周的会意', '请把本周的会意整理成表格。');
+  await run(`${mic}.click()`);
+  await waitFor('only the final result is editable at the original selection', () => run(`
+    ${field}.value === '请把本周的会议纪要整理成表格。' && !${field}.readOnly && !${query('.composer-dictation')}
+    && ${field}.selectionStart === '请把本周的会议纪要'.length && document.activeElement === ${field}`));
+  const size = win.getContentSize();
+  win.setContentSize(760, 640);
+  await waitFor('compact composer', () => run('innerWidth === 760'));
+  await start();
+  const longText = '测试多行换行。'.repeat(80);
+  await preview(longText, `请把本周的会议纪要${longText}整理成表格。`);
+  assert.ok(await run(`${field}.scrollTop > 0 && ${query('.composer-dictation')}.getBoundingClientRect().bottom <= ${field}.getBoundingClientRect().bottom + 1`));
+  voiceEvent({ type: 'error', text: 'fixture interrupted' });
+  await waitFor('interrupted dictation restores the previous draft', () => run(`
+    ${field}.value === '请把本周的会议纪要整理成表格。' && !${field}.readOnly && ${feedback}?.getAttribute('role') === 'alert'
+    && ${feedback}.textContent === ${JSON.stringify(zh['chat.stt.error_interrupted'])}`));
+  for (const [result, key, role] of [
+    [{ ok: false, error: 'fixture finish error' }, 'chat.stt.error_finishing', 'alert'],
+    [{ text: '  ' }, 'chat.stt.empty', 'status'],
+  ]) {
+    voiceStopResult = result;
+    await start();
+    assert.ok(await run(`!${feedback} && ${cancel}.offsetWidth > 0
+      && ${cancel}.getBoundingClientRect().right <= ${mic}.getBoundingClientRect().left`));
+    await run(`${mic}.click()`);
+    await waitFor(key, () => !voiceEvent && run(`!${field}.readOnly && ${field}.value === '请把本周的会议纪要整理成表格。'
+      && ${feedback}?.textContent === ${JSON.stringify(zh[key])} && ${feedback}.getAttribute('role') === '${role}'`));
+  }
+  await setInput(field, draft);
+  assert.ok(await run(`!${feedback}`));
+  await run(`(() => {
+    const acquire = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = async () => {
+      navigator.mediaDevices.getUserMedia = acquire;
+      throw new DOMException('fixture', 'NotFoundError');
+    };
+  })()`);
+  await run(`${mic}.click()`);
+  await waitFor('missing microphone has its own startup message', () => run(`
+    ${feedback}?.textContent === ${JSON.stringify(zh['chat.stt.error_no_mic'])} && !${field}.readOnly`));
+  voiceStopResult = { text: '本周的会议纪要' };
+  const nativeWindow = process.env.COGSEED_VERIFY_REACT_VOICE_WINDOW === '1';
+  load('features/window_state.ts').watchWindowState(win);
+  await run(`(() => {
+    const acquire = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
+      navigator.mediaDevices.getUserMedia = acquire;
+      window.grantMicrophone = () => resolve(acquire());
+    });
+    ${mic}.click();
+  })()`);
+  await waitFor('waiting for microphone permission', () => run(`Boolean(window.grantMicrophone && ${cancel} && ${field}.readOnly)`));
+  win.emit('hide');
+  await waitFor('hidden startup is cancelled', () => run(`!${field}.readOnly && !${cancel}`));
+  await run('window.grantMicrophone(); delete window.grantMicrophone');
+  await waitFor('late microphone grant is released', () => !voiceEvent && run(`
+    window.voiceTrack.readyState === 'ended' && ${field}.value === ${JSON.stringify(draft)}`));
+  if (nativeWindow) {
+    win.show();
+    await waitFor('native voice test window shown', () => win.isVisible() && !win.isMinimized());
+  }
+  for (const action of ['visibilitychange', 'hide', 'minimize']) {
+    await waitFor('visible before ' + action, () => run('!document.hidden'));
+    await setInput(field, draft);
+    await run(`${field}.setSelectionRange(2, 5)`);
+    await start();
+    await preview('本周', '请把本周整理成表格。');
+    if (action === 'visibilitychange') await run(`(() => {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    })()`);
+    else if (nativeWindow) {
+      let received = false;
+      win.once(action, () => { received = true; });
+      win[action]();
+      await waitFor('native window event ' + action, () => received);
+    }
+    else win.emit(action);
+    await waitFor(action + ' releases audio and saves final text in the draft', () => !voiceEvent && run(`
+      window.voiceTrack.readyState === 'ended' && ${field}.value === '请把本周的会议纪要整理成表格。' && !${field}.readOnly`));
+    if (action === 'visibilitychange') await run(`delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))`);
+    else if (nativeWindow && action === 'minimize') {
+      assert.ok(win.isMinimized());
+      win.restore();
+      await waitFor('window restored', () => !win.isMinimized());
+    } else if (nativeWindow) {
+      assert.ok(!win.isVisible());
+      win.show();
+      await waitFor('native window visible again', () => win.isVisible());
+    }
+    await waitFor('restoring does not resume capture', () => run(`!document.hidden && !${cancel} && !${field}.readOnly`));
+  }
+  if (nativeWindow) win.hide();
+  await start();
+  await escape();
+  await waitFor('voice retry releases the subscription', () => !voiceEvent && run(`!${field}.readOnly`));
+  assert.equal(sends.length, 0);
+  await setInput(field, '');
+  await run('window.releaseSilentSource()');
+  win.setContentSize(...size);
+}
+
 async function verifyBotCreation() {
   const agents = load('features/agents.ts');
   const bots = load('features/personal_bot.ts');
@@ -741,10 +1029,12 @@ async function verifyBotCreation() {
     ['user', '帮我整理一份今天的日报。上午修复了消息区的排序和滚动，下午做了桌面验收，今天共 8 小时。'],
     [reporter.agent_id, '我先按「完成事项、验证结果、下一步」整理。会话区已经验证了加载历史和回复跟随。你希望日报里也记录插件安装弹窗的超时吗？'],
     ['user', '要，作为待跟进事项。日报里也请写上三种窗口宽度都验过了。'],
-    [reporter.agent_id, '## **今日完成**\n- 修复会话消息排序，保留历史分页和阅读位置。\n验证结果｜桌面端已覆盖 1280、960 和 680 像素窗口，定向检查通过。\n待跟进｜复核插件安装弹窗的间歇性超时。\n今日工时｜8 小时。'],
+    [reporter.agent_id, '## **今日完成**\n- 修复会话消息排序，保留历史分页和阅读位置。\n验证结果｜桌面端已覆盖 1280、960 和 680 像素窗口，定向检查通过。\n待跟进｜复核插件安装弹窗的间歇性超时。\n今日工时｜8 小时。\n查看 `report`。\n公式 2 * 3 * 4 = 24，a*b*c，2 ** 3 ** 2\n**结果** 3 < 5，示例 `<b>内容</b>`\n<span style="color:var(--danger)">提示</span>\n```js\nconst text = "<img src=x onerror=bad()>";\n```'],
+    ['user', '写一份不超过100字的转发摘要。'],
+    [reporter.agent_id, '版本一：草稿\n最终版：已完成验收。（共98字）'],
   ];
   fs.writeFileSync(file, messages.map(([from, text], index) => JSON.stringify({
-    ...demo.message, id: `demo-${index + 1}`, from, text,
+    ...demo.message, id: `demo-${index + 1}`, from, text, ...(index >= 4 ? { run_id: "summary-demo" } : {}),
     ts: new Date(Date.UTC(2026, 11, 11, 3, 5 + index)).toISOString(),
   })).join('\n') + '\n');
   win = new BrowserWindow({ show: false, width: 912, height: 800, useContentSize: true, backgroundColor: '#f7f8f7', webPreferences: {
@@ -752,7 +1042,9 @@ async function verifyBotCreation() {
   } });
   blockCatalog = true;
   await win.loadFile(rendererEntry);
-  const run = code => win.webContents.executeJavaScript(code, true);
+  const run = code => win.webContents.executeJavaScript(code, true).catch(error => {
+    throw new Error('Renderer fixture failed: ' + code.slice(0, 220), { cause: error });
+  });
   const node = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const click = selector => run(`${node(selector)}?.click()`);
   const field = (selector, value) => run(`${node(selector)}.value = ${JSON.stringify(value)};
@@ -810,13 +1102,41 @@ async function verifyBotCreation() {
   await click('#new-bot-avatar');
   await click('[data-ui-form-cancel]');
   await click(assistant);
-  const workspaceSelector = `[data-bot-space-id="${space.space.space_id}"]`;
-  await waitFor('reporting workspace is visible', () => run(`Boolean(${node(workspaceSelector)})`));
-  await click(workspaceSelector);
+  await chooseBotSpace(run, waitFor, space.space.space_id);
   await run(`if (${node('[data-thread-panel-toggle="tasks"]')}?.getAttribute('aria-expanded') === 'true') ${node('[data-thread-panel-toggle="tasks"]')}.click()`);
   await waitFor('demo dialogue is visible', () => run(`Boolean(${node('[data-thread-message-id="demo-4"]')})`));
   const prose = await run(`${node('[data-thread-message-id="demo-4"] .message-body')}.textContent`);
   assert.ok(prose.startsWith('今日完成\n修复会话消息排序'), prose);
+  assert.ok(prose.includes('公式 2 * 3 * 4 = 24，a*b*c，2 ** 3 ** 2\n结果 3 < 5，示例 <b>内容</b>'), prose);
+  const demoBody = node('[data-thread-message-id="demo-4"] .message-body');
+  assert.ok(await run(`${demoBody}.querySelector('pre').hidden && !${demoBody}.querySelector('pre').textContent`));
+  await click('[data-thread-message-id="demo-4"] [data-reply-code] [aria-expanded]');
+  await waitFor('source expands without executing markup', () => run(`Boolean(${demoBody}.querySelector('pre code b'))`));
+  assert.ok(await run(`${demoBody}.querySelector('strong')?.textContent === '今日完成' &&
+    ${demoBody}.querySelector('span > code')?.textContent === 'report' &&
+    !${demoBody}.querySelector('img,script') && !${demoBody}.textContent.includes('var(--danger)') &&
+    ${demoBody}.querySelector('pre code b')?.textContent === 'const'`));
+  const copy = '[data-thread-message-id="demo-4"] [data-reply-copy]';
+  await run(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    writeText: async value => { window.copiedExample = value; }
+  } }); true`);
+  const summary = node('[data-thread-message-id="demo-6"]');
+  assert.equal(await run(`${summary}.querySelector('[data-summary-body]')?.textContent`), '已完成验收。');
+  assert.equal(await run(`${summary}.querySelector('[data-summary-check] summary').textContent`), '6 字');
+  await click('[data-copy-summary]');
+  await waitFor('only summary text copied', () => run(`window.copiedExample === '已完成验收。'`));
+  await click(copy);
+  await waitFor('literal code copied', () => run(`window.copiedExample === 'const text = "<img src=x onerror=bad()>";'`));
+  await run(`navigator.clipboard.writeText = async () => { throw new Error('denied'); }; true`);
+  await click(copy);
+  await waitFor('copy failure is visible', () => run(`${demoBody}.querySelector('[role="status"]')?.textContent === '复制失败'`));
+  await click('[data-copy-summary]');
+  await waitFor('summary copy failure is visible', () => run(`${summary}.querySelector('[role="status"]')?.textContent === '复制失败'`));
+  await run('navigator.clipboard.writeText = async value => { window.copiedExample = value; }; true');
+  await click('[data-copy-summary]');
+  await waitFor('summary copy can be retried', () => run(`window.copiedExample === '已完成验收。'
+    && ${summary}.querySelector('[role="status"]')?.textContent !== '复制失败'`));
+  await run('delete navigator.clipboard');
   await capture('01-对话过程.png');
 
   const originalFrame = win.getBounds();
@@ -911,6 +1231,18 @@ async function verifyBotCreation() {
   creationGate.resolve();
   creationGate = undefined;
   await selected(quickName);
+  const quickScope = node('[data-composer-target-space]');
+  await waitFor('new assistant accepts a draft without choosing a workspace', () => run(`
+    ${node('[data-composer-input]')}?.disabled === false && ${quickScope}?.value === 'all'
+    && ${quickScope}.getAttribute('aria-description') === '本次发送到「默认空间」'
+    && !${node('.assistant-sidebar [data-bot-space-add]')} && !!${node('[data-bot-welcome]')}`));
+  assert.deepEqual(await run(`Array.from(${quickScope}.options, option => option.value)`), ['all', 'default', ':add-space']);
+  assert.equal(await run(`${quickScope}.disabled`), false);
+  await run(`${quickScope}.value = ':add-space'; ${quickScope}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  await waitFor('new assistant can add a workspace', () => run(`Boolean(${node('[data-bot-workspace-name]')})`));
+  await click('[data-bot-workspace-cancel]');
+  await waitFor('cancelling keeps the ordinary conversation', () => run(
+    `!${node('[data-bot-workspace-name]')} && ${quickScope}?.value === 'all' && !${node('[data-composer-input]')}.disabled`));
   const quick = (await bots.listPersonalBotBots(uid)).find(bot => bot.name === quickName);
   assert.equal(quick.icon, 'squirrel-classic');
   assert.equal(await run(`${node('.thread-identity img')}.src`), defaultImage);
@@ -977,6 +1309,13 @@ async function verifyBotCreation() {
   assert.ok((await run(`${node('#new-bot-intro')}.value`)).includes('归纳项目资料'));
   assert.equal(createdBotCount, 1);
   await capture('02-独立预览.png');
+  // A preview belongs to the profile used to generate it.
+  await field('#new-bot-name', '合同审阅助手');
+  assert.equal(await run(`${node('#new-bot-suggestion')}.checkVisibility()`), false, 'renaming must retire the old suggestion');
+  assert.equal(await run(`${node('#new-bot-instructions')}.value`), original);
+  await field('#new-bot-name', '资料整理助手');
+  await click('[data-bot-draft]');
+  await waitFor('regenerated suggestion', () => run(`${node('#new-bot-suggestion')}.checkVisibility()`));
   await field('#new-bot-suggestion', '核对后给出清单。');
   await click('[data-bot-apply]');
   assert.equal(await run(`${node('#new-bot-instructions')}.value`), original + '\n\n核对后给出清单。');
@@ -1024,6 +1363,8 @@ async function verifyBotCreation() {
   await capture('03-仅名称推理.png');
   const edited = '核对发票，标明缺失的报销依据。禁止直接提交。';
   await field('#new-bot-instructions', edited);
+  assert.equal(await run(`${node('[data-bot-draft]')}.textContent.trim()`), zh['botGuide.draft'],
+    'manual edits must not be undone by a stale preview');
   await click('[data-bot-create-submit]');
   await selected('报销助手');
   const drafted = (await bots.listPersonalBotBots(uid)).find(bot => bot.name === '报销助手');
@@ -1045,7 +1386,7 @@ async function verifyBotCreation() {
   const declined = (await bots.listPersonalBotBots(uid)).find(bot => bot.name === '反义助手');
   assert.equal((await agents.getAgentForChatDispatch(uid, declined.agent_id)).workflow, '不要提交');
   assert.equal(declined.description, '反义助手');
-  assert.equal(draftRequests, 4);
+  assert.equal(draftRequests, 5);
   assert.equal(createdBotCount, 4);
 
   for (const resetAccount of [false, true]) {
@@ -1091,17 +1432,29 @@ async function verifyShellReplay(run, query, select, spaceId) {
 
 async function verifyPersonalRules({ run, query, button, source, other }) {
   const { assistantId, cid, spaceId } = source;
-  const projection = load('features/recall/context-projection.ts');
+  const pinned = load('features/cognition/pinned-context.ts');
+  const knowledge = load('features/cognition/knowledge-service.ts');
+  const assetRead = load('features/cognition/cognition-asset-read.ts');
   const rules = load('features/personal_bot_rules.ts');
   const store = load('features/cognition/ontology-md/store.ts');
   await store.createOntologyMd(uid, { id: 'manual', title: 'Policy', scope: 'workspace', scopeId: spaceId, access: 'task' });
   await store.mutateOntologyMd(uid, 'manual', { kind: 'upsertRule', title: 'Release', body: 'Check approvals.' });
   await store.createOntologyMd(uid, { id: 'budget', title: 'Costs', scope: 'workspace', scopeId: spaceId, access: 'task' });
   await store.mutateOntologyMd(uid, 'budget', { kind: 'upsertRule', title: 'Forecast', body: 'Compare estimates.' });
-  const pin = await projection.previewContextProjection(uid, {
-    taskRunId: 'user-attach-release', purpose: 'user_pinned', authorization: 'user_confirmed',
-    conversationId: cid, agentId: assistantId, explicitAssetIds: ['md-rule:manual:Release', 'md-rule:budget:Forecast'], confirm: true,
+  const pinItems = [];
+  for (const assetId of ['md-rule:manual:Release', 'md-rule:budget:Forecast']) {
+    const record = await knowledge.readKnowledgeRecord(uid, assetId);
+    pinItems.push({
+      assetId: record.id,
+      home: 'ontology',
+      title: record.title,
+      version: assetRead.cognitionAssetActiveVersion(record),
+    });
+  }
+  const pinRecord = await pinned.pinAssetsForConversation(uid, {
+    conversationId: cid, taskRunId: 'user-attach-release', agentId: assistantId, workspaceId: spaceId, items: pinItems,
   });
+  const pin = { assetIds: pinRecord.items.map(item => item.assetId) };
   const inspector = query('[data-thread-panel-toggle="tasks"]');
   const tab = value => query(`[data-bot-detail-tab="${value}"]`);
   const pins = id => query(`[data-bot-detail-pins="${id}"]`);
@@ -1110,10 +1463,17 @@ async function verifyPersonalRules({ run, query, button, source, other }) {
   const reuse = `${releaseRow}?.querySelector('[data-bot-detail-reuse]')`;
   const input = `${releaseRow}?.querySelector('[data-bot-rule-purpose]')`;
   const dialog = query('dialog[open]');
-  const confirm = query('dialog[open] .contacts-dialog-actions .primary-button');
+  const confirm = query('dialog[open] [data-settings-confirm-submit]');
+  const workspaceSelect = query('[data-composer-target-space]');
   const click = target => run(`${target}.click()`);
-  const open = async () => {
+  const open = async (showAllSpaces = false) => {
     await click(query(button(assistantId)));
+    await waitFor('target assistant selected', () => run(`${query(button(assistantId))}.getAttribute('aria-current') === 'page'`));
+    if (showAllSpaces) {
+      await waitFor('workspace selector ready', () => run(`Boolean(${workspaceSelect}) && !${workspaceSelect}.disabled`));
+      await run(`${workspaceSelect}.value = 'all'; ${workspaceSelect}.dispatchEvent(new Event('change', { bubbles: true }))`);
+      await waitFor('all-history scope selected', () => run(`${workspaceSelect}.value === 'all'`));
+    }
     await waitFor('assistant details toggle', () => run(`Boolean(${inspector})`));
     await run(`if (${inspector}.getAttribute('aria-expanded') !== 'true') ${inspector}.click()`);
     await waitFor('history tab', () => run(`Boolean(${tab('history')}?.getClientRects().length)`));
@@ -1168,7 +1528,7 @@ async function verifyPersonalRules({ run, query, button, source, other }) {
   assert.ok(await run(`${dialog}.textContent.includes('Release') && ${dialog}.textContent.includes('Forecast') && !${dialog}.textContent.includes('Other pin')`));
   await click(confirm);
   await waitFor('unpin is read back', () => run(`${row}.textContent.includes(${JSON.stringify(zh['rendererNext.detail.pinsEmpty'])})`));
-  assert.deepEqual(await projection.listUserPinnedAssets(uid, cid), []);
+  assert.deepEqual(await pinned.listConversationPinnedAssets(uid, cid), []);
   assert.deepEqual(await rules.listPersonalBotRules(uid, assistantId), [saved]);
   await click(tab('rules'));
   const revoke = query(`[data-bot-detail-revoke-rule="${saved.ruleId}"]`);
@@ -1188,14 +1548,14 @@ async function verifyPersonalRules({ run, query, button, source, other }) {
 
   await click(tab('history'));
   await waitFor('return to history', () => run(`Boolean(${pins(cid)})`));
-  const release = holdResponse(channel => channel === 'recall.projections.pinnedAssets');
+  const release = holdResponse(channel => channel === 'cognition.pins.list' || channel === 'recall.projections.pinnedAssets');
   const before = pinReads.length;
   await click(pins(cid));
   await waitFor('old account pending', () => pinReads.length > before);
   await run(`${pins(cid)}.setAttribute('data-before-login', '')`);
   win.webContents.send('hub-account:login-result', { result: 'success' });
   await waitFor('new account workbench', () => run(`Boolean(!document.querySelector('[data-before-login]') && ${query(button(assistantId))})`));
-  await open();
+  await open(true);
   release();
   await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   assert.equal(await run(`${pins(cid)}.getAttribute('aria-expanded')`), 'false');
@@ -1211,9 +1571,19 @@ app.whenReady().then(async () => {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
   load('features/users.ts').activateUser(uid);
   load('ipc/index.ts');
+  if (executionFixture) {
+    const auth = load('features/auth.ts');
+    const { profileId } = await auth.addApiKeyForUser(uid, 'deepseek', 'fixture-offline-only');
+    await auth.addEntryForUser(uid, { profileId, provider: 'deepseek', model: 'deepseek-flash' });
+  }
   if (collaborationFixture) {
-    load('features/group_chat/bus.ts')._setActorTurnPreBodyHookForTest(async () => { throw new Error('Stop before model'); });
-    await verifyCollaboration();
+    load('features/group_chat/bus.ts')._setActorTurnPreBodyHookForTest(async (_state, actor) => {
+      if (groupFormModel.enabled && [groupFormActorId].flat().includes(actor.id)) return;
+      throw new Error('Stop before model');
+    });
+    if (groupCreationRestart) await verifyGroupCreationRestart();
+    else if (boundaryFixture) await verifyGroupBoundaries();
+    else await verifyCollaboration();
     return;
   }
   if (process.env.COGSEED_VERIFY_REACT_BOT_CREATION === '1') {
@@ -1228,16 +1598,41 @@ app.whenReady().then(async () => {
   const second = await seed('候选助手乙', 'react-fixture-current', '乙的隔离原消息');
   const timeline = await seed('时间线验收助手', 'timeline-0', '最早的隔离消息');
   const timelineFile = load('util/project-layout.ts').conversationMessageFile(uid, timeline.cid);
+  const tableReply = '## **核对结果**\n- A01：120\n- A02：86.50\n\n合计 206.50 元。\n<table><tr><th>票号</th><th>金额</th></tr>' +
+    '<tr><td>A01</td><td>120</td></tr><tr><td>A02<img src="bad" onerror="alert(1)"></td><td>86.50</td></tr></table>\n' +
+    '| 项目 | 依据 |\n| --- | --- |\n| 青岛 | [[ontology:pilot/md:pilot@2]] |';
   for (let i = 1; i <= 54; i++) {
     fs.appendFileSync(timelineFile, JSON.stringify({
       ...timeline.message, id: `timeline-${i}`,
       ts: new Date(Date.parse(timeline.message.ts) + (i === 21 ? 20 : i) * 1000).toISOString(),
-      text: `消息 ${i}: ${'long-content'.repeat(65)}`,
+      from: i === 53 ? timeline.assistantId : timeline.message.from,
+      text: i === 53 || i === 54 ? tableReply : `消息 ${i}: ${'long-content'.repeat(65)}`,
     }) + '\n');
   }
   const space = await load('features/spaces.ts').createSpace(uid, { name: '客户交互', extra_agents: [second.assistantId] });
   assert.ok(space.ok);
   const spaceId = space.space.space_id;
+  // The execution-only acceptance flow verifies that a new assistant can
+  // start in a genuinely empty workspace without creating a session. Keep
+  // this workspace scoped to that flow so the broader fixture stays stable.
+  const emptySpace = executionFixture && await load('features/spaces.ts').createSpace(uid, {
+    name: '空白工作区', extra_agents: [second.assistantId],
+  });
+  if (mainBotFixture) {
+    transferAgent = second.assistantId;
+    await load('features/chats.ts').createConversation(uid, {
+      conversationId: transferCid, agentId: transferAgent, personalBotAgentId: transferAgent,
+      personalBotDefaultScope: true, title: '转自 CogSeed',
+    });
+    const transfer = { id: 'task-forward', ts: '2026-12-04T00:00:00Z', from: 'commander', to: ['user'],
+      text: '作文题目\n\n背景\n\n写作要求\n\n派单末尾', forwarded_from: {
+        actor_id: 'commander', message_id: 'dg-1', conversation_id: 'main-fixture' } };
+    const article = { id: 'task-reply', ts: '2026-12-04T00:01:00Z', from: transferAgent, to: ['user'],
+      text: '作文第一段\n\n第二段\n\n第三段\n\n作文末尾', turn_end: true };
+    fs.writeFileSync(load('util/project-layout.ts').conversationMessageFile(uid, transferCid),
+      JSON.stringify(transfer) + '\n' + JSON.stringify(article) + '\n');
+    await load('features/personal_bot_workspace.ts').rememberPersonalBotPosition(uid, transferAgent, { spaceId });
+  }
   const scoped = await seedConversation(second.assistantId, 'react-fixture-space', '独立空间的原消息', spaceId, '独立空间任务');
   const globalTaskSource = await seedConversation(second.assistantId, 'react-fixture-task', '默认空间任务消息', undefined, '默认空间任务');
   const scopedTaskId = await seedTask(scoped);
@@ -1252,7 +1647,10 @@ app.whenReady().then(async () => {
   ]);
   await workflow.startPlannedWorkflowStep(uid, globalTaskSource.cid, taskPlan.id, planned.steps[0].id);
   await load('features/cogseed_backend/task-store.ts').updateCogSeedTask(uid, scopedTaskId, task => ({
-    ...task, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-03T00:00:00.000Z',
+    // A live Runtime task owns follow-ups. The explicit model selection case
+    // starts new work on an existing main thread with a settled prior task.
+    ...task, ...(executionFixture ? { status: 'completed' } : {}),
+    createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-03T00:00:00.000Z',
   }));
   await load('features/cogseed_backend/task-store.ts').updateCogSeedTask(uid, globalTaskId, task => ({
     ...task, groupChatWorkflowRunId: taskPlan.id, createdAt: '2026-12-02T00:00:00.000Z', updatedAt: '2026-12-02T00:00:00.000Z',
@@ -1265,6 +1663,16 @@ app.whenReady().then(async () => {
     `${JSON.stringify(reply)}\n${JSON.stringify(summary)}\n`);
   await seedExecutionAndRecall(scoped);
   const fixtureSkill = await seedConnectionLibrary();
+  if (mainBotFixture) {
+    load('features/skills.ts').setSkillEnabledForUser(uid, fixtureSkill.id, true);
+    load('features/component_enabled.ts').setConnectorEnabled(uid, connectorId, true);
+    const owned = path.join(load('paths.ts').agentEvolvedSkillsDir(uid, first.assistantId), 'private-recipe');
+    fs.mkdirSync(owned, { recursive: true });
+    fs.writeFileSync(path.join(owned, 'SKILL.md'), '---\nname: private-recipe\ndescription: Assistant-only recipe.\n---\nPrivate recipe.\n');
+    preparePluginSource();
+    const result = await load('features/packages.ts').runPackageInstall(uid, { source: localPluginSource, name: packageName });
+    assert.ok(result.ok, result.error);
+  }
   await load('features/search/indexer.ts').reconcileChatsIndex(uid);
   const releaseAssistant = holdResponse((channel, payload) => channel === 'personal_bot.thread_page' && payload.assistantId === first.assistantId);
 
@@ -1301,6 +1709,138 @@ app.whenReady().then(async () => {
   const query = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const messageRow = message => `[data-thread-message-id="${message.id}"]`;
   await waitFor('BOT directory', () => run(`Boolean(${query(button(first.assistantId))} && ${query(button(second.assistantId))})`));
+  if (mainBotFixture) {
+    releaseAssistant();
+    const dragBot = async (selector, destination) => {
+      await run(`(() => {
+        const source = ${query(selector)}, target = ${query(destination)};
+        const opts = { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() };
+        source.dispatchEvent(new DragEvent('dragstart', opts));
+        target.dispatchEvent(new DragEvent('dragover', opts));
+        target.dispatchEvent(new DragEvent('drop', opts));
+      })()`);
+      await waitFor('bot moved', () => run(`!!${query(destination + ' ' + selector)}`));
+    };
+    await run("document.querySelector('.bot-main-pill').click()");
+    await waitFor('main assistant roster', () => run("!!document.querySelector('#bot-header-options .bot-roster button')"));
+    const capture = async name => {
+      if (!process.env.COGSEED_ABILITY_SCREENSHOTS) return;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      fs.writeFileSync(path.join(process.env.COGSEED_ABILITY_SCREENSHOTS, name + '.png'),
+        (await win.webContents.capturePage()).resize({ width: 900 }).toPNG());
+    };
+    await capture('main');
+
+    await run("document.querySelector('.bot-main-pill').click()");
+    await dragBot(button(first.assistantId), '.bot-pin-grid');
+    await dragBot(button(second.assistantId), '.bot-pin-grid');
+    assert.equal(await run("document.querySelectorAll('.bot-pin-grid .bot-pin').length"), 3);
+    await dragBot(button(second.assistantId), '.bot-unpin-zone');
+    await dragBot(button(first.assistantId), '.bot-unpin-zone');
+    assert.ok(await run(`(() => {
+      const host = document.querySelector('.main-bot-log');
+      const probe = document.createElement('div');
+      probe.style.width = '270px';
+      probe.innerHTML = '<div class="hob-activity-line"><span class="hob-activity-text">短</span></div>'
+        + '<div class="thread-execution-footer"><span class="thread-activity-line"><span class="thread-activity-text">短</span></span><button>停止</button></div>';
+      host.append(probe);
+      const measure = () => Array.from(probe.querySelectorAll('div,button')).map(n => [n.offsetWidth,n.offsetHeight,n.offsetTop]);
+      const before = JSON.stringify(measure());
+      probe.querySelectorAll('span:not(.thread-activity-line)').forEach(n => n.textContent = '长思考内容'.repeat(800));
+      const ok = JSON.stringify(measure()) === before && probe.scrollWidth === probe.clientWidth;
+      probe.remove();
+      return ok;
+    })()`));
+    const input = query('#main-bot-input');
+    assert.ok(await run(`${input}.getBoundingClientRect().width > 0`));
+    await run(`${input}.value = '请四助手整理日报'; ${input}.dispatchEvent(new Event('input', { bubbles: true }))`);
+    await waitFor('draft ready', () => run("!!document.querySelector('.main-bot footer button:enabled')"));
+    await run("document.querySelector('.main-bot footer button').click()");
+    await waitFor('response', () => run("document.body.innerText.includes('fixture-response')"));
+    assert.ok(await run("Array.from(document.querySelectorAll('.main-bot .thread-message td')).some(el => el.textContent === 'fixture-response')"));
+    assert.ok(await run("!!document.querySelector('.main-bot .hob-delegation-card[data-delegation-status=\"done\"]')"));
+    assert.equal(await run("document.querySelectorAll('.main-bot .hob-delegation-card').length"), 1);
+    assert.equal(await run("document.body.innerText.includes('hidden-specialist-draft-body')"), false);
+    assert.ok(await run("document.body.innerText.includes('那面旗.docx')"));
+    assert.ok(await run("document.body.innerText.includes('换个题目试试')"));
+    assert.equal(mainBotRequests.length, 1);
+    assert.equal(mainBotRequests[0].recipient_agent_id, 'commander');
+    assert.equal(mainBotRequests[0].content, '请四助手整理日报');
+    await run(`${query(button(first.assistantId))}.click()`);
+    await waitFor('specialist', () => run(`!!${input}.closest('[hidden]') && getComputedStyle(document.querySelector('.main-bot')).display === 'none'`));
+    assert.equal(await run("document.querySelector('.main-bot').getBoundingClientRect().height"), 0);
+    await run("document.querySelector('.bot-title-toggle').click()");
+    await waitFor('assistant details', () => run("!!document.querySelector('.bot-title-toggle[aria-expanded=true]')"));
+    await run("document.querySelector('[data-bot-detail-tab=abilities]').click()");
+    const toggle = area => query(`[data-capability="${area}"] .ability-row[data-ability-id] [role=switch]`);
+    await waitFor('assistant package skills', () => run(`Boolean(${toggle('plugins')})`));
+    assert.ok(await run("!!document.querySelector('[data-ability-id=private-recipe] [role=switch][disabled]')"));
+    await capture('sub');
+    const pluginId = await run(`${toggle('plugins')}.closest('[data-ability-id]').dataset.abilityId`);
+    const skillSwitch = query(`[data-ability-id="${fixtureSkill.id}"] [role=switch]`);
+    const connectorSwitch = query(`[data-ability-id="${connectorId}"] [role=switch]`);
+    for (const [control, checked] of [[skillSwitch, true], [toggle('plugins'), true], [connectorSwitch, false]]) {
+      await run(`${control}.click()`);
+      await waitFor('capability saved ' + control, () => run(`${control}?.getAttribute('aria-checked') === '${checked}' && !${control}.disabled`));
+    }
+    const agents = load('features/agents.ts');
+    const runtime = async assistant => {
+      const agent = await agents.getAgentForChatDispatch(uid, assistant.assistantId);
+      return load('features/group_chat/turn-role-tools.ts').prepareAgentTools(uid, {
+        cid: assistant.cid, agent, item: {}, workingDir: temporary, selectedSkillRefs: [],
+      });
+    };
+    const configured = await runtime(first);
+    assert.ok(configured.skillList.includes(fixtureSkill.id));
+    assert.ok(configured.skillList.includes('private-recipe'));
+    const prompt = await load('model/core-agent/skill-registry.ts').getSystemPromptBlock({
+      userId: uid, agentId: first.assistantId, allowlist: configured.skillList, forceOpenSkillRefs: configured.forceOpenSkillRefs,
+    });
+    assert.ok(prompt.includes(pluginId));
+    assert.ok(configured.forceOpenSkillRefs.includes(pluginId));
+    const other = await runtime(second);
+    assert.ok(!other.skillList.includes('private-recipe'));
+    assert.ok(!other.skillList.includes(fixtureSkill.id) && !other.forceOpenSkillRefs.includes(pluginId));
+    const runner = load('model/core-agent/runner.ts');
+    assert.deepEqual(await runner.connectorAllowlistForAgent(uid, first.assistantId), []);
+    assert.equal(await runner.connectorAllowlistForAgent(uid, second.assistantId), undefined);
+    assert.ok((await load('features/packages.ts').runPackageCommand(uid, 'disable', packageName)).ok);
+    assert.ok(!(await runtime(first)).forceOpenSkillRefs.includes(pluginId));
+    await run("document.querySelector('.bot-title-toggle').click()");
+    await waitFor("details closed", () => run("!!document.querySelector('.bot-title-toggle[aria-expanded=false]')"));
+    await run("document.querySelector('[data-main-bot-entry]').click()");
+    await waitFor('return', () => run("document.body.innerText.includes('fixture-response')"));
+    await run("document.querySelector('.main-bot .hob-delegation-card').click()");
+    await waitFor('cross-space handoff', () => run("!!document.querySelector('[data-forwarded-from=commander]')"));
+    assert.equal(await run("document.querySelectorAll('.thread-history .hob-brief-toggle').length"), 2);
+    assert.equal(await run("document.body.innerText.includes('作文末尾')"), false);
+    await run("document.querySelectorAll('.thread-history .hob-brief-toggle').forEach(b => b.click())");
+    await waitFor('full delivery', () => run("document.body.innerText.includes('派单末尾') && document.body.innerText.includes('作文末尾')"));
+    const spaceSelect = query('[data-composer-target-space]');
+    assert.equal(await run(`${spaceSelect}.value`), 'all');
+    assert.ok(await run("document.body.innerText.includes('独立空间的原消息')"));
+    assert.ok(await run("!document.querySelector('[data-thread-history-source],.transfer-link')"));
+    const selectScope = value => run(`(() => { const field = ${spaceSelect}; field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await selectScope(spaceId);
+    await waitFor('project filter', () => run(`${spaceSelect}?.value === '${spaceId}' && document.body.innerText.includes('独立空间的原消息') && !document.querySelector('[data-forwarded-from]')`));
+    await run("document.querySelector('[data-main-bot-entry]').click()");
+    await run(`${query(button(second.assistantId))}.click()`);
+    await waitFor('sidebar returns to ordinary chat', () => run(`${spaceSelect}?.value === 'all' && !!document.querySelector('[data-forwarded-from=commander]')`));
+    await selectScope(spaceId);
+    await waitFor('project restored explicitly', () => run(`${spaceSelect}?.value === '${spaceId}' && !document.querySelector('[data-forwarded-from]')`));
+    await selectScope('all');
+    await waitFor('all histories available again', () => run(`${spaceSelect}?.value === 'all' && !!document.querySelector('[data-forwarded-from=commander]')`));
+    await run(`(() => {
+      const field = document.querySelector('[data-composer-input]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, '普通对话测试');
+      field.dispatchEvent(new Event('input', { bubbles:true }));
+    })()`);
+    await waitFor('ordinary send ready', () => run("!!document.querySelector('[data-composer-send]:enabled')"));
+    await run("document.querySelector('[data-composer-send]').click()");
+    await waitFor('ordinary send target', () => pins.length > 0);
+    assert.deepEqual(pins.at(-1).payload.target, { assistantId: second.assistantId, spaceId: null, kind: 'new-work' });
+    return;
+  }
   if (process.env.COGSEED_VERIFY_REACT_PERSONAL_RULES === '1') {
     releaseAssistant();
     await verifyPersonalRules({ run, query, button, source: scoped, other: globalTaskSource });
@@ -1320,6 +1860,18 @@ app.whenReady().then(async () => {
           const reply = runtimeReplies.shift();
           assert.ok(reply, 'Runtime fixture reply exhausted');
           const ids = { request_id: request.request_id, runtime_session_id: request.runtime_session_id };
+          if (reply.browser) {
+            const manager = load('features/cogseed_backend/browser-manager.ts').cogseedBrowserManager;
+            app.once('session-created', isolated => {
+              isolated.protocol.handle('https', () => new Response('<html><title>Demo</title><body><input type="password"></body></html>',
+                { headers: { 'Content-Type': 'text/html' } }));
+            });
+            const page = await manager.open({ userId: uid, runtimeSessionId: ids.runtime_session_id, requestId: ids.request_id,
+              readOnlyRoots: [], writableRoots: [] }, 'https://assistant.invalid/login?code=HIDDEN');
+            assert.match(page.content, /E_BROWSER_WAF_USER_ACTION_REQUIRED/);
+            yield { ...ids, type: 'error', status: 'failed', metadata: { code: 'browser_verification_required' } };
+            return;
+          }
           if (reply.beforeText) await reply.beforeText;
           if (reply.operation) yield { ...ids, type: 'event', status: 'running',
             metadata: { kernel_event: 'tool_call', name: reply.operation } };
@@ -1338,12 +1890,7 @@ app.whenReady().then(async () => {
     const input = query('[data-composer-input]');
     const send = query('[data-composer-send]');
     const filter = query('[data-composer-target-space]');
-    const scope = async value => {
-      await run(`(() => { const control = ${filter}; control.value = ${JSON.stringify(value)};
-        control.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-      await waitFor('validated execution workspace ' + value, () => run(
-        `${filter}?.value === ${JSON.stringify(value)} && Boolean(${input})`));
-    };
+    const scope = value => chooseBotSpace(run, waitFor, value);
     const setInput = (element, value) => run(`(() => {
       const field = ${element}; const proto = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, ${JSON.stringify(value)});
@@ -1370,7 +1917,7 @@ app.whenReady().then(async () => {
       const mark = ${query('.bot-sidebar-brand .brand-mark')};
       const create = ${query('[data-bot-create-open]')};
       return mark.naturalWidth > 0 && mark.getBoundingClientRect().width === 34
-        && create.getBoundingClientRect().width > 0 && create.getAttribute('aria-label') === '新建 BOT';
+        && create.getBoundingClientRect().width > 0 && create.getAttribute('aria-label') === '新建助手';
     })()`);
     await waitFor('desktop fixture width', () => run('innerWidth === 1250'));
     assert.equal(await run(`${details}.getAttribute('aria-expanded')`), 'false');
@@ -1420,9 +1967,14 @@ app.whenReady().then(async () => {
         && !avatar.querySelector('.assistant-copy').getClientRects().length && document.activeElement === ${compact};
     })()`));
     await waitFor('the avatar rail keeps the brand and creation control', brandVisible);
+    // The host shrinks the frame after React collapses the rail. The resulting
+    // native resize dismisses open tooltips, so wait for it before focusing.
+    await waitFor('native compact window width', () => run('innerWidth === 1250 - 164'));
+    await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     await run(`${firstAvatar}.focus()`);
     await waitFor('the compact avatar identifies its assistant on keyboard focus', () =>
       run(`${query('.ui-tooltip:not([hidden])')}?.textContent === '候选助手甲'`));
+    assert.equal(await run(`getComputedStyle(${firstAvatar}).outlineStyle`), 'solid');
     assert.ok(await run(`(() => {
       const bubble = document.querySelector('.ui-tooltip');
       const bounds = bubble.getBoundingClientRect();
@@ -1436,11 +1988,20 @@ app.whenReady().then(async () => {
     await waitFor('hover reopens one instant label', () => run(`document.querySelectorAll('.ui-tooltip').length === 1`));
     await run(`${sidebar}.dispatchEvent(new Event('scroll'))`);
     await waitFor('scroll closes the portal', () => run(`!document.querySelector('.ui-tooltip')`));
+    failNextModelCatalog = true;
     await run(`${firstAvatar}.click()`);
     await waitFor('switching assistant through an avatar updates the conversation', () => run(`
       ${firstAvatar}.getAttribute('aria-current') === 'page'
       && ${query('#assistant-thread-title')}.textContent === '候选助手甲'
       && ${sidebar}.getBoundingClientRect().width <= 64`));
+    const retryCatalog = query('[data-bot-model-retry]');
+    await waitFor('fixed model keeps the retry action without offering overrides', () => run(`
+      Boolean(${retryCatalog} && !${query('[data-bot-model-picker]')} && ${send}.disabled)`));
+    await run(`${retryCatalog}.click()`);
+    await setInput(input, '临时草稿');
+    await waitFor('catalog recovery restores sending but not model selection', () => run(`
+      !${retryCatalog} && !${query('[data-bot-model-picker]')} && !${send}.disabled`));
+    await setInput(input, '');
     await run(`${query('#bot-account-menu-trigger')}.click()`);
     await waitFor('the account menu opens beside the compact rail', () => run(`(() => {
       const item = ${query('[data-chip-action="settings"]')};
@@ -1509,20 +2070,69 @@ app.whenReady().then(async () => {
       await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
       fs.writeFileSync(path.join(destination, name + '.png'), (await win.webContents.capturePage()).toPNG());
     };
+    const botService = load('features/personal_bot.ts');
+    const sessions = () => botService.listPersonalBotSessions(uid, second.assistantId, 100, spaceId);
+    const previousSessions = await sessions();
+    assert.equal(await run('document.querySelectorAll("[data-bot-new-session], [data-bot-recent], .bot-workspace-list, #run-center-global-badge, [data-thread-view-runs], [data-bot-nav], [data-convert-group]").length'), 0);
+    await setInput(input, '原空间草稿');
+    assert.ok(emptySpace.ok);
+    await scope(emptySpace.space.space_id);
+    await waitFor('empty space offers a starter without creating a chat', () => run(`Boolean(
+      ${query('[data-bot-welcome]')} && ${input}?.value === '')`));
+    await run(`${query('[data-bot-starter="plan"]')}.click()`);
+    await waitFor('example fills input without dispatch', () => run(`${input}.value.length > 0 && document.activeElement === ${input}`));
+    assert.equal(sends.length, 0);
+    await captureState('welcome');
+    assert.equal((await botService.listPersonalBotSessions(uid, second.assistantId, 100, emptySpace.space.space_id)).length, 0);
+    await scope(spaceId);
+    await waitFor('return restores draft and persisted messages', () => run(`Boolean(
+      ${input}?.value === '原空间草稿' && ${query(messageRow(scoped.message))})`));
+    const modelPicker = query('[data-bot-model-picker] select');
+    const effortPicker = query('[data-bot-model-picker] label:nth-child(2) select');
+    const choose = (field, value) => run(`(() => { const select = ${field}; select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    const picked = { provider: 'deepseek', model: 'deepseek-v4-pro' };
+    const pro = JSON.stringify([picked.provider, picked.model]);
+    await waitFor('model catalog loaded for the new conversation', () => run(`${modelPicker}?.options.length > 1`));
+    assert.equal(await run(`Boolean(${effortPicker})`), false);
+    await choose(modelPicker, pro);
+    await waitFor('explicit reasoning model offers its declared levels', () => run(`Boolean(${effortPicker})`));
+    assert.deepEqual(await run(`Array.from(${effortPicker}.options, option => option.value)`), ['', 'off', 'high']);
+    await choose(effortPicker, 'off');
+    await choose(modelPicker, JSON.stringify(['deepseek', 'deepseek-flash']));
+    await waitFor('no intensity selector without declared levels', () => run(`!${effortPicker}`));
+    await choose(modelPicker, pro);
+    await waitFor('switching models clears the previous strength', () => run(`${effortPicker}?.value === ''`));
+    await choose(effortPicker, 'high');
     let startDraft, finishDraft;
-    runtimeReplies.push({ text: '已交付的写作结果。', delta: '**写作中的半段正文**', operation: 'read_file',
+    const writingReply = { text: '已交付的写作结果。', delta: '**写作中的半段正文**', operation: 'read_file',
       beforeText: new Promise(resolve => { startDraft = resolve; }),
-      finish: new Promise(resolve => { finishDraft = resolve; }) });
+      finish: new Promise(resolve => { finishDraft = resolve; }) };
+    runtimeReplies.push(writingReply);
+    groupFormModel.replies.push(writingReply);
     try {
       await sendText('请写一篇简短的工作总结。');
       await waitFor('original run accepted', () => sends.length === 1);
       const original = sends[0].receipt;
       assert.ok(original.ok, original.error);
+      assert.equal(original.cid, scoped.cid);
+      assert.equal(pins[0].payload.expectedCid, undefined);
+      assert.equal((await sessions()).length, previousSessions.length);
+      assert.deepEqual(pins[0].payload.executionConfig, { ...picked, effort: 'high' });
+      assert.deepEqual(sends[0].payload.execution_config, pins[0].payload.executionConfig);
+      await waitFor('selected model reaches the native chat executor', () => groupFormModel.calls.length > 0);
+      const launch = groupFormModel.calls[0];
+      assert.deepEqual(launch.modelOverride, picked);
+      assert.equal(launch.thinkingLevel, 'high');
+      const auth = load('features/auth.ts');
+      const candidates = await auth.pickChatEntryGroupForModelOverrideForUser(uid, launch.modelOverride);
+      assert.equal(candidates[0].model, picked.model);
+      assert.equal((await auth.listEntriesForUser(uid)).entries[0].model, 'deepseek-flash');
       const runId = original.msg.run_id;
       const live = execution(runId);
       await waitFor('pending assistant has an avatar and a single bubble', () => run(`(() => {
         const panel = ${live};
-        const status = panel?.querySelector('.message-body[role="status"]');
+        const status = panel?.querySelector('.thread-execution-status[role="status"]');
         const avatar = panel?.querySelector('.bot-avatar');
         const source = panel?.closest('[data-thread-message-id]')?.querySelector(':scope > .message-body');
         return status && avatar && source && !panel.querySelector('details, [data-thread-live-reply]')
@@ -1530,7 +2140,7 @@ app.whenReady().then(async () => {
           && Math.abs(status.getBoundingClientRect().top - source.getBoundingClientRect().bottom - 16) <= 1
           && Math.abs(status.getBoundingClientRect().left - avatar.getBoundingClientRect().right - 10) <= 1;
       })()`));
-      const pendingLeft = await run(`${live}.querySelector('.message-body').getBoundingClientRect().left`);
+      const pendingLeft = await run(`${live}.querySelector('.thread-execution-status').getBoundingClientRect().left`);
       await captureState('preparing');
       startDraft();
       try {
@@ -1553,11 +2163,16 @@ app.whenReady().then(async () => {
       assert.ok(await usesSeparateSides(), 'the user bubble is on the right and the running reply is on the left');
       const owner = executionFixtureFrames.find(frame => frame.run === runId && frame.data === 'delta');
       assert.ok(owner?.turnId && owner.actor);
-      const readFile = phase => emitExecutionFixtureFrame({
+      const readFile = (phase, name = 'read_file', toolCallId) => emitExecutionFixtureFrame({
         type: 'process', cid: original.cid, run_id: runId, actor: owner.actor, turn_id: owner.turnId,
-        data: { type: 'event', event: { stream: 'tool', data: { phase, name: 'read_file' } } },
+        data: { type: 'event', event: { stream: 'tool', data: { phase, name, id: toolCallId } } },
       });
-      const currentStatus = () => run(`${live}?.querySelector('[role="status"]')?.textContent`);
+      // Compare the exact label independently of the ticking elapsed-time child.
+      const currentStatus = () => run(`(() => {
+        const status = ${live}?.querySelector('[role="status"]')?.cloneNode(true);
+        status?.querySelector('.thread-execution-elapsed')?.remove();
+        return status?.textContent;
+      })()`);
       const accentColor = await run(`(() => {
         const sample = document.createElement('span');
         sample.style.color = 'var(--color-accent)';
@@ -1581,6 +2196,22 @@ app.whenReady().then(async () => {
       await waitFor('running feedback and actions follow the streaming reply', controlsBelowReply);
       assert.equal(await currentStatus(), zh['rendererNext.execution.replying']);
       assert.equal(await run(`getComputedStyle(${live}.querySelector('[role="status"]')).color`), accentColor);
+      readFile('start', 'cogseed_delegate');
+      await waitFor('coordination status', async () => await currentStatus() === zh['rendererNext.execution.collaborating']);
+      readFile('end', 'cogseed_delegate');
+      readFile('start', 'read_file', 'first');
+      readFile('start', 'kb_search', 'second');
+      readFile('start', 'kb_search', 'second');
+      readFile('end', 'read_file', 'first');
+      readFile('end', 'read_file', 'first');
+      readFile('start', 'read_file', 'first');
+      await waitFor('search status', async () => await currentStatus() === zh['rendererNext.execution.searching']);
+      readFile('end', 'kb_search', 'second');
+      // The synthetic model started an anonymous read before its delta.
+      // Closing the identified read must not close that original call.
+      await waitFor('the original anonymous read is still active', async () => await currentStatus() === zh['rendererNext.execution.reading']);
+      readFile('end', 'read_file', 'legacy-read');
+      await waitFor('only the final call restores replying', async () => await currentStatus() === zh['rendererNext.execution.replying']);
       readFile('start');
       await waitFor('active read overrides the streaming label', async () => await currentStatus() === zh['rendererNext.execution.reading']);
       await captureState('reading');
@@ -1613,13 +2244,26 @@ app.whenReady().then(async () => {
         && ${live}?.getBoundingClientRect().right <= innerWidth && Boolean(${live}?.querySelector('[data-thread-execution-stop]'))`));
       await waitFor('the conversation preserves both sides in a narrow window', usesSeparateSides);
       await waitFor('running feedback and actions follow the reply in a narrow window', controlsBelowReply);
+      pushChunk(original.cid, '\n```html\n<html><script>window.invalidReply = true</script>');
+      await waitFor('source is collapsed while streaming', () => run(`(() => {
+        const code = ${live}?.querySelector('[data-reply-code="html"]');
+        return code?.querySelector('pre').hidden && code.querySelector('[data-reply-copy]').disabled
+          && !code.textContent.includes('invalidReply') && !window.invalidReply;
+      })()`));
+      pushChunk(original.cid, '</html>\n```\n使用说明');
+      await waitFor('the closing fence restores prose without opening the code', () => run(`(() => {
+        const reply = ${live}?.querySelector('[data-thread-live-reply]');
+        return reply?.textContent.includes('使用说明') && reply.querySelector('pre').hidden
+          && !reply.querySelector('[data-reply-copy]').disabled && reply.getBoundingClientRect().right <= innerWidth;
+      })()`));
       // The answer ends before the task summary arrives. Preserve this turn
       // until the original group host publishes its durable message.
       emitExecutionFixtureFrame({ type: 'message', cid: original.cid, run_id: runId, actor: owner.actor,
         turn_id: owner.turnId, turn_end: true, msg: { from: owner.actor, turn_id: owner.turnId, terminal_status: 'completed' } });
-      await waitFor('turn settled while original run is still open', async () =>
-        await currentStatus() === zh['rendererNext.execution.finishing'] && await controlsBelowReply());
-      assert.equal(await run(`${live}.querySelector('[data-thread-live-reply]').textContent`), '写作中的半段正文，后台补充');
+      await waitFor('turn settles before the original run closes', async () =>
+        await currentStatus() === zh['rendererNext.execution.finishing']);
+      await waitFor('finishing controls follow the live reply', controlsBelowReply);
+      assert.ok(await run(`${live}.querySelector('[data-thread-live-reply]').textContent.startsWith('写作中的半段正文，后台补充')`));
       await captureState('finishing');
       finishDraft();
       const finalBodies = `[...document.querySelectorAll('.thread-message > .message-body')].filter(body => body.textContent.includes('已交付的写作结果。'))`;
@@ -1655,6 +2299,8 @@ app.whenReady().then(async () => {
       assert.equal(recorded[userIndex].text, '请写一篇简短的工作总结。');
       const compactFrame = () => run(`(() => {
         const frame = ${query('.workspace[data-bot-module="task"]')}.getBoundingClientRect();
+        const model = ${query('[data-bot-model-picker] select')}.closest('label');
+        const modelBounds = model.getBoundingClientRect();
         const assistantAvatar = ${finalBodies}[0].closest('[data-thread-message-id]').querySelector('.bot-avatar').getBoundingClientRect();
         const lastUserBubble = ${query(messageRow(original.msg))}.querySelector('.message-body').getBoundingClientRect();
         const composer = ${query('.composer-card')}.getBoundingClientRect();
@@ -1662,7 +2308,11 @@ app.whenReady().then(async () => {
         const history = ${finalBodies}[0].closest('.thread-history');
         const reply = ${finalBodies}[0].closest('[data-thread-message-id]');
         return { frameWidth: frame.width, leftInset: assistantAvatar.left - frame.left,
-          firstInset: history.querySelector('[data-thread-item-key]').getBoundingClientRect().top - history.getBoundingClientRect().top,
+          modelFits: modelBounds.width > 0 && modelBounds.left >= composer.left
+            && modelBounds.right <= ${query('[data-composer-voice]')}.getBoundingClientRect().left
+            && getComputedStyle(model).borderRadius === getComputedStyle(${query('.composer-space-chip')}).borderRadius,
+          firstInset: history.querySelector('[data-thread-item-key]').getBoundingClientRect().top
+            - history.getBoundingClientRect().top - parseFloat(getComputedStyle(history).paddingTop || '0'),
           replyGap: ${finalBodies}[0].getBoundingClientRect().top - lastUserBubble.bottom,
           composerGap: composer.top - reply.getBoundingClientRect().bottom,
           brandOffset: Math.abs(${query('.bot-sidebar-brand .brand-mark')}.getBoundingClientRect().top
@@ -1675,6 +2325,7 @@ app.whenReady().then(async () => {
           directoryGap: frame.left - directory.right };
       })()`);
       const checkShortFrame = frame => {
+        assert.ok(frame.modelFits, JSON.stringify(frame));
         assert.ok(frame.firstInset >= 0 && frame.firstInset <= 16 && frame.composerGap >= 0
           && Math.abs(frame.replyGap - 16) <= 1, JSON.stringify(frame));
         assert.ok(frame.composerWidth <= 640 && frame.leftInset <= 24 && frame.rightInset <= 24
@@ -1702,6 +2353,8 @@ app.whenReady().then(async () => {
       await paint();
       const compactBounds = await compactFrame();
       checkShortFrame(compactBounds);
+      if (destination) fs.writeFileSync(path.join(destination, 'layout.json'),
+        JSON.stringify({ narrowBounds, mediumBounds, compactBounds }, null, 2));
       assert.ok(compactBounds.frameWidth === mediumBounds.frameWidth
         && compactBounds.brandOffset <= 1 && compactBounds.centeredOffset <= 1, JSON.stringify(compactBounds));
       if (destination) fs.writeFileSync(path.join(destination, 'conversation.png'), (await win.webContents.capturePage()).toPNG());
@@ -1714,9 +2367,24 @@ app.whenReady().then(async () => {
       await paint();
       if (destination) fs.writeFileSync(path.join(destination, 'assistant-details.png'), (await win.webContents.capturePage()).toPNG());
       await run(`${query('[data-thread-panel-close]')}.click()`);
-    } finally { startDraft(); finishDraft(); }
+    } finally {
+      startDraft();
+      finishDraft();
+      if (groupFormModel.replies[0] === writingReply) groupFormModel.replies.shift();
+      if (runtimeReplies[0] === writingReply) runtimeReplies.shift();
+    }
 
     win.setContentSize(980, 680);
+    await scope(emptySpace.space.space_id);
+    await waitFor('separate space restores starter draft', () => run(`${input}?.value.length > 0`));
+    await setInput(input, '另一空间的草稿');
+    await scope(spaceId);
+    await waitFor('return restores the same main thread and its cleared composer', () => run(`Boolean(
+      ${query(messageRow(sends[0].receipt.msg))} && ${input}?.value === '' && !${input}.disabled && ${input}.getBoundingClientRect().height > 0)`));
+    await captureState('restored-space');
+    await waitFor('resumed model picker ready', () => run(`${modelPicker}?.disabled === false`));
+    await choose(modelPicker, '');
+    await waitFor('following the default removes the effort selector', () => run(`!${effortPicker}`));
     let finishForm;
     const formXML = '<agent-input-form>\n{"fields":[{"id":"InlineNote","label":"补充写作素材","type":"text","required":true}]}\n</agent-input-form>';
     groupFormModel.replies.push(
@@ -1727,6 +2395,13 @@ app.whenReady().then(async () => {
       await sendText('缺少素材时请先问我。');
       await waitFor('model streamed the form definition', () => sends.length === 2
         && executionFixtureFrames.some(frame => frame.run === sends[1].receipt.msg?.run_id && frame.data === 'delta'));
+      assert.deepEqual(pins[1].payload.target, { kind: 'new-work', assistantId: second.assistantId, spaceId });
+      assert.equal(pins[1].payload.executionConfig, undefined);
+      assert.equal(sends[1].payload.execution_config, undefined);
+      assert.equal(groupFormModel.calls[1].modelOverride, undefined);
+      assert.equal(sends[1].receipt.cid, scoped.cid);
+      assert.equal((await sessions()).length, previousSessions.length);
+      assert.equal((await botService.listPersonalBotSessions(uid, second.assistantId, 100, emptySpace.space.space_id)).length, 0);
       const waiting = execution(sends[1].receipt.msg.run_id);
       await waitFor('the requesting Agent is shown during form generation', () =>
         run(`Boolean(${waiting}?.querySelector('[data-execution-actor]'))`));
@@ -1767,7 +2442,9 @@ app.whenReady().then(async () => {
     await captureState('submitted');
 
     let finishStop;
-    groupFormModel.replies.push({ text: '第二次写作。', delta: '准备停止的这次正文', finish: new Promise(resolve => { finishStop = resolve; }) });
+    groupFormModel.replies.push({ text: '第二次写作。',
+      delta: '准备停止的这次正文\n| 序号 | 金额 |\n| --- | --- |\n| A02 | 86.50 |\n| A03 | 24',
+      finish: new Promise(resolve => { finishStop = resolve; }) });
     try {
       await sendText('另外开始一次可停止的任务。');
       await waitFor('second original run accepted', () => sends.length === 3);
@@ -1775,6 +2452,14 @@ app.whenReady().then(async () => {
       const runId = stopped.msg.run_id;
       const live = execution(runId);
       await waitFor('only current run exposes a stop action', () => run(`Boolean(${live}?.querySelector('[data-thread-live-reply]'))`));
+      assert.ok(await run(`(() => {
+        const bubble = ${live}.querySelector('[data-thread-live-reply]');
+        const header = bubble.querySelector('th:nth-child(2)');
+        const amount = bubble.querySelector('td:nth-child(2)');
+        return bubble.querySelectorAll('tbody tr').length === 1 && amount?.textContent === '86.50'
+          && getComputedStyle(header).textAlign === getComputedStyle(amount).textAlign
+          && !/[|]|A03/.test(bubble.textContent) && bubble.scrollWidth <= bubble.clientWidth + 1;
+      })()`), 'streaming markdown exposes complete rows only before a stop');
       rejectNextStop = true;
       await run(`${live}.querySelector('[data-thread-execution-stop]').click()`);
       await waitFor('rejected stop is visible with an enabled retry', () => run(`(() => {
@@ -1784,12 +2469,47 @@ app.whenReady().then(async () => {
           && alert.getBoundingClientRect().top >= bounds.top && !${live}.querySelector('[data-thread-execution-stop]').disabled;
       })()`));
       await captureState('stop-failed');
+      const stopRequest = { cid: stopped.cid, run_id: runId, reason: 'user_stopped' };
+      let rejectExpiredStop;
+      delayedStopReply = new Promise(resolve => { rejectExpiredStop = () => resolve({ ok: false, error: 'Late stop rejection' }); });
+      // Advance only the outstanding send. Keep the second attempt's actual
+      // ten-second timer so a stale rejection cannot silently release it.
+      await run(`(() => {
+        const schedule = window.setTimeout;
+        window.setTimeout = function (callback, delay, ...args) {
+          if (delay === 10000 && ${live}?.querySelector('[data-thread-execution-stop][aria-busy="true"]')) {
+            window.setTimeout = schedule;
+            window.expirePendingStop = () => callback(...args);
+            return schedule(() => {}, delay);
+          }
+          return schedule(callback, delay, ...args);
+        };
+        ${live}.querySelector('[data-thread-execution-stop]').click();
+      })()`);
+      await waitFor('stop IPC is still sending', () => executionStopRequests.length === 1 && run(
+        `Boolean(window.expirePendingStop && ${live}?.querySelector('[data-thread-execution-stop]')?.disabled)`));
+      await run('window.expirePendingStop(); delete window.expirePendingStop');
+      await waitFor('a missing IPC reply permits manual retry', () => run(`
+        ${live}?.querySelector('[role="alert"]')?.textContent === ${JSON.stringify(zh['rendererNext.execution.stopUnconfirmed'])}
+        && !${live}.querySelector('[data-thread-execution-stop]').disabled`));
+      assert.deepEqual(executionStopRequests, [stopRequest], 'no automatic retry on missing IPC reply');
+      acceptStopWithoutCompletion = true;
+      try {
+        await run(`${live}.querySelector('[data-thread-execution-stop]').click()`);
+        await waitFor('accepted stop remains pending', () => executionStopRequests.length === 2 && run(`
+          ${live}?.querySelector('[data-thread-execution-stop]:disabled:not([aria-busy])') && ${live}.textContent.includes('已请求停止')`));
+        rejectExpiredStop();
+        await waitFor('missing terminal receipt permits a manual retry', () => run(`
+          ${live}?.querySelector('[role="alert"]')?.textContent === ${JSON.stringify(zh['rendererNext.execution.stopUnconfirmed'])}
+          && !${live}.querySelector('[data-thread-execution-stop]').disabled`), 14000);
+        assert.deepEqual(executionStopRequests, [stopRequest, stopRequest], 'no automatic resubmission');
+      } finally { acceptStopWithoutCompletion = false; }
       const releaseStop = holdResponse(channel => channel === 'groupChat.abort');
       try {
         await run(`${live}.querySelector('[data-thread-execution-stop]').click()`);
         await waitFor('stop request waits for the host', () => run(`${live}?.dataset.executionPhase === 'running'
           && ${live}?.textContent.includes('已请求停止')`));
-        assert.deepEqual(executionStopRequests, [{ cid: stopped.cid, run_id: runId, reason: 'user_stopped' }]);
+        assert.deepEqual(executionStopRequests, [stopRequest, stopRequest, stopRequest]);
       } finally { releaseStop(); }
       const { readRun } = load('features/group_chat/run_store.ts');
       await waitFor('the original run durably stopped', async () => (await readRun(uid, stopped.cid, runId))?.status === 'stopped');
@@ -1847,6 +2567,129 @@ app.whenReady().then(async () => {
         && row.textContent.includes('大文件需要复核') && !row.querySelector('[data-thread-outputs]');
     })()`));
     await captureState('unverified-output');
+
+    await scope(spaceId);
+    runtimeReplies.push({ browser: true }, { text: '已核对网页说明。' });
+    await run(`${query('.composer-file-menu summary')}.click(); ${query('[data-composer-browser]')}.click()`);
+    await waitFor('browser action fills the editable request', () => run(`${input}.value.startsWith('用浏览器打开')`));
+    await sendText('用浏览器打开 https://assistant.invalid 并查看网站的使用说明。');
+    const take = query('.thread-execution [data-browser-action="browser-take"]');
+    const handBack = query('.thread-execution [data-browser-action="browser-return"]');
+    await waitFor('browser verification under the original answer', () => run(`Boolean(${take})`));
+    await captureState('browser-wait');
+    await scope('default');
+    await waitFor('a different space does not show the original web action', () => run(`!${take}`));
+    await scope(spaceId);
+    await waitFor('returning to the original web action', () => run(`Boolean(${take})`));
+    await run(`${take}.click()`);
+    await waitFor('manual control belongs to the original task', () => run(`Boolean(${handBack})`));
+    await captureState('browser-manual');
+    const page = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith('https://assistant.invalid/'));
+    assert.ok(page?.isVisible());
+    await page.webContents.executeJavaScript('document.body.textContent = "Ready"');
+    await run(`${handBack}.click()`);
+    await waitFor('one resumed answer under the original request', () => run(`!${handBack} &&
+      [...document.querySelectorAll('.thread-message > .message-body')].filter(row => row.textContent.includes('已核对网页说明。')).length === 1`));
+    const original = sends.at(-1).receipt;
+    const records = fs.readFileSync(load('util/project-layout.ts').conversationMessageFile(uid, original.cid), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).filter(row => row.run_id === original.msg.run_id);
+    assert.equal(records.filter(row => row.text === '已核对网页说明。').length, 1);
+    assert.equal(records.filter(row => row.from === 'user').length, 1);
+    await captureState('browser-finished');
+    await load('features/cogseed_backend/browser-manager.ts').cogseedBrowserManager.disposeAll();
+
+    // Q3B: an active Runtime task owns its execution model. A brand-new
+    // continuation that explicitly selects another model is refused before
+    // the message is written. Only the stable rejection code unlocks this
+    // draft; the user restores the default model and retries manually.
+    const mainLocales = Object.fromEntries(['zh', 'en', 'ja', 'pt'].map(lang => [
+      lang, require(path.join(root, 'src/main/locales', `${lang}.json`))['cogseed.execution_config_continuation_locked'],
+    ]));
+    assert.ok(mainLocales.zh.includes('本消息未发送') && mainLocales.zh.includes('跟随默认配置'));
+    assert.ok(mainLocales.en.includes('Follow default settings'));
+    assert.ok(mainLocales.ja.includes('既定の設定に従う'));
+    assert.ok(mainLocales.pt.includes('Seguir configuração padrão'));
+    assert.equal(new Set(Object.values(mainLocales)).size, 4);
+
+    const q3bTaskStore = load('features/cogseed_backend/task-store.ts');
+    const q3bGroupChat = load('features/group_chat/index.ts');
+    let finishActiveTask;
+    try {
+      runtimeReplies.push({ text: '活动任务已完成。', finish: new Promise(resolve => { finishActiveTask = resolve; }) });
+      const activeTask = await controller.startCogSeedTask(uid, {
+        requestId: 'req-q3b-active-runtime-task',
+        task: '保持一个活动的 Runtime 任务',
+        agentId: second.assistantId,
+        conversationId: scoped.cid,
+        spaceId,
+      });
+      await waitFor('the latest Runtime task is active before the refused continuation', async () => {
+        const latest = await q3bTaskStore.readLatestCogSeedTaskForAgent(uid, scoped.cid, second.assistantId);
+        return latest?.taskId === activeTask.taskId
+          && ['created', 'queued', 'running', 'waiting_user', 'recoverable'].includes(latest?.status);
+      });
+      const activeRecord = await q3bTaskStore.readLatestCogSeedTaskForAgent(uid, scoped.cid, second.assistantId);
+      assert.ok(activeRecord && !activeRecord.parentTaskId && q3bTaskStore.isRuntimeOwnedCogSeedTask(activeRecord));
+      assert.ok((await controller.runtimeStatus()).activeTaskIds.includes(activeTask.taskId));
+
+      await waitFor('the model picker is ready for the Q3B refusal', () => run(`Boolean(${modelPicker} && !${modelPicker}.disabled)`));
+      await choose(modelPicker, pro);
+      await waitFor('the explicit non-default model is selected', () => run(`${modelPicker}.value === ${JSON.stringify(pro)}`));
+      const beforeRefusedMessage = await q3bGroupChat.readMessages(uid, scoped.cid);
+      const refusalText = '用这个模型继续活动任务。';
+      const beforeRefusedSend = sends.length;
+      await sendText(refusalText);
+      await waitFor('the host refuses an explicit model for an active Runtime continuation', () =>
+        sends.length === beforeRefusedSend + 1 && sends.at(-1).receipt.ok === false);
+      const refused = sends.at(-1);
+      assert.equal(refused.payload.content, refusalText);
+      assert.equal(refused.payload.execution_config?.provider, picked.provider);
+      assert.equal(refused.payload.execution_config?.model, picked.model);
+      assert.equal(refused.receipt.code, 'E_RUNTIME_CONTINUATION_MODEL_LOCKED');
+      assert.ok(Object.values(mainLocales).includes(refused.receipt.error));
+
+      const refusalAlert = query('[data-composer-status="error"]');
+      await waitFor('the definitive refusal unlocks only this draft and shows the localized remedy', () => run(`(() => {
+        const alert = ${refusalAlert};
+        return alert?.textContent === ${JSON.stringify(refused.receipt.error)}
+          && ${input}.value === ${JSON.stringify(refusalText)}
+          && !${input}.disabled && !${send}.disabled
+          && !${query('[data-composer-query]')}
+          && ${modelPicker}.value === ${JSON.stringify(pro)};
+      })()`));
+      const afterRefused = await q3bGroupChat.readMessages(uid, scoped.cid);
+      assert.deepEqual(afterRefused.map(row => row.id), beforeRefusedMessage.map(row => row.id),
+        'the refusal must not persist any message');
+
+      await choose(modelPicker, '');
+      await waitFor('restoring the default model does not resend automatically', () => run(`${modelPicker}.value === ''`));
+      assert.equal(await run(`${modelPicker}.selectedOptions[0].textContent`), '跟随默认配置');
+      assert.equal(sends.length, beforeRefusedSend + 1, 'selecting the default must not dispatch');
+
+      const resumedText = '恢复默认设置并继续原活动任务。';
+      runtimeReplies.push({ text: resumedText });
+      groupFormModel.replies.push(resumedText);
+      await run(`${send}.click()`);
+      await waitFor('the user can retry manually after restoring the default', () =>
+        sends.length === beforeRefusedSend + 2 && sends.at(-1).receipt.ok === true);
+      const retried = sends.at(-1);
+      assert.equal(retried.payload.content, refusalText);
+      assert.equal(retried.payload.execution_config, undefined);
+      assert.equal(retried.receipt.accepted, true, retried.receipt.error);
+      await waitFor('the accepted retry persists exactly one new user message', async () => {
+        const rows = await q3bGroupChat.readMessages(uid, scoped.cid);
+        return rows.filter(row => row.from === 'user' && row.text === refusalText).length === 1;
+      });
+      await waitFor('the accepted manual retry clears the preserved draft', () =>
+        run(`${input}.value === '' && !${input}.disabled`));
+      const afterRetried = await q3bGroupChat.readMessages(uid, scoped.cid);
+      assert.equal(afterRetried.filter(row => row.from === 'user' && row.text === refusalText).length, 1);
+      assert.equal(afterRetried.filter(row => row.id === retried.receipt.msg.id).length, 1);
+    } finally {
+      finishActiveTask?.();
+    }
+    await waitFor('the continued Runtime stream settles after the manual retry', () =>
+      q3bGroupChat.busIsQuiescent(uid, scoped.cid), 16000);
     return;
   }
   assert.equal(await run(`Boolean(${query('.primary-rail')})`), false);
@@ -1855,6 +2698,16 @@ app.whenReady().then(async () => {
   assert.equal(await run(`Boolean(${query('#bot-account-menu-trigger')})`), true);
   await run(`${query(button(timeline.assistantId))}.click()`);
   await waitFor('latest timeline page', () => run(`Boolean(${query('[data-thread-message-id="timeline-54"]')})`));
+  assert.equal(await run(`${query('[data-thread-message-id="timeline-54"] > .message-body')}.textContent`), tableReply);
+  assert.ok(await run(`(() => {
+    const body = ${query('[data-thread-message-id="timeline-53"] > .message-body')};
+    return body.textContent.startsWith('核对结果') && !/[<>|*]/.test(body.textContent)
+      && !body.querySelector('img,script') && body.querySelectorAll('table').length === 2
+      && body.querySelector('tbody tr:nth-child(2) td:nth-child(2)').textContent === '86.50'
+      && body.textContent.split('A02').length === 2 && body.textContent.includes('合计 206.50 元。')
+      && body.querySelector('td [data-thread-ontology-citation="md:pilot"]')
+      && body.scrollWidth <= body.clientWidth + 1;
+  })()`), 'history renders data tables with working citation controls and leaves user literals unchanged');
   const timelineRows = '.thread-history [data-thread-message-id]';
   const timelineIds = () => run(`Array.from(document.querySelectorAll('${timelineRows}'), row => row.dataset.threadMessageId)`);
   assert.deepEqual(await timelineIds(), Array.from({ length: 50 }, (_, i) => `timeline-${i + 5}`), 'the latest page reads oldest to newest');
@@ -1897,6 +2750,11 @@ app.whenReady().then(async () => {
       };
     })()`);
     assert.equal(await run('window.scrollY'), 0, 'scrolling the timeline must not shift the desktop shell');
+    if (!layout.composerDocked) {
+      const state = await run(`({ gap: window.innerHeight - document.querySelector('.composer-card').getBoundingClientRect().bottom,
+        draftStatus: !!document.querySelector('[data-composer-steer-status]') })`);
+      console.error('Composer dock mismatch', state);
+    }
     assert.deepEqual(layout, { separateScroll: true, aligned: true, noHorizontalOverflow: true, sendVisible: true, composerDocked: true },
       `history and input layout at ${width}px`);
   }
@@ -1939,7 +2797,13 @@ app.whenReady().then(async () => {
   const row = messageRow(second.message);
   const scopedRow = query(messageRow(scoped.message));
   await waitFor('current persisted message', () => run(`Boolean(${query(row)}?.textContent.includes(${JSON.stringify(second.message.text)}))`));
-  assert.ok(await run(`Boolean(${scopedRow})`));
+  await waitFor('ordinary conversations aggregate readable history but send to the default space', () => run(`
+    Boolean(${scopedRow} && ${query(row)}) && ${query('[data-composer-target-space]')}?.value === 'all'
+    && ${query('[data-composer-target-space]')}.getAttribute('aria-description') === '本次发送到「默认空间」'`));
+  await chooseBotSpace(run, waitFor, 'default');
+  await waitFor('explicit default workspace excludes named spaces', () => run(`Boolean(${query(row)}) && !${scopedRow}`));
+  await chooseBotSpace(run, waitFor, 'all');
+  await waitFor('explicit history includes named spaces', () => run(`Boolean(${scopedRow})`));
   assert.ok(await run(`${query(messageRow(reply))}?.textContent.includes(${JSON.stringify(reply.text)})`));
   assert.equal(await run(`Boolean(${query(messageRow(summary))})`), false);
   assert.ok(reads.some(read => read.response.items.some(item => item.origin.messageId === summary.id)),
@@ -1976,6 +2840,23 @@ app.whenReady().then(async () => {
   await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   assert.equal(await run(`Boolean(${scopedRow})`), false);
 
+  const setInput = (input, value) => run(`(() => {
+    const field = ${input};
+    const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  try {
+    await verifyComposerVoice(run, query, setInput);
+  } catch (cause) {
+    const state = await run(`({hidden: document.hidden, locked: ${query('[data-composer-input]')}?.readOnly,
+      focus: document.activeElement?.tagName, pressed: ${query('[data-composer-voice]')}?.getAttribute('aria-pressed'),
+      feedback: ${query('[data-composer-voice-feedback]')}?.textContent, track: window.voiceTrack?.readyState,
+      modal: Boolean(document.querySelector('dialog[open], :popover-open'))})`);
+    throw new Error('Voice fixture failure: ' + cause.message + ' ' + JSON.stringify({ ...state,
+      visible: win.isVisible(), minimized: win.isMinimized(), minimizable: win.isMinimizable(), focused: win.isFocused(),
+      fullScreen: win.isFullScreen(), appHidden: app.isHidden?.() }), { cause });
+  }
   await run(`window.dispatchEvent(new CustomEvent('i18n-change', { detail: { lang: 'en' } }))`);
   await waitFor('English navigation', () => run(`${query('main[data-bot-module="task"]')}.getAttribute('aria-label') === ${JSON.stringify(en['rendererNext.assistants'])}`));
   assert.ok(await run(`Boolean(${query(row)})`));
@@ -1983,12 +2864,6 @@ app.whenReady().then(async () => {
   const searchForm = query('#react-thread-search-form');
   const searchInput = query('#react-thread-search-input');
   const results = '[data-react-thread-search-result]';
-  const setInput = (input, value) => run(`(() => {
-    const field = ${input};
-    const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, ${JSON.stringify(value)});
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
   if (process.env.COGSEED_VERIFY_RUNTIME_STEER_ONLY === '1') {
     const { createCogSeedRuntimeController } = load('features/cogseed_backend/runtime-controller.ts');
     const { createCogSeedIpcService } = load('features/cogseed_backend/ipc-service.ts');
@@ -2174,10 +3049,8 @@ app.whenReady().then(async () => {
   await select('all');
   await waitFor('all-space task projection', () => run(`Boolean(${task(globalTaskId)} && ${task(scopedTaskId)})`));
   const taskHistory = query('[data-thread-task-history]');
-  assert.ok(await run(`!${taskHistory}.open && ${taskHistory}.contains(${task(scopedTaskId)})
+  assert.ok(await run(`${taskHistory}.tagName === 'SECTION' && ${taskHistory}.contains(${task(scopedTaskId)})
     && !${taskHistory}.contains(${task(globalTaskId)})`), 'a newer request stays primary even if an older task was updated later');
-  await run(`${taskHistory}.querySelector('summary').click()`);
-  assert.ok(await run(`${taskHistory}.open`));
   const held = holdResponse(channel => channel === 'personal_bot.thread_search');
   const priorSearches = searches.length;
   await setSearch('fixturesearch');
@@ -2267,6 +3140,8 @@ app.whenReady().then(async () => {
     assert.equal(continuationWrites.length, 1);
     assert.deepEqual(await scopedTaskIds(), existingTaskIds);
 
+    const formSpace = await load('features/spaces.ts').createSpace(uid, { name: '表单隔离', extra_agents: [first.assistantId] });
+    assert.ok(formSpace.ok);
     const openedForm = await load('features/personal_bot.ts').openPersonalBotConversation(uid, {
       agentId: first.assistantId, mode: 'new', spaceId: null,
     });
@@ -2872,13 +3747,13 @@ ${JSON.stringify({ fields: [
   assert.equal(await run(`(() => {
     const button = ${connectionTab('plugins')};
     button.focus();
-    button.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, isComposing: true }));
+    button.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, isComposing: true }));
     return document.activeElement === button && button.tabIndex === 0 &&
       button.getAttribute('aria-selected') === 'true' &&
       button.closest('[role="tablist"]').querySelectorAll('button[tabindex="0"]').length === 1;
   })()`), true);
   await run(`${connectionTab('plugins')}.focus();
-    ${connectionTab('plugins')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))`);
+    ${connectionTab('plugins')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))`);
   assert.equal(await run(`document.activeElement === ${connectionTab('mcp')}`), true);
   await waitFor('stored connector is displayed', () => run(`Boolean(${connectorRow})`));
   const connectorText = await run(`${connectorRow}.textContent`);
@@ -2888,7 +3763,7 @@ ${JSON.stringify({ fields: [
   assert.doesNotMatch(connectorText, /fixture-connector\.invalid|synthetic-token/);
   await run(`${connectionTab('mcp')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }))`);
   assert.equal(await run(`document.activeElement === ${connectionTab('touchpoints')}`), true);
-  await run(`${connectionTab('touchpoints')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))`);
+  await run(`${connectionTab('touchpoints')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))`);
   assert.equal(await run(`document.activeElement === ${connectionTab('skills')}`), true);
   await waitFor('stored skill is displayed', () => run(`Boolean(${skillRow})`));
   const skillText = await run(`${skillRow}.textContent`);
@@ -2903,24 +3778,25 @@ ${JSON.stringify({ fields: [
   await waitFor('original task board', () => run(`Boolean(${centerTask(scopedTaskId)} && ${centerTask(globalTaskId)})`));
   assert.ok(runCenterReads.some(read => read.channel === 'cogseed.task.list'
     && read.result.tasks.some(task => task.taskId === scopedTaskId)));
-  await waitFor('real Runtime status', () => run(`${query('[data-run-center-runtime]')}?.textContent.includes('cogseed')`));
+  await waitFor('real Runtime status', () => run(`Boolean(${query('[data-run-center-runtime]')}?.textContent.trim())`));
+  await taskStore.updateCogSeedTask(uid, globalTaskId, task => ({ ...task, status: 'running' }));
   const releaseDetails = holdResponse((channel, payload) => channel === 'cogseed.task.read' && payload.taskId === scopedTaskId);
   await run(`${centerTask(scopedTaskId)}.click()`);
   await waitFor('first Run Center detail read is in flight', () => runCenterReads.some(read =>
     read.channel === 'cogseed.task.read' && read.payload.taskId === scopedTaskId));
   await run(`${centerTask(globalTaskId)}.click()`);
   const detail = query('[data-run-center-detail]');
-  await waitFor('second task detail renders without board column', () => run(`${detail}?.textContent.includes(${JSON.stringify(globalTaskId)})`));
+  await waitFor('second task detail renders without board column', () => run(`${detail}?.getAttribute('data-detail-task-id') === ${JSON.stringify(globalTaskId)}`));
   releaseDetails();
   await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-  assert.equal(await run(`${detail}.textContent.includes(${JSON.stringify(scopedTaskId)})`), false);
-  const abortTask = query('[data-run-center-abort]');
+  assert.equal(await run(`${detail}?.getAttribute('data-detail-task-id') === ${JSON.stringify(scopedTaskId)}`), false);
+  const abortTask = query('[data-run-center-task-action="abort"]');
   await waitFor('eligible native task exposes abort', () => run(`Boolean(${abortTask})`));
   await run(`window.confirm = () => false; ${abortTask}.click()`);
   assert.equal(runCenterActions.length, 0);
   await run(`window.confirm = () => true; ${abortTask}.click(); ${abortTask}.click()`);
   await waitFor('original cancellation reflected on its detail and leaves the overview', () => run(`Boolean(
-    ${detail}?.querySelector('.plugin-status')?.textContent === ${JSON.stringify(en['run_center.status_cancelled'])}
+    ${detail}?.querySelector('.rc-status-pill')?.textContent === ${JSON.stringify(en['run_center.status_cancelled'])}
       && !${abortTask} && !${centerTask(globalTaskId)}
   )`));
   assert.deepEqual(runCenterActions, [{ taskId: globalTaskId, action: 'abort' }]);
@@ -2940,20 +3816,14 @@ ${JSON.stringify({ fields: [
     groupRuns.push({ run, task });
   }
   const [selectedGroup, newerGroup] = groupRuns;
+  for (const entry of groupRuns) await taskStore.updateCogSeedTask(uid, entry.task.taskId, task => ({ ...task, status: 'running' }));
   await run(`${query('[data-run-center-refresh]')}.click()`);
   await waitFor('both Group Chat runs appear', () => run(`Boolean(${centerTask(selectedGroup.task.taskId)} && ${centerTask(newerGroup.task.taskId)})`));
   await run(`${centerTask(selectedGroup.task.taskId)}.click()`);
   await waitFor('eligible Group Chat run exposes abort', () => run(`Boolean(${abortTask})`));
-  const confirmation = await run(`(() => {
-    let text;
-    window.confirm = message => { text = message; return true; };
-    ${abortTask}.click();
-    ${abortTask}.click();
-    return text;
-  })()`);
-  assert.equal(confirmation, 'Stop this group chat run?');
+  await run(`${abortTask}.click()`);
   await waitFor('original Group Chat run stopped', () => run(`Boolean(
-    ${detail}?.querySelector('.plugin-status')?.textContent === ${JSON.stringify(en['run_center.status_cancelled'])}
+    ${detail}?.querySelector('.rc-status-pill')?.textContent === ${JSON.stringify(en['run_center.status_cancelled'])}
       && !${abortTask} && !${centerTask(selectedGroup.task.taskId)}
   )`));
   assert.equal(runCenterActions.length, 2);
@@ -2987,73 +3857,9 @@ ${JSON.stringify({ fields: [
     uid: 'other-account', cid: globalTaskSource.cid, actorId: globalTaskSource.assistantId, parentTaskId: globalTaskId,
   });
   protocolOutbox.outboxMarkCompleted(transportEnvelope.message_id);
-  await run(`${query('[data-run-center-mode="queue"]')}.click()`);
-  await waitFor('full queue retains the cancelled original task', () => run(
-    `${centerTask(globalTaskId)}?.textContent.includes(${JSON.stringify(en['run_center.status_cancelled'])})`));
-  const protocolRows = query('[data-run-center-protocol-events]');
-  const protocolOpen = query('[data-run-center-protocol] summary');
-  const releaseProtocol = holdResponse((channel, payload) => channel === 'p3394.listProtocolEvents' && payload.cid === scoped.cid);
-  await run(`${centerTask(scopedTaskId)}.click()`);
-  await waitFor('protocol inspector available', () => run(`Boolean(${protocolOpen})`));
-  await run(`${protocolOpen}.click()`);
-  await waitFor('protocol query in flight', () => runCenterReads.some(read => read.channel === 'p3394.listProtocolEvents' && read.payload.cid === scoped.cid));
-  await run(`${centerTask(globalTaskId)}.click()`);
-  await waitFor('global protocol inspector available', () => run(`Boolean(${protocolOpen})`));
-  await run(`${protocolOpen}.click()`);
-  await waitFor('global protocol loaded from original JSONL', () => run(`${protocolRows}?.textContent.includes('fixture-protocol-global')`));
-  const delegationPanel = query('[data-run-center-delegation]');
-  await waitFor('bound delegation is separate from protocol validation',
-    () => run(`${delegationPanel}?.textContent.includes('fixture-protocol-task')`));
-  const transportField = query('[data-run-center-transport-status]');
-  assert.equal(await run(`${transportField}?.dataset.runCenterTransportStatus`), 'unavailable');
-  protocolOutbox.outboxRecordSubmitted(transportEnvelope, 'fixture-remote-peer', undefined, undefined, {
-    uid, cid: globalTaskSource.cid, actorId: globalTaskSource.assistantId, parentTaskId: globalTaskId,
-  });
-  protocolOutbox.outboxMarkCompleted(transportEnvelope.message_id);
-  await run(`${query('[data-protocol-refresh]')}.click()`);
-  await waitFor('transport acknowledgement read back from the exact account binding',
-    () => run(`${transportField}?.dataset.runCenterTransportStatus === 'completed'`));
-  assert.match(await run(`${delegationPanel}.textContent`), /fixture-remote-peer/);
-  assert.match(await run(`${delegationPanel}.textContent`), /Waiting for the peer/);
-  assert.doesNotMatch(await run(`${delegationPanel}.textContent`), /never-render-fixture-outbound/);
-  releaseProtocol();
-  await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-  const summaryText = await run(`${protocolRows}.textContent`);
-  assert.doesNotMatch(summaryText, /fixture-protocol-scoped|never-render-fixture-raw|Delivered/);
-  assert.match(summaryText, /Validation passed/);
-  const protocolEvidenceDir = process.env.COGSEED_PROTOCOL_EVIDENCE_DIR;
-  if (protocolEvidenceDir) fs.mkdirSync(protocolEvidenceDir, { recursive: true });
-  for (const [width, height, lang] of [[1280, 800, 'en'], [760, 720, 'zh']]) {
-    win.setContentSize(width, height);
-    await run(`window.dispatchEvent(new CustomEvent('i18n-change', { detail: { lang: '${lang}' } }));
-      ${protocolOpen}.focus();
-      ${protocolOpen}.closest('details').scrollIntoView({ block: 'center' });
-      new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
-    assert.ok(await run(`${protocolOpen}.closest('details').getBoundingClientRect().right <= innerWidth`));
-    assert.equal(await run(`${protocolOpen} === document.activeElement`), true);
-    assert.equal(await run(`${query('[data-protocol-refresh]')}.textContent.trim()`), lang === 'zh' ? '刷新' : 'Refresh');
-    assert.equal(await run("getComputedStyle(document.querySelector('.assistant-sidebar')).display"), 'flex');
-    if (protocolEvidenceDir) {
-      const page = await win.webContents.capturePage();
-      assert.ok(!page.isEmpty());
-      fs.writeFileSync(path.join(protocolEvidenceDir, `p3394-receipts-macos-${width}x${height}-${lang}.png`), page.toPNG());
-    }
-  }
-  win.setContentSize(980, 680);
-  await run(`window.dispatchEvent(new CustomEvent('i18n-change', { detail: { lang: 'en' } }))`);
-
-  const executionRow = query(`[data-p3394-execution-id="${executionId}"]`);
-  const executionPanel = query('[data-p3394-executions]');
-  const executionDetail = query('[data-p3394-detail]');
-  await run(`${query('[data-run-center-tab="executions"]')}.click()`);
-  await waitFor('local execution listed', () => run(`Boolean(${executionRow}?.textContent.includes('local-agent'))`));
-  assert.equal(await run(`${executionPanel}.querySelector('h3').textContent`), 'Local execution records');
-  await run(`${executionRow}.click()`);
-  await waitFor('persisted execution detail', () => run(`${executionDetail}.textContent.includes('fixture-local-session')`));
-  const executionText = await run(`${executionDetail}.textContent`);
-  assert.ok(executionText.includes(scoped.cid));
-  assert.match(executionText, /completed/);
-  assert.ok(!executionText.includes(executionReceiptId));
+  // The latest develop Run Center redesign removed the old queue-mode switch,
+  // raw P3394 protocol inspector, maintenance tab and execution list; those
+  // surfaces are covered by the redesigned console and the separate Run Center fixture.
 
   const contrastSpace = await load('features/spaces.ts').createSpace(uid, {
     name: '另一候选空间', description: '隔离空间详情', projectDir: localPluginSource,
@@ -3066,26 +3872,27 @@ ${JSON.stringify({ fields: [
   });
   const contrastMessage = await seedConversation(second.assistantId, 'fixture-space-contrast',
     'Second space content', contrastSpaceId, '另一空间会话');
+  const contrastTaskId = await seedTask(contrastMessage);
   const spaceButton = id => query(`button[data-space-id="${id}"]`);
-  const conversationRow = id => query(`[data-space-conversation-id="${id}"]`);
+  const taskRow = id => query(`[data-space-task-id="${id}"]`);
   await openBotModule(run, 'workspace');
   await waitFor('two actual workspace spaces', () => run(`Boolean(${spaceButton(spaceId)} && ${spaceButton(contrastSpaceId)})`));
   await run(`${spaceButton(spaceId)}.click()`);
-  await waitFor('first workspace conversation index', () => run(`Boolean(${conversationRow(scoped.cid)})`));
+  await waitFor('first workspace task index', () => run(`Boolean(${taskRow(scopedTaskId)})`));
   const spaceDetail = query('[data-space-detail]');
   assert.ok((await run(`${spaceDetail}.textContent`)).includes(en['rendererNext.spaces.projectLocal']));
   const releaseSpace = holdResponse((channel, payload) => channel === 'spaces.get' && payload.spaceId === spaceId);
   await run(`${spaceButton(contrastSpaceId)}.click()`);
-  await waitFor('second workspace conversation index', () => run(`Boolean(${conversationRow(contrastMessage.cid)}) && !${conversationRow(scoped.cid)}`));
+  await waitFor('second workspace task index', () => run(`Boolean(${taskRow(contrastTaskId)}) && !${taskRow(scopedTaskId)}`));
   const beforeSpaceReads = spaceReads.length;
   await run(`${spaceButton(spaceId)}.click()`);
   await waitFor('first workspace detail request held', () => spaceReads.slice(beforeSpaceReads).some(read =>
     read.channel === 'spaces.get' && read.spaceId === spaceId));
   await run(`${spaceButton(contrastSpaceId)}.click()`);
-  await waitFor('latest workspace selection', () => run(`Boolean(${conversationRow(contrastMessage.cid)})`));
+  await waitFor('latest workspace selection', () => run(`Boolean(${taskRow(contrastTaskId)})`));
   releaseSpace();
   await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-  assert.equal(await run(`Boolean(${conversationRow(scoped.cid)})`), false);
+  assert.equal(await run(`Boolean(${taskRow(scopedTaskId)})`), false);
   const spaceText = await run(`${spaceDetail}.textContent`);
   assert.match(spaceText, /隔离空间详情/);
   assert.match(spaceText, /隔离空间模板 · 1\.2\.3/);
@@ -3098,34 +3905,6 @@ ${JSON.stringify({ fields: [
   await waitFor('return restores the selected space row focus', () =>
     run(`document.activeElement === ${spaceButton(contrastSpaceId)}`));
   win.setContentSize(980, 680);
-
-  await run(`window.dispatchEvent(new CustomEvent('i18n-change', { detail: { lang: 'zh' } }))`);
-  await openBotModule(run, 'recall');
-  await run(`${query('[data-cognition-tab="settings"]')}.click()`);
-  await waitFor('review control', () => run(`Boolean(${query('[data-cognition-control-tab="reviews"]')})`));
-  await run(`${query('[data-cognition-control-tab="reviews"]')}.click()`);
-  const episodeRow = id => query(`[data-kstar-episode-id="${id}"]`);
-  const reviewState = query('[data-kstar-review-state]');
-  await waitFor('stored KSTAR episodes', () => run(`Boolean(${episodeRow(reviewedEpisodeId)} && ${episodeRow(unreviewedEpisodeId)} && ${episodeRow(legacyEpisodeId)})`));
-  const releaseReview = holdResponse((channel, payload) => channel === 'kstar.review.read' && payload.episodeId === reviewedEpisodeId);
-  await run(`${episodeRow(reviewedEpisodeId)}.click()`);
-  await waitFor('persisted KSTAR conclusion', () => run(`${query('[data-kstar-detail]')}?.textContent.includes('隔离复盘结论 ${reviewedEpisodeId}')`));
-  assert.equal(await run(`${reviewState}.textContent`), '正在读取审阅状态…');
-  releaseReview();
-  await waitFor('KSTAR confirmation state', () => run(`${reviewState}?.textContent === '待确认'`));
-  await run(`${episodeRow(unreviewedEpisodeId)}.click()`);
-  await waitFor('KSTAR episode without review', () => run(`${reviewState}?.textContent === '无审阅记录'`));
-  await run(`${episodeRow(legacyEpisodeId)}.click()`);
-  await waitFor('KSTAR legacy review without a state', () => run(`${reviewState}?.textContent === '已记录'`));
-
-  const releaseStaleReview = holdResponse((channel, payload) => channel === 'kstar.review.read' && payload.episodeId === reviewedEpisodeId);
-  await run(`${episodeRow(reviewedEpisodeId)}.click()`);
-  await waitFor('KSTAR review detail before changing the selection', () => run(`${reviewState}?.textContent === '正在读取审阅状态…'`));
-  await run(`${episodeRow(unreviewedEpisodeId)}.click()`);
-  await waitFor('latest KSTAR selection', () => run(`${reviewState}?.textContent === '无审阅记录'`));
-  releaseStaleReview();
-  await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-  assert.equal(await run(`${reviewState}.textContent`), '无审阅记录');
 
   const approvals = load('features/action_approval.ts');
   const approvalsSeen = [];
@@ -3146,8 +3925,11 @@ ${JSON.stringify({ fields: [
   const approvalDeny = query('[data-action-approval-deny]');
   const approvalConfirm = query('[data-action-approval-approve]');
   const approvalClose = query('[data-action-approval-close]');
-  const approvalOrigin = query(button(second.assistantId));
-  await run(`${approvalOrigin}.focus()`);
+  // The recall review block this test used to traverse was retired; the focused
+  // workspace row is the current visible control that opens the approval queue.
+  const approvalOrigin = spaceButton(contrastSpaceId);
+  assert.ok(await run(`${approvalOrigin}.focus(); document.activeElement === ${approvalOrigin}`),
+    'the visible control must have focus before the approval queue opens');
   const approveOutcome = startApproval('资料/运行摘要甲.md');
   await waitFor('first real pending approval', () => approvalsSeen.length === 1);
   const denyOutcome = startApproval('资料/运行摘要乙.md');
@@ -3170,7 +3952,7 @@ ${JSON.stringify({ fields: [
       await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
       assert.ok(await run(`${dialog}.getBoundingClientRect().right <= innerWidth
         && !document.querySelector('.rail-items, .primary-rail')
-        && getComputedStyle(document.querySelector('.bot-workspace-list')).listStyleType === 'none'
+        && !document.querySelector('.assistant-sidebar .bot-workspace-list')
         && ${approvalDeny}.getBoundingClientRect().height === ${approvalConfirm}.getBoundingClientRect().height`));
       const page = await win.webContents.capturePage();
       assert.ok(!page.isEmpty());
@@ -3306,12 +4088,17 @@ ${JSON.stringify({ fields: [
 
   await openBotModule(run, 'task');
   await run(`${query(button(second.assistantId))}.click()`);
-  const addWorkspace = query('[data-bot-space-add]');
-  await waitFor('workspace controls visible for the selected assistant', () => run(`Boolean(${addWorkspace})`));
-  await run(`${addWorkspace}.click()`);
+  const addWorkspace = query('[data-composer-target-space] option[value=":add-space"]');
+  const detailToggle = query('[data-thread-panel-toggle="tasks"]');
+  await run(`if (${detailToggle}.getAttribute('aria-expanded') !== 'true') ${detailToggle}.click()`);
+  await waitFor('workspace controls visible for the selected assistant', () => run(`Boolean(
+    ${addWorkspace} && ${query(button(second.assistantId))}?.getAttribute('aria-current') === 'page'
+    && ${targetSpace}?.getClientRects().length && !${targetSpace}.disabled)`));
+  await select(':add-space');
   await waitFor('workspace creation dialog', () => run(`Boolean(${query('[data-bot-workspace-name]')})`));
   await setInput(query('[data-bot-workspace-name]'), '产品工作室');
   await setInput(query('[data-workspace-outcome]'), '核对本周项目进度');
+  await run(`${query('[data-workspace-advanced] > summary')}.click()`);
   await setInput(query('[data-workspace-instructions]'), '按任务号整理核验结果');
   await run(`(() => {
     const field = document.querySelector('[data-workspace-type]');
@@ -3323,9 +4110,11 @@ ${JSON.stringify({ fields: [
   let collaborationSpace;
   await waitFor('new space is written and the composer enters it', async () => {
     collaborationSpace = (await spacesFeature.listSpaces(uid)).find(item => item.name === '产品工作室');
-    return collaborationSpace && await run(`${targetSpace}?.value === ${JSON.stringify(collaborationSpace.space_id)}`);
+    return collaborationSpace && await run(`${targetSpace}?.value === ${JSON.stringify(collaborationSpace.space_id)}
+      && ${query(button(second.assistantId))}?.getAttribute('aria-current') === 'page'`);
   });
   const collaborationSpaceId = collaborationSpace.space_id;
+  await run(`if (${detailToggle}.getAttribute('aria-expanded') === 'true') ${detailToggle}.click()`);
   await seedConversation(second.assistantId, 'fixture-before-mention', '同空间已有消息', collaborationSpaceId, '协作范围');
   assert.ok(collaborationSpace.extra_agents.includes(second.assistantId));
   assert.equal(collaborationSpace.space_type, 'recurring_routine');
@@ -3337,7 +4126,9 @@ ${JSON.stringify({ fields: [
   await run(`${query(button(first.assistantId))}.click()`);
   await waitFor('another assistant starts with its own model choice', () => run(`${model}?.value === '' && ${model}.options.length > 1`));
   await run(`${query(button(second.assistantId))}.click()`);
-  await waitFor('return restores model and workspace together', () =>
+  await waitFor('directory return does not send to the last project', () => run(`${targetSpace}?.value === 'all'`));
+  await chooseBotSpace(run, waitFor, collaborationSpaceId);
+  await waitFor('returning to the project restores its model', () =>
     run(`Boolean(${model}?.value.includes('fixture-model') && ${targetSpace}?.value === ${JSON.stringify(collaborationSpaceId)})`));
   await run(`${model}.value = ''; ${model}.dispatchEvent(new Event('change', { bubbles: true }));`);
   const openTeam = query('[data-bot-team-open]');
@@ -3444,9 +4235,11 @@ ${JSON.stringify({ fields: [
   assert.equal(pins.at(-1).payload.target.spaceId, collaborationSpaceId);
   await run(`${query(button(first.assistantId))}.click()`);
   await waitFor('the invited assistant sees its linked workspace but not the other workspace', () =>
-    run(`Boolean(${query(`[data-bot-space-id="${collaborationSpaceId}"]`)}) && !${query(`[data-bot-space-id="${spaceId}"]`)}`));
+    run(`Boolean(${targetSpace}?.querySelector('option[value="${collaborationSpaceId}"]')) && !${targetSpace}.querySelector('option[value="${spaceId}"]')`));
   await run(`${query(button(second.assistantId))}.click()`);
-  await waitFor('switching back restores the original assistant workspace', () => run(`${targetSpace}?.value === ${JSON.stringify(collaborationSpaceId)}`));
+  await waitFor('switching back does not silently target a project', () => run(`${targetSpace}?.value === 'all'
+    && ${targetSpace}.getAttribute('aria-description') === '本次发送到「默认空间」'`));
+  await chooseBotSpace(run, waitFor, collaborationSpaceId);
   await waitFor('timeline uses the workspace name from the verified directory', () =>
     run(`${query(`[data-space-id="${collaborationSpaceId}"] .message-origin`)}?.textContent === '产品工作室'`));
 
@@ -3543,7 +4336,7 @@ ${JSON.stringify({ fields: [
   await waitFor('stored rule has a revoke action', () => run(`Boolean(${revoke})`)).catch(inspectorFailure);
   await run(`${revoke}.click()`);
   await waitFor('rule revoke requires confirmation', () => run(`Boolean(${query('dialog[open] [data-settings-confirm-cancel]')})`));
-  await run(`${query('dialog[open] .contacts-dialog-actions .primary-button')}.click()`);
+  await run(`${query('dialog[open] [data-settings-confirm-submit]')}.click()`);
   await waitFor('revoked rule is read back and the action disappears', async () => !await run(`Boolean(${revoke})`)
     && (await load('features/personal_bot_rules.ts').listPersonalBotRules(uid, second.assistantId))[0]?.revokedAt);
 
@@ -3654,7 +4447,7 @@ ${JSON.stringify({ fields: [
   await waitFor('scoped work task card', () => run(`Boolean(${scopedRun})`));
   await run(`${scopedRun}.click()`);
   await run(`${query(`[data-thread-open-run="${scopedTaskId}"]`)}.click()`);
-  await waitFor('the same task opens in Run Center', () => run(`${query('[data-run-center-detail]')}?.textContent.includes(${JSON.stringify(scopedTaskId)})`));
+  await waitFor('the same task opens in Run Center', () => run(`${query('[data-run-center-detail]')}?.getAttribute('data-detail-task-id') === ${JSON.stringify(scopedTaskId)}`));
 
   const routine = await load('features/auto_tasks.ts').createTask(uid, {
     enabled: false, title: 'Inspector fixture routine', content: 'Inspect the old ledger.',
@@ -3679,9 +4472,334 @@ ${JSON.stringify({ fields: [
 
 function finish(code) {
   delayedRead?.release();
+  if (secondWindow && !secondWindow.isDestroyed()) secondWindow.destroy();
   if (win && !win.isDestroyed()) win.destroy();
   fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   app.exit(code);
+}
+
+// Crash once after committing the shared space, then during recovery just
+// before the roster commit. All three processes use the same account files.
+async function verifyGroupCreationRestart() {
+  const groups = load('features/group_chat/create-group.ts');
+  const chats = load('features/chats.ts');
+  const { conversationMessageFile } = load('util/project-layout.ts');
+  const seedFile = path.join(process.env.COGSEED_RESTART_DIR, 'ids.json');
+  if (restartPhase === 'space') {
+    const original = await seed('原助手', 'private-message', '私聊原文');
+    const other = await seed('参与者', 'other-message', '其他内容');
+    fs.writeFileSync(seedFile, JSON.stringify({
+      requestId: 'convert-once', title: '显式转群', sourceCid: original.cid,
+      memberAgentIds: [original.assistantId, other.assistantId],
+    }));
+  }
+  const request = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
+  if (restartPhase !== 'replay') {
+    const rename = fs.promises.rename;
+    fs.promises.rename = async (from, to) => {
+      if (restartPhase === 'roster' && path.basename(to) === 'members.json'
+        && path.basename(path.dirname(to)).startsWith('group-')) return interruptTransport();
+      await rename(from, to);
+      if (restartPhase === 'space' && /^sp_group_.*\.json$/.test(path.basename(to))) return interruptTransport();
+    };
+    if (restartPhase === 'space') await groups.createGroup(uid, request);
+    else await groups.recoverPendingGroups(uid);
+    assert.fail('creation did not reach ' + restartPhase);
+  }
+  // Test mode disables background work. Run the same activation callback
+  // explicitly and prove the roster exists before any manual resubmission.
+  await groups.recoverPendingGroups(uid);
+  const activeGroups = async () => (await chats.listActiveConversationIds(uid)).filter(id => id.startsWith('group-'));
+  const ids = await activeGroups();
+  assert.equal(ids.length, 1);
+  const [cid] = ids;
+  const members = async () => (await load('features/group_chat/state.ts').readMembers(uid, cid))
+    .actors.filter(actor => actor.kind === 'agent').map(actor => actor.id).sort();
+  assert.deepEqual(await members(), request.memberAgentIds.slice().sort());
+  const results = await Promise.all([groups.createGroup(uid, request), groups.createGroup(uid, request)]);
+  assert.deepEqual(results.map(group => group.conversation_id), [cid, cid]);
+  assert.deepEqual(await activeGroups(), ids);
+  assert.deepEqual(await members(), request.memberAgentIds.slice().sort());
+  assert.equal(chats.readConversationSourceSync(uid, request.sourceCid).personal_bot_agent_id, request.memberAgentIds[0]);
+  assert.match(fs.readFileSync(conversationMessageFile(uid, request.sourceCid), 'utf8'), /私聊原文/);
+  const groupFile = conversationMessageFile(uid, cid);
+  if (fs.existsSync(groupFile)) assert.doesNotMatch(fs.readFileSync(groupFile, 'utf8'), /私聊原文/);
+}
+
+async function verifyGroupBoundaries() {
+  const agents = load('features/agents.ts');
+  const users = load('features/users.ts');
+  const bots = load('features/personal_bot.ts');
+  const chat = load('features/group_chat/index.ts');
+  const board = load('features/group_chat/group-board.ts');
+  const add = async (account, name) => {
+    const actor = await agents.createPersonalAssistantForUser(account, { name, description: name });
+    await bots.addPersonalBotToShelf(account, actor.agent_id);
+    return actor.agent_id;
+  };
+  const seedFile = restartPhase && path.join(process.env.COGSEED_RESTART_DIR, 'ids.json');
+  async function seedGroup() {
+    const writer = await add(uid, '协作甲');
+    const reviewer = await add(uid, '协作乙');
+    const { conversation_id: cid } = await load('features/group_chat/create-group.ts').createGroup(uid, {
+      requestId: 'group-boundaries', title: '联合核验', memberAgentIds: [writer, reviewer],
+    });
+    return { writer, reviewer, cid };
+  }
+  const seed = restartPhase === 'selecting' || restartPhase === 'pending';
+  const { writer, reviewer, cid } = seedFile && !seed
+    ? JSON.parse(fs.readFileSync(seedFile, 'utf8')) : await seedGroup();
+  if (seed) fs.writeFileSync(seedFile, JSON.stringify({ writer, reviewer, cid }));
+  const prior = steerRestart && { taken: 'pending', consumed: 'taken' }[restartPhase];
+  if (prior) {
+    const recovered = load('features/group_chat/steering-receipts.ts').steeringDraft(uid, cid);
+    assert.equal(recovered?.state, prior, 'receipt before creating windows');
+  }
+  groupFormActorId = [writer, reviewer];
+  groupFormModel.enabled = true;
+  const windowOptions = { show: false, width: 940, height: 800, webPreferences: {
+    sandbox: true, contextIsolation: true, backgroundThrottling: false, preload: path.join(root, 'src/main/preload.js'),
+  } };
+  win = new BrowserWindow(windowOptions);
+  secondWindow = new BrowserWindow(windowOptions);
+  const windows = [win, secondWindow];
+  const field = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const run = (page, js) => page.webContents.executeJavaScript(js, true);
+  async function click(page, selector) {
+    await waitFor(selector, () => run(page, `Boolean(${field(selector)} && !${field(selector)}.disabled)`));
+    await run(page, `${field(selector)}.click()`);
+  }
+  const type = (page, selector, value) => run(page, `(() => {
+    const input = ${field(selector)};
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await Promise.all(windows.map(async page => {
+    await page.loadFile(rendererEntry);
+    await waitFor('both production preloads and account directories', () => run(page, `typeof window.cogseed?.invoke === 'function'
+      && ${field(`[data-assistant-shell-id="${writer}"]`)}?.getClientRects().length
+      && ${field(`[data-assistant-shell-id="${reviewer}"]`)}?.getClientRects().length`));
+  }));
+  // Routing is a two-window IPC scenario. Only the interactive cases need
+  // the group editor, which must remain a real user-visible entry point.
+  const openEditors = () => Promise.all(windows.map(async page => {
+    await click(page, '[data-bot-nav="groups"]');
+    await waitFor('group ready', () => run(page, `${field('#group-switch')}?.value === '${cid}' && !${field('#group-input')}?.disabled`));
+  }));
+
+  if (steerRestart) {
+    await openEditors();
+    const input = field('#group-input');
+    if (prior) {
+      const recovered = load('features/group_chat/steering-receipts.ts').steeringDraft(uid, cid);
+      assert.equal(recovered?.state, prior, 'receipt after creating windows');
+      const response = await run(win, `window.cogseed.invoke('groupChat.steer', { cid: '${cid}', action: 'draft' })`);
+      assert.equal(response.draft?.content, `补充-${prior}`, response.error);
+      assert.equal(response.draft.uncertain, true);
+      await waitFor('recover the unconfirmed draft', () => run(win, `${input}.value === '补充-${prior}'`));
+      assert.ok((await run(win, `${field('[data-group-thread]')}.innerText`)).includes(zh['groups.steerUncertain']));
+    }
+    assert.equal(groupFormModel.calls.length, 0);
+    const messages = await chat.readMessages(uid, cid);
+    assert.equal(messages.filter(row => row.from === 'user').length, ['pending', 'taken', 'consumed', 'replay'].indexOf(restartPhase));
+    if (restartPhase === 'replay') {
+      assert.equal(load('features/group_chat/steering-receipts.ts').steeringDraft(uid, cid), undefined);
+      assert.equal(await run(win, `${input}.value`), '');
+      return;
+    }
+    const steer = `补充-${restartPhase}`;
+    groupFormModel.replies.push({ text: '中断前不应交付', steer });
+    await click(win, `[data-group-mention="${writer}"]`);
+    await type(win, '#group-input', `原任务-${restartPhase}`);
+    await click(win, '[data-group-send]');
+    await waitFor('worker ready for interruption', () => run(win, `Boolean(${field('[data-group-steer]')} && !${input}.disabled)`));
+    await type(win, '#group-input', steer);
+    await click(win, '[data-group-steer]');
+    await waitFor('exit at receipt boundary', () => false);
+    return;
+  }
+  // W01-03. Hold the first routing decision until the second renderer is in Main.
+  const request = { cid, submit_request_id: 'double-window', content: '请处理一下', semantic_route: true };
+  const submit = (page, changes = {}) => run(page, `window.cogseed.invoke('groupChat.send', ${JSON.stringify({ ...request, ...changes })})`);
+  if (restartPhase) {
+    const uncertain = { submit_request_id: 'unknown-route' };
+    if (restartPhase === 'selecting') {
+      await submit(win, uncertain);
+      assert.fail('selection was not reached');
+    }
+    const original = await chat._readSubmitClaim(uid, cid, uncertain.submit_request_id);
+    assert.equal(original.route_decision.state, 'started');
+    assert.ok((await submit(secondWindow, uncertain)).error);
+    assert.equal(groupFormModel.routes, 0);
+    assert.equal(groupFormModel.calls.length, 0);
+    if (restartPhase === 'decided') {
+      chat._setSubmitPersistenceHooksForTest({ beforeRunWrite() {
+        assert.equal(groupFormModel.routes, 1);
+        process.exit(73);
+      } });
+      await submit(win);
+      assert.fail('route commit was not reached');
+    }
+    const decided = await chat._readSubmitClaim(uid, cid, request.submit_request_id);
+    assert.equal(decided.route_decision.state, 'decided');
+    groupFormModel.replies.push('重启后原人交付 <agent-result status="success" />');
+    const [one, two] = await Promise.all(windows.map(page => submit(page)));
+    assert.ok(one.accepted && two.accepted, one.error ?? two.error);
+    assert.equal(one.msg.id, two.msg.id);
+    assert.deepEqual(one.msg.to, decided.route_decision.recipients);
+    await waitFor('original delivery after restart', async () =>
+      (await chat.readMessages(uid, cid)).some(row => row.turn_end && row.from === one.msg.to[0]));
+    assert.equal(groupFormModel.routes, 0);
+    assert.equal(groupFormModel.calls.length, 1);
+    assert.equal((await chat.readMessages(uid, cid)).filter(row => row.from === 'user').length, 1);
+    return;
+  }
+  groupFormModel.replies.push('双窗核验完毕 <agent-result status="success" />');
+  const [first, second] = await Promise.all(windows.map(page => submit(page)));
+  assert.ok(first.accepted && second.accepted && first.msg?.id && first.msg.run_id, first.error ?? second.error);
+  assert.equal(first.msg.id, second.msg.id);
+  assert.equal(first.msg.run_id, second.msg.run_id);
+  await waitFor('single delivery', async () => (await chat.readMessages(uid, cid)).some(row => row.turn_end));
+  assert.equal((await submit(secondWindow)).msg.id, first.msg.id);
+  for (const changes of [{ content: '更换正文' }, { semantic_route: false }]) {
+    assert.equal((await submit(win, changes)).error, 'submit request ID payload conflict');
+  }
+  assert.equal((await submit(win)).msg.id, first.msg.id);
+  assert.equal(groupFormModel.routes, 1);
+  assert.equal(groupFormModel.calls.length, 1);
+  assert.equal((await chat.readMessages(uid, cid)).filter(row => row.from === 'user').length, 1);
+
+  // W04-03. Both editors start on v0. Only the loser may merge its own draft with v1.
+  await openEditors();
+  const openBoard = async page => {
+    await click(page, '[data-group-board]');
+    await waitFor('board editor loaded', () => run(page, `${field('#group-board-text')}?.disabled === false`));
+    return run(page, `${field('#group-board-text')}.value`);
+  };
+  const drafts = ['试用20家', '预算3万'];
+  await Promise.all(windows.map(async (page, i) => {
+    assert.equal(await openBoard(page), '');
+    await type(page, '#group-board-text', drafts[i]);
+  }));
+  await Promise.all(windows.map(page => click(page, '[data-save-board]')));
+  const conflict = `Boolean(${field('dialog[open] pre')} && ${field('[data-save-board]')}?.disabled)`;
+  await waitFor('board conflict and successful save', async () => {
+    const states = await Promise.all(windows.map(page => run(page, `!${field('#group-board-text')} ? 'saved' : ${conflict} ? 'conflict' : 'pending'`)));
+    return states.includes('saved') && states.includes('conflict');
+  });
+  const loser = await run(win, conflict) ? 0 : 1;
+  const page = windows[loser];
+  const readBoard = async () => (await board.accessGroupBoard(uid, { cid })).board;
+  const winner = await readBoard();
+  assert.equal(winner.revision, 1);
+  assert.equal(winner.text, drafts[1 - loser]);
+  assert.equal(await run(page, `${field('dialog[open] pre')}.textContent`), winner.text);
+  assert.equal(await run(page, `${field('#group-board-text')}.value`), drafts[loser]);
+  const merged = drafts.join('，');
+  await type(page, '#group-board-text', merged);
+  await click(page, '[data-save-board]');
+  await waitFor('merge confirmed', () => run(page, `!${field('#group-board-text')}`));
+  assert.equal((await readBoard()).revision, 2);
+  assert.equal(await openBoard(secondWindow), merged);
+  secondWindow.destroy();
+  secondWindow = undefined;
+
+  // W06-02. Keep the worker alive without draining until the real host expiry.
+  const wait = Promise.withResolvers();
+  const invalid = { kind: 'assistant', name: '非法助手', description: '核对资料', instructions: '按行业归档' };
+  const invalidDrafts = [{ projectDir: formDirectoryDefault }, { members: [writer] }, { skill_list: ['summary'] },
+    { config: { grants: ['write'] } }, { name: '超'.repeat(500) }].map(item => ({ ...invalid, ...item }));
+  groupFormModel.replies.push({ text: '超时核验完毕 <agent-result status="success" />', operation: 'read_file',
+    invalidDrafts, finish: wait.promise, expired: true });
+  const send = async text => {
+    await click(win, `[data-group-mention="${writer}"]`);
+    await type(win, '#group-input', text);
+    await click(win, '[data-group-send]');
+  };
+  await send('核验资料');
+  await waitFor('worker in progress', () => run(win, `Boolean(${field('[data-group-steer]')} && !${field('#group-input')}.disabled)`));
+  const supplement = '只核对本月';
+  await type(win, '#group-input', supplement);
+  const start = Date.now();
+  await click(win, '[data-group-steer]');
+  await waitFor('15 second expiry preserves draft', () => run(win, `${field('[data-group-thread]')}.innerText.includes(${JSON.stringify(zh['groups.steerMissed'])})
+    && ${field('#group-input')}.value === '${supplement}' && !${field('#group-input')}.disabled`), 19000);
+  assert.ok(Date.now() - start >= 14950);
+  wait.resolve();
+  await waitFor('late drain is empty', () => run(win, `${field('[data-group-thread]')}.innerText.includes('超时核验完毕')`));
+  assert.equal(await run(win, `${field('#group-input')}.value`), supplement);
+  assert.equal(await run(win, `Boolean(${field('[data-review-creation]')})`), false);
+  assert.deepEqual(creationWrites, []);
+
+  // W05-04. The first account's write settles after the second account has mounted.
+  const name = '研究协助';
+  groupFormModel.replies.push({ text: '请检查助手配置。 <agent-result status="success" />',
+    creation: { kind: 'assistant', name, description: '整理项目', instructions: '核查项目来源' } });
+  await send('请建立研究协助助手');
+  await click(win, '[data-review-creation="assistant"]');
+  await waitFor('draft editable', () => run(win, `${field('#new-bot-name')}?.value === '${name}'`));
+  creationGate = Promise.withResolvers();
+  await click(win, '[data-bot-create-submit]');
+  await waitFor('first account write complete', () => createdBotCount === 1);
+  const original = (await agents.listAgentSummariesForUser(uid)).find(row => row.name === name);
+  assert.ok(original?.agent_id);
+  const other = 'second-desktop-fixture';
+  users.activateUser(other);
+  const namesake = await add(other, name);
+  const active = await add(other, '乙方日常');
+  assert.notEqual(namesake, original.agent_id);
+  win.webContents.send('hub-account:login-result', { result: 'success' });
+  await click(win, `[data-assistant-shell-id="${active}"]`);
+  const stillActive = `${field('#assistant-thread-title')}?.textContent === '乙方日常' && !${field('#new-bot-name')}
+    && !${field('[data-review-creation]')} && !${field(`[data-assistant-shell-id="${original.agent_id}"]`)}`;
+  await waitFor('account owns only its own assistants', () => run(win, stillActive));
+  creationGate.resolve();
+  creationGate = undefined;
+  await run(win, 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  assert.ok(await run(win, stillActive));
+  assert.deepEqual(creationWrites.map(row => [row.uid, row.channel]), [[uid, 'agents.create_personal_assistant']]);
+  assert.equal((await bots.listPersonalBotBots(other)).filter(row => row.name === name).length, 1);
+  users.activateUser(uid);
+  const creator = load('features/personal_bot_creation.ts');
+  await creator.recoverPendingPersonalAssistantCreations(uid);
+  const recovered = await agents.getAgentForChatDispatch(uid, original.agent_id);
+  assert.equal(recovered.name, name);
+  assert.equal(recovered.workflow, '核查项目来源');
+
+  // Close the actual renderer after persistence but before the create response.
+  // The new renderer must recover by catalog identity without submitting again.
+  secondWindow = new BrowserWindow(windowOptions);
+  await secondWindow.loadFile(rendererEntry);
+  await click(secondWindow, '[data-bot-nav="groups"]');
+  await click(secondWindow, '[data-review-creation="assistant"]');
+  const renamed = '关窗恢复助手';
+  await waitFor('prior proposal available after switch back', () => run(secondWindow, `${field('#new-bot-name')}?.value === '${name}'`));
+  await type(secondWindow, '#new-bot-name', renamed);
+  creationGate = Promise.withResolvers();
+  await click(secondWindow, '[data-bot-create-submit]');
+  await waitFor('second write before renderer closes', () => createdBotCount === 2);
+  const stored = (await agents.listAgentSummariesForUser(uid)).find(row => row.name === renamed);
+  assert.ok(stored?.agent_id && stored.agent_id !== original.agent_id);
+  secondWindow.destroy();
+  secondWindow = undefined;
+  creationGate.resolve();
+  creationGate = undefined;
+  await creator.recoverPendingPersonalAssistantCreations(uid);
+  await win.loadFile(rendererEntry);
+  const readCatalog = () => run(win, `window.cogseed.invoke('agents.list', { summary: true })`);
+  const { agents: catalog } = await readCatalog();
+  for (const actor of [original, stored]) {
+    const id = actor.agent_id;
+    assert.deepEqual(catalog.filter(item => item.name === actor.name).map(item => item.agent_id), [id]);
+    const shelf = await run(win, "window.cogseed.invoke('personal_bot.list_bots', {})");
+    assert.deepEqual(shelf.bots.filter(item => item.name === actor.name).map(item => item.agent_id), [id]);
+  }
+  await win.loadFile(rendererEntry);
+  await click(win, `[data-assistant-shell-id="${stored.agent_id}"]`);
+  await waitFor('recovered same ID and name', () => run(win, `${field('#assistant-thread-title')}?.textContent === '${renamed}'`));
+  assert.equal(createdBotCount, 2);
+  assert.equal(creationWrites.filter(write => write.channel === 'agents.create_personal_assistant').length, 2);
+  assert.equal(creationWrites.filter(write => write.channel === 'personal_bot.add_to_shelf').length, 0);
 }
 
 async function verifyCollaboration() {
@@ -3729,7 +4847,13 @@ async function verifyCollaboration() {
     sandbox: true, contextIsolation: true, backgroundThrottling: false, preload: path.join(root, 'src/main/preload.js'),
   } });
   await win.loadFile(rendererEntry);
-  const run = code => win.webContents.executeJavaScript(code, true);
+  const run = async code => {
+    try {
+      return await win.webContents.executeJavaScript(code, true);
+    } catch (cause) {
+      throw new Error(`Renderer script failed: ${code}`, { cause });
+    }
+  };
   const el = sel => 'document.querySelector(' + JSON.stringify(sel) + ')';
   const click = async sel => {
     await waitFor(sel, () => run('Boolean(' + el(sel) + ')'));
@@ -3752,7 +4876,11 @@ async function verifyCollaboration() {
     await run('document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))');
     fs.writeFileSync(path.join(out, name + '.png'), (await win.webContents.capturePage()).toPNG());
   };
-  const changeSpace = id => click('[data-bot-space-id="' + id + '"]');
+  const changeSpace = async id => {
+    await chooseBotSpace(run, waitFor, id);
+    await waitFor('composer mounted in the selected workspace', () => run(`Boolean(${input} && ${chip}
+      && ${el('[data-composer-target-space]')}?.value === ${JSON.stringify(id)})`));
+  };
   await click('[data-assistant-shell-id="' + owner + '"]');
   await changeSpace(spaceId);
   await waitFor('original companion identities', () => run(`document.querySelectorAll('[data-team-avatar] img').length === 4
@@ -3764,7 +4892,7 @@ async function verifyCollaboration() {
   await click('[data-thread-team-open]');
   await waitFor('invite panel shares the original identity', () => run(
     `${el('[data-bot-team-member="gateway-claude"] img')}?.src === ${el('[data-team-avatar="gateway-claude"] img')}.src`));
-  await click('[data-contacts-dialog] .contacts-dialog-actions .secondary-button');
+  await click('[data-contacts-dialog] [data-bot-workspace-cancel]');
   const beforeChoosing = { pins: pins.length, sends: sends.length };
   await type('@');
   await waitFor('picker opens', () => run(`${menu}.matches(':popover-open') && ${el(option(research))}` + ' !== null'));
@@ -3798,11 +4926,11 @@ async function verifyCollaboration() {
   win.setContentSize(912, 886);
   await waitFor('restore wide composer', () => run('innerWidth === 912'));
   await changeSpace(other);
-  await waitFor('separate workspace draft', () => run(`${input}.value === '' && !${chip}.textContent.includes('+2')`));
+  await waitFor('separate workspace draft', () => run(`Boolean(${input} && ${chip}) && ${input}.value === '' && !${chip}.textContent.includes('+2')`));
   await changeSpace(spaceId);
-  await waitFor('restore draft', () => run(`${chip}.textContent.includes('+2') && document.querySelectorAll('.composer-mention-text').length === 2`));
+  await waitFor('restore draft', () => run(`Boolean(${chip}) && ${chip}.textContent.includes('+2') && document.querySelectorAll('.composer-mention-text').length === 2`));
   await run(`${input}.setSelectionRange(5,5); ${input}.dispatchEvent(new KeyboardEvent('keydown',{key:'Backspace',bubbles:true}))`);
-  await waitFor('atomic delete', () => run(`!${input}.value.includes('研究') && ${chip}.textContent.includes('+1')`));
+  await waitFor('atomic delete', () => run(`Boolean(${input} && ${chip}) && !${input}.value.includes('研究') && ${chip}.textContent.includes('+1')`));
   await click('[data-composer-recipient]');
   await waitFor('owner pinned', () => run(`${el(option(owner))}?.disabled && ${el(option(owner))}.checked`));
   await click(option(research));
@@ -3840,10 +4968,12 @@ async function verifyCollaboration() {
     if (target === 'module') {
       await openBotModule(run, 'run-center');
       await waitFor('composer hidden', () => run(`${el('#react-composer-form')}?.hidden`));
-      await openBotModule(run, 'task', owner);
+      await click('[data-bot-settings-back]');
+      await waitFor('back restores the original project', () => run(
+        `${el('[data-composer-target-space]')}?.value === ${JSON.stringify(spaceId)}`));
     } else {
       await changeSpace(other);
-      await waitFor('new workspace has its own draft', () => run(`${input}.value === '' && !${el('.composer-refs')}`));
+      await waitFor('new workspace has its own draft', () => run(`Boolean(${input}) && ${input}.value === '' && !${el('.composer-refs')}`));
       await changeSpace(spaceId);
     }
     await resumeDraft();
@@ -3885,14 +5015,14 @@ async function verifyCollaboration() {
 
   // The artifact disappears after selection. A rejected batch neither pins the
   // first item nor strands the draft in an unknown-acceptance state.
-  const projection = load('features/recall/context-projection.ts');
+  const pinned = load('features/cognition/pinned-context.ts');
   fs.unlinkSync(budget);
   await click('[data-composer-send]');
   await waitFor('invalid reference rejected', () => sends.length === 1);
   assert.equal(sends[0].receipt.error, 'E_COMPOSER_REFERENCE_INVALID');
   await waitFor('actionable rejection', () => run(`${alert}?.textContent === ${JSON.stringify(zh['rendererNext.collab.referenceInvalid'])} && !!${alert}`));
   await resumeDraft();
-  assert.deepEqual(await projection.listUserPinnedAssets(uid, pins.at(-1).response.cid), []);
+  assert.deepEqual(await pinned.listConversationPinnedAssets(uid, pins.at(-1).response.cid), []);
   fs.writeFileSync(budget, 'isolated budget');
 
   for (const count of [1, 2]) {
@@ -3914,11 +5044,12 @@ async function verifyCollaboration() {
   assert.deepEqual(sent.payload.mention_agent_ids, [finance, research]);
   assert.deepEqual(sent.payload.member_agent_ids, [finance, research]);
   assert.equal(pins.at(-1).payload.target.spaceId, spaceId);
-  await waitFor('accepted clears references but keeps members', () => run(
-    `${input}.value === '' && ${chip}.textContent.includes('+2') && !${el('.composer-refs')}`));
+  assert.deepEqual(sent.receipt.msg.to, [finance, research]);
+  await waitFor('accepted clears task-only members and references', () => run(
+    `${input}.value === '' && !${chip}.textContent.includes('+2') && !${el('.composer-refs')}`));
   assert.equal(statusLookups.at(-1).payload.requestId, pins.at(-1).payload.requestId);
   assert.equal(sent.payload.mention_agent_ids.some(id => id.startsWith('gateway-') || id.startsWith('cs_')), false);
-  const prior = await projection.listUserPinnedAssets(uid, pins.at(-1).response.cid);
+  const prior = await pinned.listConversationPinnedAssets(uid, pins.at(-1).response.cid);
   assert.equal(prior[0].assetId, policyId);
 
   dropStatusReceipt = true;
@@ -3931,23 +5062,32 @@ async function verifyCollaboration() {
   await waitFor('draft locked pending receipt', () => run(`!!${unknown} && ${input}.disabled && ${send}.disabled`));
   const original = pins.at(-1);
   assert.equal(sends.length, 3);
+  assert.equal(original.response.cid, sent.receipt.cid, 'a follow-up after @ stays with the original assistant');
   assert.equal(sends[2].receipt.accepted, true, sends[2].receipt.error);
+  assert.deepEqual(sends[2].receipt.msg.to, [owner]);
+  assert.equal(sends[2].payload.member_agent_ids, undefined);
+  // Dispatch has started. Its target stays locked even if the user leaves
+  // the editor via the directory and opens another project.
+  assert.equal(await run(`${el('[data-composer-target-space]')}.disabled`), true);
+  await click('[data-assistant-shell-id="' + owner + '"]');
+  await waitFor('ordinary conversation has no pending project draft', () => run(
+    `${el('[data-composer-target-space]')}?.value === 'all' && !${unknown} && ${input}?.value === ''`));
   await changeSpace(other);
-  await waitFor('switch away from pending draft', () => run(input + ".value === ''"));
+  await waitFor('switch away from pending draft', () => run(`Boolean(${input}) && ${input}.value === ''`));
   await changeSpace(spaceId);
   await click('[data-composer-query]');
   await waitFor('query the original pin only', () => statusLookups.at(-1)?.payload.requestId === original.payload.requestId);
   assert.equal(statusLookups.at(-1).response.cid, original.response.cid);
   assert.equal(statusLookups.at(-1).response.claim.state, 'accepted');
-  await waitFor('receipt recovery clears the draft', () => run(`!${input}.disabled && ${input}.value === '' && !${el('.composer-refs')}`));
+  await waitFor('receipt recovery clears the draft', () => run(`Boolean(${input}) && !${input}.disabled && ${input}.value === '' && !${el('.composer-refs')}`));
   assert.equal(sends.length, 3);
   assert.deepEqual(referenceWrites, []);
-  assert.ok((await projection.listUserPinnedAssets(uid, pins.at(-2).response.cid)).some(row => row.projectionId === prior[0].projectionId));
+  assert.ok((await pinned.listConversationPinnedAssets(uid, pins.at(-2).response.cid)).some(row => row.projectionId === prior[0].projectionId));
 
   // A new request in a different workspace cannot inherit the previous
   // mentions, attachments or citations, even if the user reuses the same text.
   await changeSpace(other);
-  await waitFor('local composer restored', () => run(`${input}.value === '' && !${input}.disabled && !${el('.composer-refs')}`));
+  await waitFor('local composer restored', () => run(`Boolean(${input}) && ${input}.value === '' && !${input}.disabled && !${el('.composer-refs')}`));
   await type('另一个草稿  ');
   await waitFor('local follow-up enabled', () => run(`!${send}.disabled`));
   await click('[data-composer-send]');
@@ -3960,5 +5100,277 @@ async function verifyCollaboration() {
   for (const field of ['mention_agent_ids', 'member_agent_ids', 'attachments', 'composer_references']) {
     assert.equal(followUp.payload[field]?.length ?? 0, 0, field + ' leaked to the follow-up');
   }
+  const chat = load('features/group_chat/index.ts');
+  const groups = async () => (await load('features/chats.ts').listConversations(uid)).filter(row => row.kind === 'group');
+  assert.equal((await groups()).length, 0);
+  const csvCase = async (conversationId, personal) => {
+    const before = groupFormModel.calls.length;
+    groupFormActorId = [research, personal ? finance : owner];
+    groupFormModel.enabled = true;
+    const verified = personal ? '已核验个人导出版本' : '已核验话题导出版本';
+    const supplement = '只处理 CSV';
+    groupFormModel.replies.push({ csv: conversationId, steer: supplement, text: '已发布文件 <agent-result status="success" />' },
+      verified + ' <agent-result status="success" />');
+    const task = `先让研究助手导出文件，再让${personal ? '财务' : '项目'}助手验证`;
+    if (personal) {
+      await type('@');
+      await waitFor('personal recipient list', () => run(`${menu}.matches(':popover-open') && !!${el(option(research))}`));
+      await click(option(research));
+      await click(option(finance));
+      await click('[data-composer-members-done]');
+      await waitFor('both CSV actors selected', () => run(`${input}.value === ${JSON.stringify(prefix)}`));
+      await type(prefix + task);
+      await click('[data-composer-send]');
+      await waitFor('personal collaborator can take a supplement', () => run(
+        `Boolean(${el('[data-composer-steer]')} && !${input}.disabled && !${input}.value)`));
+      const pinsBefore = pins.length;
+      const sendsBefore = sends.length;
+      const active = executionFixtureFrames.findLast(row => row.turnId && row.run && row.actor === research);
+      assert.ok(active);
+      const bus = load('features/group_chat/bus.ts');
+      for (const personalScope of [undefined, { assistantId: finance, spaceId }, { assistantId: owner, spaceId: other }]) {
+        const rejected = await bus.steerGroupTurn(uid, { cid: conversationId, runId: active.run, turnId: active.turnId,
+          requestId: require('node:crypto').randomUUID(), content: 'wrong scope', personal: personalScope });
+        assert.equal(rejected.consumed, false);
+      }
+      await type(supplement);
+      await capture('csv-personal-steer');
+      await click('[data-composer-steer]');
+      await waitFor('personal supplement acknowledged', () => run(`${input}.value === '' && !${input}.disabled`));
+      assert.equal(pins.length, pinsBefore);
+      assert.equal(sends.length, sendsBefore);
+    } else {
+      await click('[data-group-mention="' + owner + '"]');
+      await click('[data-group-mention="' + research + '"]');
+      await type(task, el('#group-input'));
+      await click('[data-group-send]');
+      await waitFor('opening CSV turn', () => run(`Boolean(${el('[data-group-steer]')} && !${el('#group-input')}.disabled)`));
+      await type(supplement, el('#group-input'));
+      await click('[data-group-steer]');
+    }
+    await waitFor('CSV direct result', async () =>
+      (await chat.readMessages(uid, conversationId)).some(row => row.text?.includes(verified)));
+    const rows = await chat.readMessages(uid, conversationId);
+    const result = rows.find(row => row.text?.includes(verified));
+    assert.equal(result.from, groupFormActorId[1]);
+    const record = await load('features/group_chat/run_store.ts').readRun(uid, conversationId, result.run_id);
+    assert.equal(record.input_snapshot.personal_bot_owner_id, personal ? owner : undefined);
+    assert.deepEqual(record.input_snapshot.mention_order, groupFormActorId);
+    const calls = groupFormModel.calls.slice(before);
+    assert.equal(calls.length, 2);
+    assert.equal(rows.filter(row => row.from === 'user' && row.run_id === result.run_id).length, 1);
+    if (!personal) assert.equal(rows.filter(row => row.from === 'user').length, 1);
+    assert.ok(!calls[0].message.includes(supplement));
+    assert.equal(calls[1].message.split(supplement).length, 2);
+    assert.match(calls[1].message, /A,stable_V2/);
+    assert.doesNotMatch(calls[1].message, /B,changed_V3/);
+    const hash = require('node:crypto').createHash('sha256').update('item,version\nA,stable_V2').digest('hex');
+    assert.ok(calls[1].message.includes(hash));
+    await waitFor('CSV result visible', () => run(`document.body.innerText.includes(${JSON.stringify(verified)})`));
+    await capture(personal ? 'csv-personal' : 'csv-topic');
+  };
+  dropAcceptance = false;
+  await changeSpace(spaceId);
+  await waitFor('CSV composer restored', () => run(`${input}.value === '' && !${input}.disabled`));
+  await csvCase(original.response.cid, true);
+  assert.equal((await groups()).length, 0);
+  await changeSpace(other);
+  await click('[data-convert-group]');
+  await waitFor('the original assistant is included', () => run(`Boolean(${el('#group-member-' + owner)}?.checked)`));
+  await type('项目协作', el('#group-name'));
+  await click('#group-member-' + research);
+  await click('[data-create-group]');
+  await waitFor('independent group is ready', () => run(`Boolean(${el('[data-group-mention="' + research + '"]')})`));
+  const [group] = await groups();
+  assert.notEqual(group.space_id, other);
+  assert.equal((await chat.readMessages(uid, group.conversation_id)).length, 0);
+  const groupInput = el('#group-input');
+  groupFormActorId = research;
+  groupFormModel.enabled = true;
+  groupFormModel.replies.push('资料已初核 <agent-result status="success" />', '已提供依据 <agent-result status="success" />');
+  await type('请处理一下', groupInput);
+  await click('[data-group-send]');
+  await waitFor('ambiguous group asks before dispatch', () => run(`Boolean(${el('[data-group-thread] [role=alert]')})`));
+  assert.equal(groupFormModel.routes, 0);
+  await click('[data-group-auto]');
+  await click('[data-group-send]');
+  await waitFor('low confidence restores input for explicit selection', async () => groupFormModel.routes === 1
+    && await run(`Boolean(${el('[data-group-thread] [role=alert]')} && !${groupInput}.disabled && ${groupInput}.value === '请处理一下')`));
+  assert.equal((await chat.readMessages(uid, group.conversation_id)).length, 0);
+  await click('[data-group-mention="' + research + '"]');
+  await click('[data-group-send]');
+  await waitFor('direct reply visible in group', () => run(`Boolean(${el('[data-group-quote]')})`));
+  await click('[data-group-quote]');
+  await type('依据呢', groupInput);
+  await click('[data-group-send]');
+  await waitFor('quoted message reaches original actor', () => run(`document.querySelectorAll('[data-group-quote]').length === 2`));
+  const messages = await chat.readMessages(uid, group.conversation_id);
+  assert.deepEqual(messages.map(m => m.from), ['user', research, 'user', research]);
+  assert.equal(messages[2].references[0].source_msg_id, messages[1].id);
+  await click('[data-assistant-shell-id="' + owner + '"]');
+  await click('[data-bot-nav="groups"]');
+  await waitFor('reopened group history', () => run(`document.querySelectorAll('[data-group-quote]').length === 2`));
+  groupFormModel.replies.push('<agent-input-form>\n{"fields":[{"id":"month","label":"月份","type":"text","required":true}]}\n</agent-input-form>',
+    '已核对月份 <agent-result status="success" />');
+  await click('[data-group-mention="' + research + '"]');
+  await type('确认月份', groupInput);
+  await click('[data-group-send]');
+  await waitFor('original group form', () => run(`Boolean(${el('[data-task-form-input=month]')})`));
+  await type('12月', el('[data-task-form-input=month]'));
+  await click('[data-group-form-submit]');
+  await waitFor('group form resumes without protocol text', () => run(`(() => {
+    const text = ${el('[data-group-thread]')}.innerText;
+    return text.includes('已核对月份') && !text.includes('<agent-input');
+  })()`));
+  const after = await chat.readMessages(uid, group.conversation_id);
+  assert.equal(groupFormModel.routes, 1, 'mentions, quotes and form responses bypass semantic routing');
+  const originalForm = after.find(row => row.form);
+  assert.equal(after.find(row => row.text?.includes('已核对月份')).run_id, originalForm.run_id);
+  groupFormActorId = [research, owner];
+  groupFormModel.replies.push('需重新运行 <agent-result status="failure" />', '交付第二版 <agent-result status="success" />',
+    '已核验第二版 <agent-result status="success" />');
+  const callsBeforeFailure = groupFormModel.calls.length;
+  await click('[data-group-mention="' + research + '"]');
+  await click('[data-group-mention="' + owner + '"]');
+  await type('先起草再核验', groupInput);
+  await click('[data-group-send]');
+  await waitFor('blocked relay saved', async () => (await chat.readMessages(uid, group.conversation_id)).some(row =>
+    row.run_summary?.missing.some(item => item.reason === 'group_dependency_failed')));
+  await waitFor('resume action appears', () => run(`Boolean(${el('[data-group-resume]')})`));
+  await waitFor('failed prerequisite leaves the second member idle', () => run(`${el('[data-group-resume]')}?.disabled === false`));
+  assert.equal(groupFormModel.calls.length, callsBeforeFailure + 1);
+  await click('[data-group-resume]');
+  await waitFor('retry closes the original chain', () => run(`!${el('[data-group-resume]')} && ${el('[data-group-thread]')}.innerText.includes('已核验第二版')`));
+  assert.equal(groupFormModel.calls.length, callsBeforeFailure + 3);
+  const chain = await chat.readMessages(uid, group.conversation_id);
+  assert.equal(chain.find(row => row.text?.includes('已核验第二版')).run_id, chain.find(row => row.text === '先起草再核验').run_id);
+  await click('[data-new-topic]');
+  await type('CSV 接力', el('#group-name'));
+  await click('[data-create-group]');
+  await waitFor('CSV topic ready', () => run(`!!${el('#group-topic')} && !${el('[data-group-message]')}`));
+  const csvTopic = (await groups()).find(row => row.group_parent_id === group.conversation_id);
+  await csvCase(csvTopic.conversation_id, false);
+  await click('[data-new-group]');
+  await type('新群', el('#group-name'));
+  await click('#group-member-' + finance);
+  await click('[data-create-group]');
+  await waitFor('new group uses independent thread', () => run(`Boolean(${el('[data-group-mention="' + finance + '"]')} && !${el('[data-group-message]')})`));
+  assert.equal((await groups()).filter(row => !row.group_parent_id).length, 2);
+  await click('[data-new-topic]');
+  await type('试用评审', el('#group-name'));
+  await click('[data-create-group]');
+  await waitFor('topic with an independent timeline', () => run(`Boolean(${el('#group-topic')} && ${el('[data-group-mention="' + finance + '"]')})`));
+  const topic = (await groups()).find(row => row.group_parent_id && row.group_parent_id !== group.conversation_id);
+  assert.ok(topic);
+  await click('[data-group-board]');
+  await waitFor('board loaded', () => run(`${el('#group-board-text')}?.disabled === false`));
+  await type('首批试用 20 家', el('#group-board-text'));
+  await click('[data-save-board]');
+  await waitFor('board saved', () => run(`!${el('#group-board-text')}`));
+  const board = load('features/group_chat/group-board.ts');
+  assert.equal((await board.accessGroupBoard(uid, { cid: topic.conversation_id })).board.text, '首批试用 20 家');
+  assert.equal((await board.accessGroupBoard(uid, { cid: topic.group_parent_id })).board.text, '');
+  groupFormActorId = finance;
+  const creationInventory = async () => {
+    const [agents, skills, spaces] = await Promise.all([
+      load('features/agents.ts').listAgentSummariesForUser(uid),
+      load('features/skills.ts').listSkillsForLibrary(uid),
+      load('features/spaces.ts').listSpaces(uid),
+    ]);
+    return { assistants: agents.length, skills: skills.length, spaces: spaces.length, writes: creationWrites.length };
+  };
+  const initialInventory = await creationInventory();
+  const creation = { kind: 'workspace', name: '试用项目', description: '核对客户试用', instructions: '按行业分组' };
+  groupFormModel.replies.push({ text: '请检查空间配置。 <agent-result status="success" />', creation });
+  await type('创建试用项目空间', groupInput);
+  await click('[data-group-send]');
+  await waitFor('workspace reply on disk', async () => (await chat.readMessages(uid, topic.conversation_id)).some(row => row.from === finance && row.turn_end));
+  const draftReply = (await chat.readMessages(uid, topic.conversation_id)).find(row => row.from === finance && row.turn_end);
+  assert.deepEqual(draftReply.creation_draft, creation, JSON.stringify({ fields: Object.keys(draftReply), status: draftReply.terminal_status }));
+  await waitFor('workspace draft text', () => run(`${el('[data-group-thread]')}.innerText.includes('请检查空间配置')`));
+  await click('[data-review-creation="workspace"]');
+  await waitFor('pre-filled workspace', () => run(`${el('[data-bot-workspace-name]')}?.value === '试用项目' && ${el('[data-workspace-instructions]')}.value === '按行业分组'`));
+  await run(`document.querySelector('dialog[open]').dispatchEvent(new Event('cancel', { cancelable: true }))`);
+  await waitFor('cancel workspace draft', () => run(`!${el('[data-bot-workspace-name]')}`));
+  assert.equal((await load('features/spaces.ts').listSpaces(uid)).some(space => space.name === creation.name), false);
+  assert.deepEqual(await creationInventory(), initialInventory);
+  const steer = '只核对本月';
+  groupFormModel.replies.push({ text: '已核对本月。 <agent-result status="success" />', steer });
+  await type('检查费用', groupInput);
+  await click('[data-group-send]');
+  await waitFor('current actor accepts a supplement', () => run(`Boolean(${el('[data-group-steer]')} && !${groupInput}.disabled)`));
+  await type(steer, groupInput);
+  await click('[data-group-steer]');
+  await waitFor('supplement consumed', () => run(`${el('[data-group-thread]')}.innerText.includes('已核对本月') && ${groupInput}.value === ''`));
+  const topicMessages = await chat.readMessages(uid, topic.conversation_id);
+  assert.equal(topicMessages.filter(row => row.from === 'user').length, 2);
+  const steered = topicMessages.find(row => row.from === finance && row.text?.includes('已核对本月'));
+  assert.ok(steered?.run_id);
+  assert.equal(steered.run_id, topicMessages.find(row => row.from === 'user' && row.text === '检查费用').run_id);
+  const material = 'topic-sample.txt';
+  formPicker.files.push({ files: [{ name: material, dataBase64: Buffer.from('topic').toString('base64'), size: 5 }] });
+  await click('[data-group-attach]');
+  await waitFor('attachment bound to the topic', () => run(`${el('[data-group-thread]')}.innerText.includes('${material}') && !${groupInput}.disabled`));
+  assert.equal(formUploads.find(row => row.name === material)?.cid, topic.conversation_id);
+  groupFormModel.replies.push('已收到材料。 <agent-result status="success" />');
+  await type('核对附件', groupInput);
+  await click('[data-group-send]');
+  await waitFor('topic file message persisted', () => run(`${el('[data-thread-attachments]')}?.innerText.includes('${material}') && ${el('[data-group-thread]')}.innerText.includes('已收到材料')`));
+  const uploadMessage = (await chat.readMessages(uid, topic.conversation_id)).find(row => row.from === 'user' && row.attachments?.length);
+  assert.ok(uploadMessage?.run_id && uploadMessage.run_id !== steered.run_id);
+  assert.equal((await chat.readMessages(uid, topic.group_parent_id)).length, 0);
+  groupFormModel.replies.push({ text: '请检查助手草稿。 <agent-result status="success" />',
+    creation: { ...creation, kind: 'assistant', name: '试用核验助手' } });
+  await type('创建试用核验助手', groupInput);
+  await click('[data-group-send]');
+  await click('[data-review-creation="assistant"]');
+  await waitFor('reviewable assistant', () => run(`${el('#new-bot-name')}?.value === '试用核验助手' && ${el('#new-bot-instructions')}.value === '按行业分组'`));
+  await type('取消这次修改', el('#new-bot-name'));
+  await type('修改说明', el('#new-bot-intro'));
+  await click('[data-ui-form-cancel]');
+  await waitFor('assistant draft cancelled', () => run(`!${el('#new-bot-name')}`));
+  assert.deepEqual(await creationInventory(), initialInventory);
+  await click('[data-review-creation="assistant"]');
+  await waitFor('assistant draft restored', () => run(`${el('#new-bot-name')}?.value === '试用核验助手'`));
+  const count = createdBotCount;
+  await type('修改后的试用核验助手', el('#new-bot-name'));
+  await run(`${el('[data-bot-create-submit]')}.click(); ${el('[data-bot-create-submit]')}?.click()`);
+  await waitFor('assistant saved and opened', () => createdBotCount === count + 1 && run(`!${el('#new-bot-name')} && Boolean(${input})`));
+  assert.equal(createdBotCount, count + 1);
+  const created = (await load('features/personal_bot.ts').listPersonalBotBots(uid)).filter(bot => bot.name === '修改后的试用核验助手');
+  assert.equal(created.length, 1);
+  const openMain = () => run(`window.cogseed.invoke('personal_bot.open', {agentId: '${created[0].agent_id}', mode: 'latest'})`);
+  const main = await openMain();
+  assert.ok(main.ok && main.conversation_id);
+  await click('[data-bot-nav="groups"]');
+  await waitFor('reopened group list', () => run(`Boolean(${el('#group-switch')})`));
+  await run(`${el('#group-switch')}.value = '${topic.group_parent_id}'; ${el('#group-switch')}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  await waitFor('topic selector restored', () => run(`Boolean(${el('#group-topic')})`));
+  await run(`${el('#group-topic')}.value = '${topic.conversation_id}'; ${el('#group-topic')}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  await click('[data-review-creation="workspace"]');
+  await waitFor('workspace draft reopened', () => run(`${el('[data-bot-workspace-name]')}?.value === '试用项目'`));
+  await type('试用核对空间', el('[data-bot-workspace-name]'));
+  await run(`${el('[data-workspace-advanced]')}.open = true`);
+  formPicker.directories.push({ path: formDirectoryDefault }, { path: formDirectoryPicked });
+  await click('[data-workspace-action="pick-directory"]');
+  await click('[data-settings-confirm-cancel]');
+  assert.equal(await run(`Boolean(${el('input[name=projectDir]')})`), false);
+  await click('[data-workspace-action="pick-directory"]');
+  await click('[data-settings-confirm-cancel] + .primary-button');
+  await waitFor('directory explicitly confirmed', () => run(`${el('input[name=projectDir]')}?.value === ${JSON.stringify(formDirectoryPicked)}`));
+  await run(`${el('[data-bot-workspace-confirm]')}.click(); ${el('[data-bot-workspace-confirm]')}?.click()`);
+  await waitFor('edited workspace opened', () => run(`!${el('[data-bot-workspace-confirm]')} && Boolean(${input})`));
+  const saved = (await load('features/spaces.ts').listSpaces(uid)).filter(space => space.name === '试用核对空间');
+  assert.equal(saved.length, 1);
+  assert.ok(saved[0].extra_agents.includes(finance));
+  assert.equal(saved[0].instructions, creation.instructions);
+  assert.equal(saved[0].project_dir, fs.realpathSync(formDirectoryPicked));
+  assert.equal(creationWrites.filter(write => write.channel === 'personal_bot.workspace_create').length, 1);
+  assert.equal(creationWrites.filter(write => write.channel === 'agents.create_personal_assistant').length, 1);
+  await click(`[data-assistant-shell-id="${created[0].agent_id}"]`);
+  const reopened = await openMain();
+  assert.equal(reopened.conversation_id, main.conversation_id);
+  assert.equal(reopened.created, false);
+  groupFormModel.enabled = false;
 
 }

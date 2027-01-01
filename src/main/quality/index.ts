@@ -308,7 +308,8 @@ function _scanSkillShape(
       const parsed = JSON.parse(fs.readFileSync(path.join(skillDir, schemaRel), 'utf8'));
       out.push(...validateSkillRuntimeGuards(parsed, schemaRel));
     } catch {
-      // unreadable / non-JSON schemas.json → skip guard check silently
+      out.push({ level: 'MEDIUM', rule: 'shape_runtime_contracts_invalid', field: schemaRel,
+        snippet: '', suggested_fix: 'Provide a readable schemas.json containing valid JSON.' });
     }
   }
 

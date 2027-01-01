@@ -15,7 +15,7 @@ vi.mock('../../../../src/main/features/execution-records', () => ({
   list: mocks.executionList,
   read: mocks.executionRead,
 }));
-vi.mock('../../../../src/main/features/recall/source-service', () => ({
+vi.mock('../../../../src/main/features/cognition/source-service', () => ({
   cognitionSourceRefKeys: (refs: Array<{ kind: string; id: string }>) => refs.map((ref) => `${ref.kind}:${ref.id}`),
 }));
 

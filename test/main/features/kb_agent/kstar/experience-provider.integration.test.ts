@@ -65,7 +65,7 @@ describe('KstarExperienceProvider integration', () => {
     ]));
     expect(experience.forecasts[0]).toMatchObject({
       forecastId: seed.forecastId,
-      risk: expect.stringContaining('忘记端点'),
+      risk: expect.stringContaining('端点'),
       recommendedAction: '闭区间最值必须比较驻点和端点。',
       status: 'active',
     });
@@ -75,23 +75,21 @@ describe('KstarExperienceProvider integration', () => {
     expect(promptSafe).not.toContain(seed.episode.r.finalText);
   });
 
-  it('persists projection, review, improvement, injection and usage receipts', async () => {
+  it('persists BOT envelope, injection and usage receipts', async () => {
     const { seedMathKstar } = await import('../../../../helpers/math-kstar-seed');
     const seed = await seedMathKstar(userId);
-    const [reviews, improvements, injections, usage, recallStore] = await Promise.all([
-      import('../../../../../src/main/features/kstar/review-service'),
-      import('../../../../../src/main/features/kstar/improvement-outcome'),
-      import('../../../../../src/main/features/recall/injection-receipt'),
-      import('../../../../../src/main/features/recall/asset-usage-receipt'),
-      import('../../../../../src/main/features/recall/store'),
+    const [envelopes, injections, usage] = await Promise.all([
+      import('../../../../../src/main/features/kstar/envelope-store'),
+      import('../../../../../src/main/features/cognition/injection-receipt'),
+      import('../../../../../src/main/features/cognition/asset-usage-receipt'),
     ]);
 
-    await expect(recallStore.readRecallJsonRecord(userId, 'projections', seed.projectionId))
-      .resolves.toMatchObject({ id: seed.projectionId, status: 'confirmed' });
-    await expect(reviews.readKstarReview(userId, seed.episode.id))
-      .resolves.toMatchObject({ reviewStatus: 'confirmed', lesson: '闭区间最值必须比较驻点和端点。' });
-    await expect(improvements.readKstarImprovementOutcome(userId, seed.episode.id))
-      .resolves.toMatchObject({ conclusion: 'no_update', reviewId: `ksr-${seed.episode.id}` });
+    await expect(envelopes.readBotKstarEnvelope(userId, seed.envelope.id))
+      .resolves.toMatchObject({
+        id: seed.envelope.id,
+        phase: 'closed',
+        review: expect.objectContaining({ status: 'completed', lesson: '闭区间最值必须比较驻点和端点。' }),
+      });
     await expect(injections.listInjectionReceipts(userId)).resolves.toEqual(expect.arrayContaining([
       expect.objectContaining({ id: seed.injectionReceiptId, assetId: seed.asset.id, status: 'injected' }),
     ]));

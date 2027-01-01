@@ -1,38 +1,28 @@
-/** Explicit conversational creation for SKILL targets via candidate confirmation
- *  and the skill formation writer. Legacy 6-table ontology/cognition/joint targets
- *  are retired; ONTOLOGY.md creation goes through `editOntologyMdInLoop`. */
+/** Explicit conversational creation for SKILL targets directly through the
+ *  versioned skill-tree mutation service (zero legacy recall/candidate-service
+ *  dependency). Legacy 6-table ontology/cognition/joint targets are retired;
+ *  ONTOLOGY.md creation goes through `editOntologyMdInLoop`. */
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { cognitionMessageSourceRef } from '../recall/source-locator';
 import { t } from '../../i18n';
+import { safeId } from '../../storage';
+import { assertNotForbiddenToPersist } from '../../util/cognition-sensitivity';
 import { withCognitionCommitLifetime } from '../cognition_kernel/store';
 import { withCognitionTransition } from '../cognition_bridge';
-import { getConversation } from '../chats';
-import { normalizeAbilityAssetScopePolicy, resolveScopeForAsset, type RecallAbilityAssetScopePolicy } from '../recall/scope-policy';
-import { requireContentCategory, type CognitionContentCategory } from '../recall/content-category';
-import { normalizeCognitionSourceRefsForWrite } from '../recall/source-service';
-import { cognitionMessageSourceId } from '../recall/source-catalog';
-import {
-  candidateIdForCaptureKey,
-  readRecallCandidate,
-  type RecallCandidateRecord,
-  type SaveRecallCandidateInput,
-} from '../recall/candidate-service';
-import { readRecallJsonRecord } from '../recall/store';
-import { submitCognitionCandidate } from './candidate-submission';
-import { readReviewDecision, writeReviewDecision } from './review-decision';
-import { OntologyError } from './ontology-primitives';
+import { getConversation, withConversationSourceConsistency } from '../chats';
+import { cognitionMessageSourceId } from './source-catalog';
+import { getCustomSkillForUser, setSkillCognitionMetaForUser, skillMdContent } from '../skills';
+import { applySkillTreeVersion, prepareSkillTreeVersion, recoverSkillVersionMutations } from '../skills/version-mutation-service';
+import { listSkillVersions } from '../skills/version-store';
+import { requireContentCategory, type CognitionContentCategory } from './content-category';
 import type { CognitionEditHost, CognitionEditResult } from './edit-service';
+import { evaluateCandidate, isCandidateBlocked } from './gate';
+import { humanInstructionDigest, readHumanInstructionSource } from './human-instruction-provenance';
 import { assertCognitionManagementActive } from './management-confirmation';
-import {
-  humanInstructionContractHash,
-  humanInstructionDigest,
-  humanInstructionProvenanceSchema,
-  readHumanInstructionSource,
-  verifyHumanInstructionCandidate,
-  withHumanInstructionCreation,
-  type HumanInstructionProvenance,
-} from './human-instruction-provenance';
-import { assertNotForbiddenToPersist } from '../../util/cognition-sensitivity';
+import { OntologyError } from './ontology-primitives';
+import { readReviewDecision, writeReviewDecision } from './review-decision';
+import { normalizeAbilityAssetScopePolicy, resolveScopeForAsset, type RecallAbilityAssetScopePolicy } from './scope-policy';
+import { upsertSkillReference } from './skill-home';
 
 export interface CognitionCreateInput {
   target: 'cognition' | 'ontology' | 'joint' | 'skill';
@@ -107,6 +97,14 @@ const fail = (code: string, key: string, details?: Record<string, unknown>): nev
 };
 const CREATE_INTENT_RE = /(?:创建|新建|新增|保存|记住|记下|记录|记一下|记一记|沉淀|收录|写入|存到|建一个|建立|添加|加上|留下来|存下来|写进|存入|create|save|remember|record|add|store|keep|criar|salvar|memorizar|作成|新規|記録|覚え)/i;
 
+function clip(value: unknown, max: number): string {
+  return String(value ?? '').replace(/\r\n/g, '\n').trim().slice(0, max);
+}
+
+function sha256(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
 function requireCreateIntent(host: CognitionEditHost, previewOnly: boolean): void {
   if (!host.cid || !host.turnId || !host.sourceMessageId || host.sourceMessageFromUser !== true || !host.taskText?.trim())
     fail('not_authorized', 'cognition.create.user_instruction_required');
@@ -144,7 +142,7 @@ function creationShapeIssues(input: CognitionCreateInput): Array<{ path: string;
   } else if (input.target === 'ontology') {
     requireField('explanation', 'target=ontology 需要完整 explanation');
     rejectField('cognition', 'target=ontology 不接受 cognition');
-    requireField('ontologyChanges', 'target=ontology 需要 ontologyChanges');
+    rejectField('ontologyChanges', 'target=ontology 需要 ontologyChanges');
   } else if (input.target === 'cognition') {
     requireField('cognition', 'target=cognition 需要完整 cognition');
     rejectField('explanation', 'target=cognition 不接受 explanation');
@@ -157,38 +155,90 @@ function creationShapeIssues(input: CognitionCreateInput): Array<{ path: string;
   return issues;
 }
 
-function preview(input: Pick<SaveRecallCandidateInput, 'summary' | 'proposalTarget' | 'judgment' | 'value'
-  | 'applicableWhen' | 'forbiddenWhen' | 'suggestedScope' | 'scopePolicy'>): string {
+interface DirectSkillSpec {
+  title: string;
+  statement: string;
+  value: string;
+  contentCategory: CognitionContentCategory;
+  suggestedScope: string;
+  scopePolicy?: RecallAbilityAssetScopePolicy;
+  spaceId?: string;
+  applicableWhen?: string[];
+  forbiddenWhen?: string[];
+}
+
+function preview(spec: DirectSkillSpec): string {
   return [
     t('cognition.create.preview_intro'),
-    `${t('cognition.edit.title')}\n${input.summary}`,
-    `${t('cognition.edit.body')}\n${input.judgment}`,
-    `${t('cognition.edit.applicable')}\n${list(input.applicableWhen)}`,
-    `${t('cognition.edit.forbidden')}\n${list(input.forbiddenWhen)}`,
-    `${t('cognition.create.value')}\n${input.value}`,
-    `${t('cognition.edit.scope')}\n${input.suggestedScope}${input.scopePolicy ? '\n' + JSON.stringify(input.scopePolicy, null, 2) : ''}`,
+    `${t('cognition.edit.title')}\n${spec.title}`,
+    `${t('cognition.edit.body')}\n${spec.statement}`,
+    `${t('cognition.edit.applicable')}\n${list(spec.applicableWhen)}`,
+    `${t('cognition.edit.forbidden')}\n${list(spec.forbiddenWhen)}`,
+    `${t('cognition.create.value')}\n${spec.value}`,
+    `${t('cognition.edit.scope')}\n${spec.suggestedScope}${spec.scopePolicy ? '\n' + JSON.stringify(spec.scopePolicy, null, 2) : ''}`,
     t('cognition.create.save_boundary'),
   ].join('\n\n');
 }
 
-async function finish(userId: string, candidate: RecallCandidateRecord, duplicate = false): Promise<CognitionCreateResult> {
-  if (candidate.proposalTarget === 'skill') {
-    const { writeSkillFromCandidate } = await import('./skill-formation');
-    const formed = await writeSkillFromCandidate(userId, candidate, { actor: 'user' });
-    return {
-      status: 'applied',
-      candidateId: candidate.id,
-      skillId: formed.skillId,
-      decisionId: formed.decision.decision_id,
-      receiptId: formed.revisionId,
-      version: formed.version,
-      activeVersion: formed.version,
-      ...(duplicate ? { duplicate } : {}),
-    };
+export function buildDirectSkillBody(spec: DirectSkillSpec): string {
+  const title = clip(spec.title || spec.statement, 120);
+  const statement = clip(spec.statement, 8_000);
+  const hasHeadings = /^##\s+/m.test(statement);
+  const applicable = (spec.applicableWhen ?? []).map((item) => clip(item, 300)).filter(Boolean);
+  const forbidden = (spec.forbiddenWhen ?? []).map((item) => clip(item, 300)).filter(Boolean);
+  const value = spec.value ? clip(spec.value, 2_000) : '';
+  const parts = [
+    `# ${title}`,
+    ...(applicable.length ? [`## 何时使用\n\n${applicable.map((item) => `- ${item}`).join('\n')}`] : []),
+    ...(forbidden.length ? [`## 不适用\n\n${forbidden.map((item) => `- ${item}`).join('\n')}`] : []),
+    hasHeadings ? statement : `## 执行要点\n\n${statement}`,
+    ...(value ? [`## 价值与目标\n\n${value}`] : []),
+  ].filter(Boolean);
+  return parts.join('\n\n').slice(0, 16_000);
+}
+
+interface DirectSkillCommit {
+  kind: 'direct_skill_creation';
+  schemaVersion: 1;
+  userId: string;
+  requestId: string;
+  cid: string;
+  sourceMessageId: string;
+  sourceHash: string;
+  skillId: string;
+  bodyHash: string;
+  spaceId?: string;
+}
+
+async function finishDirectSkill(
+  userId: string,
+  skillId: string,
+  decisionId: string,
+  version: string,
+  revisionId: string,
+  spaceId?: string,
+  duplicate = false,
+): Promise<CognitionCreateResult> {
+  if (!(await getCustomSkillForUser(userId, skillId))) {
+    throw new OntologyError('invalid_state', 'committed skill tree unavailable; recovery cannot rewrite it');
   }
-  throw new OntologyError('retired', '旧版 6 表本体/资产创建已退役，请改用 target="ontology" + ontologyMd 或 target="skill"。', {
-    issues: [{ path: 'target', message: '旧版 6 表写入目标已退役。' }],
+  if (!setSkillCognitionMetaForUser(userId, skillId, { cognitionOwned: true, cognitionSource: 'manual' })) {
+    throw new OntologyError('invalid_state', 'skill cognition marker write failed');
+  }
+  const reference = await upsertSkillReference(userId, {
+    skillId,
+    ...(spaceId ? { affiliationSpaceId: spaceId } : {}),
   });
+  if (reference === 'conflict') throw new OntologyError('baseline_changed', 'skill reference conflict');
+  return {
+    status: 'applied',
+    skillId,
+    decisionId,
+    receiptId: revisionId,
+    version,
+    activeVersion: version,
+    ...(duplicate ? { duplicate } : {}),
+  };
 }
 
 export async function createCognition(
@@ -227,6 +277,7 @@ export async function createCognition(
   const source = await readHumanInstructionSource(userId, host.cid!, host.sourceMessageId!);
   if (source.text.trim() !== host.taskText!.trim()) fail('not_authorized', 'cognition.create.user_instruction_required');
   requireRequestedCreationTarget(host, input);
+
   const sourceHash = humanInstructionDigest(source.text);
   const requestId = 'create-' + humanInstructionDigest({
     cid: host.cid,
@@ -234,15 +285,10 @@ export async function createCognition(
     sourceHash,
     input: { ...input, mode: undefined },
   }).slice(0, 32);
-  const captureKey = 'human-' + requestId;
-  const candidateId = candidateIdForCaptureKey(captureKey);
   const decisionId = 'rd_' + humanInstructionDigest(['creation', requestId]).slice(0, 24);
-  if (await readRecallJsonRecord(userId, 'candidates', candidateId)) {
-    const existing = await readRecallCandidate(userId, candidateId);
-    if (existing.humanInstructionProvenance?.requestId !== requestId) fail('baseline_changed', 'cognition.create.baseline_changed');
-    if (input.mode === 'propose') return { status: 'pending_confirmation', reason: preview(existing), preview: preview(existing) };
-    return withCognitionCommitLifetime(userId, host.signal, () => finish(userId, existing, true), host.onCommitStarted);
-  }
+  const skillId = `skill-${humanInstructionDigest(['skill', requestId]).slice(0, 16)}`;
+  if (!safeId(skillId)) fail('invalid_input', 'cognition.create.invalid_input');
+
   const conversation = await getConversation(userId, host.cid!);
   if (!conversation) fail('source_unavailable', 'cognition.create.source_unavailable');
   const body = input.cognition!;
@@ -255,84 +301,122 @@ export async function createCognition(
   }
   if (conversation!.project_id) policy.projectIds ??= [conversation!.project_id];
   const normalizedPolicy = normalizeAbilityAssetScopePolicy(policy);
-  const refs = normalizeCognitionSourceRefsForWrite([
-    { kind: 'conversation', subtype: 'session', id: host.cid!, scope: 'conversation', title: conversation!.title },
-    { ...cognitionMessageSourceRef(host.cid!, source), excerpt: source.text.slice(0, 240) },
-  ]);
-  const prepared: SaveRecallCandidateInput = {
-    proposalTarget: 'skill',
-    rawStatement: true,
-    judgment: body.statement,
+
+  const spec: DirectSkillSpec = {
+    title: body.title,
+    statement: body.statement,
     value: body.value,
-    summary: body.title,
-    suggestedType: body.contentCategory === 'template' ? 'template' : 'skill_method',
     contentCategory: requireContentCategory(body.contentCategory || 'unclassified'),
     suggestedScope: resolveScopeForAsset(body.scope),
-    suggestedAction: 'create',
-    risk: 'low',
-    captureKey,
-    sourceRefs: refs,
-    evidenceRefs: refs,
     ...(normalizedPolicy ? { scopePolicy: normalizedPolicy } : {}),
     ...(conversation!.space_id ? { spaceId: conversation!.space_id } : {}),
     ...(body.applicableWhen?.length ? { applicableWhen: body.applicableWhen } : {}),
     ...(body.forbiddenWhen?.length ? { forbiddenWhen: body.forbiddenWhen } : {}),
   };
-  assertNotForbiddenToPersist([JSON.stringify(prepared)]);
-  const detail = preview(prepared);
-  if (input.mode === 'propose') return { status: 'pending_confirmation', reason: detail, preview: detail };
-  const prior = await readReviewDecision(userId, `cognition_creation:${requestId}`, decisionId);
-  let proof: HumanInstructionProvenance;
-  let actual = prepared;
-  if (prior) {
-    const saved = JSON.parse(prior.modified_content || 'null') as { provenance: HumanInstructionProvenance; input: SaveRecallCandidateInput };
-    proof = humanInstructionProvenanceSchema.parse(saved?.provenance);
-    actual = saved.input;
-    if (proof.requestId !== requestId || proof.sourceHash !== sourceHash || !actual) fail('baseline_changed', 'cognition.create.baseline_changed');
-  } else {
-    proof = {
-      schemaVersion: 1,
-      pipeline: 'human_instruction',
-      ownerId: userId,
-      requestId,
-      candidateId,
-      cid: host.cid!,
-      sourceMessageId: host.sourceMessageId!,
-      sourceHash,
-      contractHash: humanInstructionContractHash(actual),
-      interactionId: `direct-${requestId}`,
-      decisionId,
-      confirmedAt: new Date().toISOString(),
-    };
-    actual = { ...actual, humanInstructionProvenance: proof };
+
+  assertNotForbiddenToPersist([JSON.stringify(spec)]);
+  const gate = evaluateCandidate({ title: spec.title, summary: spec.value, body: spec.statement });
+  if (isCandidateBlocked(gate)) {
+    throw new OntologyError('gate_blocked', `技能创建未通过安全闸：${gate.findings.map((f) => f.rule).join(', ') || 'blocked'}`);
   }
+
+  const detail = preview(spec);
+  if (input.mode === 'propose') return { status: 'pending_confirmation', reason: detail, preview: detail };
+
+  const content = skillMdContent(skillId, clip(spec.title || spec.statement, 500), buildDirectSkillBody(spec));
+  const bodyHash = sha256(content);
+  const commitRecord: DirectSkillCommit = {
+    kind: 'direct_skill_creation',
+    schemaVersion: 1,
+    userId,
+    requestId,
+    cid: host.cid!,
+    sourceMessageId: host.sourceMessageId!,
+    sourceHash,
+    skillId,
+    bodyHash,
+    ...(spec.spaceId ? { spaceId: spec.spaceId } : {}),
+  };
+
+  // Idempotent replay / crash recovery: if the immutable version already exists
+  // for this exact requestId + decisionId, finish metadata without overwriting user edits.
+  await recoverSkillVersionMutations(userId, skillId);
+  const existingVersions = await listSkillVersions(userId, skillId);
+  const matchedVersion = existingVersions.find(
+    (record) => record.source.proposalId === requestId && record.source.runId === decisionId,
+  );
+  if (matchedVersion) {
+    return withCognitionCommitLifetime(
+      userId,
+      host.signal,
+      () => finishDirectSkill(userId, skillId, decisionId, matchedVersion.version, matchedVersion.revisionId, spec.spaceId, true),
+      host.onCommitStarted,
+    );
+  }
+
+  const prior = await readReviewDecision(userId, `cognition_creation:${requestId}`, decisionId);
+  if (prior) {
+    try {
+      const saved = JSON.parse(prior.modified_content || 'null') as Partial<DirectSkillCommit> | null;
+      if (saved?.requestId !== requestId || saved?.sourceHash !== sourceHash || saved?.skillId !== skillId) {
+        fail('baseline_changed', 'cognition.create.baseline_changed');
+      }
+    } catch {
+      fail('baseline_changed', 'cognition.create.baseline_changed');
+    }
+  }
+
   assertCognitionManagementActive(host);
   return withCognitionCommitLifetime(userId, host.signal, async () => {
-    const candidate = await withCognitionTransition(userId, async () => {
-      assertCognitionManagementActive(host);
-      const currentSource = await readHumanInstructionSource(userId, proof.cid, proof.sourceMessageId);
-      if (humanInstructionDigest(currentSource.text) !== proof.sourceHash) fail('baseline_changed', 'cognition.create.source_changed');
-      assertCognitionManagementActive(host);
-      if (!prior) {
-        await writeReviewDecision(userId, {
-          targetRef: `cognition_creation:${requestId}`,
-          decisionId,
-          decisionType: 'accept',
-          decision: 'direct_task_write',
-          actor: 'user',
-          antecedentRef: proof.sourceMessageId,
-          sourceSignalRef: cognitionMessageSourceId(proof.cid, proof.sourceMessageId),
-          scope: actual.suggestedScope,
-          modifiedContent: JSON.stringify({ provenance: proof, input: actual }),
-          idempotencyKey: requestId,
-        });
-      }
-      return withHumanInstructionCreation(userId, proof, async () => {
-        await verifyHumanInstructionCandidate(userId, actual, { newWrite: true });
-        assertCognitionManagementActive(host);
-        return submitCognitionCandidate(userId, actual, { humanConfirmed: true });
-      });
+    const prepared = await prepareSkillTreeVersion({
+      userId,
+      skillId,
+      files: [{ path: 'SKILL.md', content }],
     });
-    return finish(userId, candidate);
+    try {
+      return await withCognitionTransition(userId, () =>
+        withConversationSourceConsistency(userId, [host.cid!], async () => {
+          assertCognitionManagementActive(host);
+          const currentSource = await readHumanInstructionSource(userId, host.cid!, host.sourceMessageId!);
+          if (humanInstructionDigest(currentSource.text) !== sourceHash) {
+            fail('baseline_changed', 'cognition.create.source_changed');
+          }
+          await recoverSkillVersionMutations(userId, skillId);
+          const replay = (await listSkillVersions(userId, skillId)).find(
+            (record) => record.source.proposalId === requestId && record.source.runId === decisionId,
+          );
+          if (replay) {
+            return finishDirectSkill(userId, skillId, decisionId, replay.version, replay.revisionId, spec.spaceId, true);
+          }
+          if (!prior) {
+            await writeReviewDecision(userId, {
+              targetRef: `cognition_creation:${requestId}`,
+              decisionId,
+              decisionType: 'accept',
+              decision: 'direct_task_write',
+              actor: 'user',
+              antecedentRef: host.sourceMessageId!,
+              sourceSignalRef: cognitionMessageSourceId(host.cid!, host.sourceMessageId!),
+              scope: spec.suggestedScope,
+              modifiedContent: JSON.stringify(commitRecord),
+              idempotencyKey: requestId,
+            });
+          }
+          const applied = await applySkillTreeVersion({
+            userId,
+            skillId,
+            files: [{ path: 'SKILL.md', content }],
+            operation: 'manual_edit',
+            source: { kind: 'manual_edit', proposalId: requestId, runId: decisionId, draftHash: bodyHash },
+            requireAbsent: true,
+            preserveCommittedVersion: true,
+            prepared,
+          });
+          return finishDirectSkill(userId, skillId, decisionId, applied.record.version, applied.record.revisionId, spec.spaceId, false);
+        }),
+      );
+    } finally {
+      await prepared.dispose();
+    }
   }, host.onCommitStarted);
 }

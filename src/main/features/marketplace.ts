@@ -39,6 +39,7 @@
  * `marketplace_dev.ts` — excluded from packaged builds via `package.json::build.files`.
  */
 
+import type { AgentReplace } from './marketplace_agent_replace';
 import AdmZip from 'adm-zip';
 import { app } from 'electron';
 import * as fs from 'node:fs';
@@ -1503,120 +1504,137 @@ async function _installMarketplaceAgentLocked(
     // the user without the agent they could use a moment ago. Receipts follow the same rule.
     const replace = await beginAgentReplace(target, agentId);
     const receiptSnapshot = replace.hadPrevious ? snapshotAgentReceipts(uid, agentId) : [];
-    try {
-      await fsp.mkdir(target, { recursive: true });
-      const agentJsonFile = path.join(target, 'agent.json');
-      await fsp.writeFile(agentJsonFile, JSON.stringify(detail.agent_json, null, 2), 'utf8');
-      if (privateSkillsZip) {
-        const privateSkillsDir = userMarketplaceAgentSkillsDir(uid, agentId);
-        await fsp.mkdir(privateSkillsDir, { recursive: true });
-        extractBundleSafely(privateSkillsZip, privateSkillsDir);
-        // 贡献的包里 ownerAgent 是贡献者本机 id；改写成本次安装的 Agent id，私有 Skill 才只对它可见
-        await stampPrivateSkillOwners(privateSkillsDir, agentId);
-      }
-      // 4b. Deep security scan for the agent's private skill bundle. Private
-      //     skills bypass the standalone skill install path (and its deep scan),
-      //     so they are scanned here, before the success marker (`_install.json`)
-      //     is written. Same contract as the skill path: `blocked` / `unknown`
-      //     roll the whole agent install back, and the refusal is reported as the
-      //     worst verdict seen. `restricted` / `pass` admit.
-      //
-      //     Receipts for private skills are deliberately NOT written here: their
-      //     trust keys need `(agentId, skillId)` disambiguation (a private skill
-      //     id can shadow a standalone install), which lands with the private
-      //     load-gate work — writing standard-keyed receipts now would verify the
-      //     wrong bytes later.
-      if (privateSkillsZip) {
-        const privateSkillsDir = userMarketplaceAgentSkillsDir(uid, agentId);
-        const sourceTier: SkillSource = String(detail.create_uid || '') === '0'
-          ? 'official'
-          : 'community';
-        const entries = await fsp.readdir(privateSkillsDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const skillDir = path.join(privateSkillsDir, entry.name);
-          const scan = await scanSkillDir(skillDir, sourceTier);
-          if (scanVerdictBlocksInstall(scan.outcome)) {
-            // Roll back before throwing: a rejected agent leaves nothing on disk,
-            // the same rule as the skill path ("formal assets unchanged").
-            await fsp.rm(target, { recursive: true, force: true });
-            await fsp.rm(privateSkillsDir, { recursive: true, force: true });
-            throw _securityInstallError(agentId, agentName || agentId, scan, 'agent');
-          }
-          // W3: receipt keyed by (agentId, skillId) so the private load gate
-          // verifies THIS tree, never a same-named standalone install.
-          const privateTreeHash = marketplaceContentTreeHash(skillDir);
-          if (privateTreeHash) {
-            const privateReport = validateSkillDir(skillDir, { enforceSkillRunner: false });
-            const top = topViolationOf(privateReport.violations);
-            writeInstallReceipt(
-              uid, entry.name, privateTreeHash, scan,
-              {
-                violationCount: privateReport.violations.length,
-                ...(top?.rule ? { topRule: top.rule } : {}),
-                ...(top?.level ? { topLevel: top.level } : {}),
-              },
-              agentId,
-              skillDir,
-            );
-          }
-          log.info('agent private skill scanned', {
-            agentId, skill: entry.name, outcome: scan.outcome, score: scan.score ?? null,
-          });
-        }
-      }
-      // `_install.json` stores everything the in-app UI needs without re-hitting the network:
-      // version/freshness timestamp for reconcile; create_uid for the author badge on the
-      // agent detail page; `content_sha` for the dev-mode local-edit guard in
-      // `marketplace_reconcile._agentNeedsPull` (see that function's header).
-      const installContentSha = sha256OfFile(agentJsonFile);
-      const installTreeHash = marketplaceContentTreeHash(target);
-      const installedAt = Date.now();
-      await fsp.writeFile(path.join(target, '_install.json'),
-        JSON.stringify({
-          version: detail.version,
-          published_at: detail.published_at,
-          ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
-          agent_json_url: detail.agent_json_url,
-          agent_skills_bundle_url: detail.agent_skills_bundle_url || '',
-          installed_at: installedAt,
-          create_uid: detail.create_uid || '',
-          ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
-          ...(typeof detail.is_open_source === 'boolean' ? { is_open_source: detail.is_open_source } : {}),
-          ...(detail.status ? { status: detail.status } : {}),
-          ...(detail.min_app_version ? { min_app_version: detail.min_app_version } : {}),
-          ...(installContentSha ? { content_sha: installContentSha } : {}),
-          ...(installTreeHash ? { content_tree_hash: installTreeHash } : {}),
-          ...(installedPackage ? { package_format: AGENT_PACKAGE_FORMAT, artifact_sha256: installedPackage.sha256 } : {}),
-        }, null, 2), 'utf8');
-      await touchCacheEntryForUser(uid, 'agent', agentId);
-
-      // 4. Record in the cloud-synced manifest so other devices reconcile this install.
-      await addAgentInstall(uid, {
-        id: agentId, version: detail.version, published_at: detail.published_at,
-        ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
-        agent_json_url: detail.agent_json_url, create_uid: detail.create_uid || '',
-        agent_skills_bundle_url: detail.agent_skills_bundle_url || '',
-        installed_at: installedAt,
-        ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
-        ...(detail.status ? { status: detail.status } : {}),
-        min_app_version: detail.min_app_version || '',
-        ...(installedPackage ? { package_format: AGENT_PACKAGE_FORMAT, artifact_sha256: installedPackage.sha256 } : {}),
-      });
-      invalidateCoreAgentSkills();
-      log.info('installed marketplace agent', { agentId, version: detail.version, target: logPathRef(target) });
-      await replace.commit();
-      clearAgentUpdateFailure(uid, agentId);
-    } catch (replaceErr) {
-      await replace.rollback().catch((rollbackErr) => log.warn('agent replace rollback failed', { agentId, error: String(rollbackErr) }));
-      if (replace.hadPrevious) restoreAgentReceipts(uid, agentId, receiptSnapshot);
-      invalidateCoreAgentSkills();
-      throw replaceErr;
-    }
+    await installAgentFiles(uid, {
+      target, detail, privateSkillsZip, agentId, agentName, installedPackage, replace, receiptSnapshot
+    });
 
     return { ok: true, id: agentId };
   } catch (err) {
     throw _wrapMarketplaceInstallError('agent', agentId, agentName, err);
+  }
+}
+
+async function installAgentFiles(uid: string, {
+  target, detail, privateSkillsZip, agentId, agentName, installedPackage, replace, receiptSnapshot
+}: {
+  target: string;
+  detail: AgentDetail;
+  privateSkillsZip: AdmZip;
+  agentId: string;
+  agentName: string;
+  installedPackage: { sha256: string; };
+  replace: AgentReplace;
+  receiptSnapshot: [string, Buffer<ArrayBufferLike>][];
+}) {
+  try {
+    await fsp.mkdir(target, { recursive: true });
+    const agentJsonFile = path.join(target, 'agent.json');
+    await fsp.writeFile(agentJsonFile, JSON.stringify(detail.agent_json, null, 2), 'utf8');
+    if (privateSkillsZip) {
+      const privateSkillsDir = userMarketplaceAgentSkillsDir(uid, agentId);
+      await fsp.mkdir(privateSkillsDir, { recursive: true });
+      extractBundleSafely(privateSkillsZip, privateSkillsDir);
+      // 贡献的包里 ownerAgent 是贡献者本机 id；改写成本次安装的 Agent id，私有 Skill 才只对它可见
+      await stampPrivateSkillOwners(privateSkillsDir, agentId);
+    }
+    // 4b. Deep security scan for the agent's private skill bundle. Private
+    //     skills bypass the standalone skill install path (and its deep scan),
+    //     so they are scanned here, before the success marker (`_install.json`)
+    //     is written. Same contract as the skill path: `blocked` / `unknown`
+    //     roll the whole agent install back, and the refusal is reported as the
+    //     worst verdict seen. `restricted` / `pass` admit.
+    //
+    //     Receipts for private skills are deliberately NOT written here: their
+    //     trust keys need `(agentId, skillId)` disambiguation (a private skill
+    //     id can shadow a standalone install), which lands with the private
+    //     load-gate work — writing standard-keyed receipts now would verify the
+    //     wrong bytes later.
+    if (privateSkillsZip) {
+      const privateSkillsDir = userMarketplaceAgentSkillsDir(uid, agentId);
+      const sourceTier: SkillSource = String(detail.create_uid || '') === '0'
+        ? 'official'
+        : 'community';
+      const entries = await fsp.readdir(privateSkillsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const skillDir = path.join(privateSkillsDir, entry.name);
+        const scan = await scanSkillDir(skillDir, sourceTier);
+        if (scanVerdictBlocksInstall(scan.outcome)) {
+          // Roll back before throwing: a rejected agent leaves nothing on disk,
+          // the same rule as the skill path ("formal assets unchanged").
+          await fsp.rm(target, { recursive: true, force: true });
+          await fsp.rm(privateSkillsDir, { recursive: true, force: true });
+          throw _securityInstallError(agentId, agentName || agentId, scan, 'agent');
+        }
+        // W3: receipt keyed by (agentId, skillId) so the private load gate
+        // verifies THIS tree, never a same-named standalone install.
+        const privateTreeHash = marketplaceContentTreeHash(skillDir);
+        if (privateTreeHash) {
+          const privateReport = validateSkillDir(skillDir, { enforceSkillRunner: false });
+          const top = topViolationOf(privateReport.violations);
+          writeInstallReceipt(
+            uid, entry.name, privateTreeHash, scan,
+            {
+              violationCount: privateReport.violations.length,
+              ...(top?.rule ? { topRule: top.rule } : {}),
+              ...(top?.level ? { topLevel: top.level } : {}),
+            },
+            agentId,
+            skillDir,
+          );
+        }
+        log.info('agent private skill scanned', {
+          agentId, skill: entry.name, outcome: scan.outcome, score: scan.score ?? null,
+        });
+      }
+    }
+    // `_install.json` stores everything the in-app UI needs without re-hitting the network:
+    // version/freshness timestamp for reconcile; create_uid for the author badge on the
+    // agent detail page; `content_sha` for the dev-mode local-edit guard in
+    // `marketplace_reconcile._agentNeedsPull` (see that function's header).
+    const installContentSha = sha256OfFile(agentJsonFile);
+    const installTreeHash = marketplaceContentTreeHash(target);
+    const installedAt = Date.now();
+    await fsp.writeFile(path.join(target, '_install.json'),
+      JSON.stringify({
+        version: detail.version,
+        published_at: detail.published_at,
+        ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
+        agent_json_url: detail.agent_json_url,
+        agent_skills_bundle_url: detail.agent_skills_bundle_url || '',
+        installed_at: installedAt,
+        create_uid: detail.create_uid || '',
+        ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
+        ...(typeof detail.is_open_source === 'boolean' ? { is_open_source: detail.is_open_source } : {}),
+        ...(detail.status ? { status: detail.status } : {}),
+        ...(detail.min_app_version ? { min_app_version: detail.min_app_version } : {}),
+        ...(installContentSha ? { content_sha: installContentSha } : {}),
+        ...(installTreeHash ? { content_tree_hash: installTreeHash } : {}),
+        ...(installedPackage ? { package_format: AGENT_PACKAGE_FORMAT, artifact_sha256: installedPackage.sha256 } : {}),
+      }, null, 2), 'utf8');
+    await touchCacheEntryForUser(uid, 'agent', agentId);
+
+    // 4. Record in the cloud-synced manifest so other devices reconcile this install.
+    await addAgentInstall(uid, {
+      id: agentId, version: detail.version, published_at: detail.published_at,
+      ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
+      agent_json_url: detail.agent_json_url, create_uid: detail.create_uid || '',
+      agent_skills_bundle_url: detail.agent_skills_bundle_url || '',
+      installed_at: installedAt,
+      ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
+      ...(detail.status ? { status: detail.status } : {}),
+      min_app_version: detail.min_app_version || '',
+      ...(installedPackage ? { package_format: AGENT_PACKAGE_FORMAT, artifact_sha256: installedPackage.sha256 } : {}),
+    });
+    invalidateCoreAgentSkills();
+    log.info('installed marketplace agent', { agentId, version: detail.version, target: logPathRef(target) });
+    await replace.commit();
+    clearAgentUpdateFailure(uid, agentId);
+  } catch (replaceErr) {
+    await replace.rollback().catch((rollbackErr) => log.warn('agent replace rollback failed', { agentId, error: String(rollbackErr) }));
+    if (replace.hadPrevious) restoreAgentReceipts(uid, agentId, receiptSnapshot);
+    invalidateCoreAgentSkills();
+    throw replaceErr;
   }
 }
 
@@ -1728,154 +1746,9 @@ async function _installMarketplaceSkillLocked(
     const staging = path.join(skillsRoot, quarantineStagingName(randomBytes(6).toString('hex')));
     const installedAt = Date.now();
     await fsp.mkdir(staging, { recursive: true });
-    let admittedScan: SentryScanResult | undefined;
-    try {
-      await withMarketplaceCacheLock(uid, 'skill', skillId, async () => {
-        await _copyDirSkippingCacheMeta(cacheDir, staging);
-      });
-
-      // Quality gate on the staged tree (rule scope = SKILL.md + scripts/*).
-      // EXTREME violations → remove staging + persist the failed report +
-      // throw. MEDIUM passes through but the report is persisted so the UI
-      // advisory chip shows. The final location is never touched.
-      const skillReport = validateSkillDir(staging, {
-        // Installation restores published bytes verbatim. Runner compatibility
-        // is enforced while authoring/publishing, not retroactively on install.
-        enforceSkillRunner: false,
-      });
-      await persistQualityReport({
-        uid, kind: 'skill', id: skillId, report: skillReport,
-      });
-      if (!skillReport.ok) {
-        await fsp.rm(staging, { recursive: true, force: true });
-        _assertQualityGatePassed('skill', skillId, skillReport, opts.acceptSecurityRisk === true);
-      }
-
-      const skillContentSha = sha256OfFile(path.join(staging, 'SKILL.md'));
-      const skillTreeHash = marketplaceContentTreeHash(staging);
-
-      // Deep security scan (skill-sentry + our EXTREME red lines). Runs after the
-      // structural gate above because a skill that fails structurally is already
-      // rolled back; this one decides whether structurally-valid content is safe.
-      //
-      // Source tier drives the threshold: platform-published skills
-      // (`create_uid === '0'`) are only rejected on an outright DO_NOT_INSTALL,
-      // while community uploads are also held back at CAUTION. Unknown
-      // provenance falls to the stricter tier, never the looser one.
-      const sourceTier: SkillSource = String(detail.create_uid || '') === '0'
-        ? 'official'
-        : 'community';
-      const scan = await scanSkillDir(staging, sourceTier);
-      // An informed user may accept a refusal the gate is willing to have waived —
-      // currently only a scanner outage, never a red line. Checked through
-      // `scanVerdictAllowsOverride` rather than trusting the flag, so consent
-      // cannot be asserted for something that was never overridable.
-      const decision = resolveInstallDecision(scan, opts.acceptSecurityRisk === true);
-      const overridden = decision.overridden;
-      if (overridden) {
-        log.warn('install proceeding on user security override', {
-          skillId, outcome: scan.outcome,
-        });
-      }
-      if (!decision.allowed) {
-        // Remove staging before throwing so a rejected skill leaves nothing on
-        // disk — the spec requires "formal assets unchanged" after a
-        // high-risk block. The final location was never touched.
-        //
-        // `unknown` rolls back too (fail closed, spec §6.2: a new executable
-        // asset whose check could not run is not installed), but is flagged
-        // separately on the error so the UI can say "check unavailable" rather
-        // than "malicious" — conflating the two would train users to dismiss
-        // real blocks.
-        await fsp.rm(staging, { recursive: true, force: true });
-        throw _securityInstallError(skillId, skillName, scan);
-      }
-
-      admittedScan = scan;
-      // Promote: swap the verified tree into the final location. An existing
-      // install moves to a dot-prefixed trash first, so `rename` onto a
-      // non-empty directory cannot silently nest the new tree inside the old.
-      // The name carries the content id so boot-time recovery can put it back if the process
-      // dies before the second rename (发现 15).
-      const trash = path.join(skillsRoot, quarantineTrashName(skillId, randomBytes(6).toString('hex')));
-      if (fs.existsSync(target)) await fsp.rename(target, trash);
-      await fsp.rename(staging, target);
-      await fsp.rm(trash, { recursive: true, force: true });
-
-      // Bind this verdict to the exact bytes and ruleset that produced it, so a
-      // later edit or a ruleset upgrade makes the verdict provably stale instead
-      // of silently standing forever. Reuses the report above rather than
-      // rescanning: the receipt must record the verdict that actually gated the
-      // install, not a second opinion.
-      if (skillTreeHash) {
-        // Top finding computed by severity, not by position: the validator
-        // returns violations in scan order, so `violations[0]` is only
-        // incidentally the most severe one.
-        const top = topViolationOf(skillReport.violations);
-        // Shared with the custom-import path so the two cannot drift; it swallows
-        // its own failures, since a receipt is an audit aid and not part of the
-        // gate the install already passed.
-        writeInstallReceipt(
-          uid, skillId, skillTreeHash,
-          // The override rides on the scan so the receipt records what was waived,
-          // not merely that something was.
-          overridden
-            ? { ...scan, userOverride: { outcome: scan.outcome, at: Date.now() } }
-            : scan,
-          {
-            violationCount: skillReport.violations.length,
-            ...(top?.rule ? { topRule: top.rule } : {}),
-            ...(top?.level ? { topLevel: top.level } : {}),
-          },
-          undefined,
-          target,
-        );
-      }
-      await fsp.writeFile(path.join(target, '_install.json'),
-        JSON.stringify({
-          version: detail.version,
-          published_at: detail.published_at,
-          ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
-          // Hub 内容不再有对象存储地址；保留字段形状但恒为空，版本身份见 artifact_*。
-          bundle_url: '',
-          ...(detail.artifact?.sha256 ? { artifact_sha256: detail.artifact.sha256 } : {}),
-          ...(typeof detail.artifact?.size_bytes === 'number'
-            ? { artifact_size_bytes: detail.artifact.size_bytes } : {}),
-          installed_at: installedAt,
-          create_uid: detail.create_uid || '',
-          ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
-          ...(typeof detail.is_open_source === 'boolean' ? { is_open_source: detail.is_open_source } : {}),
-          ...(detail.status ? { status: detail.status } : {}),
-          ...(detail.min_app_version ? { min_app_version: detail.min_app_version } : {}),
-          ...(skillContentSha ? { content_sha: skillContentSha } : {}),
-          ...(skillTreeHash ? { content_tree_hash: skillTreeHash } : {}),
-        }, null, 2), 'utf8');
-      // T035：安装成功后写一份不可变版本副本。写在 success marker 之后，所以副本只在
-      // 内容确实落盘之后才出现；写副本失败不回滚安装——副本是钉固用的冗余，不是安装的前提。
-      if (detail.artifact?.sha256) {
-        try {
-          await writeVersionCopy(uid, {
-            contentId: skillId,
-            version: detail.version,
-            sha256: detail.artifact.sha256,
-            sizeBytes: detail.artifact.size_bytes,
-          }, target);
-        } catch (err) {
-          log.warn('immutable version copy not written; install itself is unaffected', {
-            skillId, version: detail.version, error: (err as Error).message,
-          });
-        }
-      }
-      await touchCacheEntryForUser(uid, 'skill', skillId);
-      invalidateCoreAgentSkills();
-    } catch (err) {
-      // Safety net: a refusal, an engine crash, or a killed process between
-      // materialize and promote must never leave the unverified tree on disk.
-      // Idempotent — the refusal paths above may already have removed it, and
-      // after promotion the staging path no longer exists.
-      await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
-      throw err;
-    }
+    const admittedScan = await installSkillFiles(uid, {
+      skillId, cacheDir, staging, opts, detail, skillName, skillsRoot, target, installedAt
+    });
 
     await addSkillInstall(uid, {
       id: skillId, version: detail.version, published_at: detail.published_at,
@@ -1898,6 +1771,170 @@ async function _installMarketplaceSkillLocked(
   } catch (err) {
     throw _wrapMarketplaceInstallError('skill', skillId, skillName, err);
   }
+}
+
+async function installSkillFiles(uid: string, {
+  skillId, cacheDir, staging, opts, detail, skillName, skillsRoot, target, installedAt
+}: {
+  skillId: string;
+  cacheDir: string;
+  staging: string;
+  opts: MarketplaceInstallOpts;
+  detail: SkillDetail;
+  skillName: string;
+  skillsRoot: string;
+  target: string;
+  installedAt: number;
+}) {
+  let admittedScan: SentryScanResult | undefined;
+  try {
+    await withMarketplaceCacheLock(uid, 'skill', skillId, async () => {
+      await _copyDirSkippingCacheMeta(cacheDir, staging);
+    });
+
+    // Quality gate on the staged tree (rule scope = SKILL.md + scripts/*).
+    // EXTREME violations → remove staging + persist the failed report +
+    // throw. MEDIUM passes through but the report is persisted so the UI
+    // advisory chip shows. The final location is never touched.
+    const skillReport = validateSkillDir(staging, {
+      // Installation restores published bytes verbatim. Runner compatibility
+      // is enforced while authoring/publishing, not retroactively on install.
+      enforceSkillRunner: false,
+    });
+    await persistQualityReport({
+      uid, kind: 'skill', id: skillId, report: skillReport,
+    });
+    if (!skillReport.ok) {
+      await fsp.rm(staging, { recursive: true, force: true });
+      _assertQualityGatePassed('skill', skillId, skillReport, opts.acceptSecurityRisk === true);
+    }
+
+    const skillContentSha = sha256OfFile(path.join(staging, 'SKILL.md'));
+    const skillTreeHash = marketplaceContentTreeHash(staging);
+
+    // Deep security scan (skill-sentry + our EXTREME red lines). Runs after the
+    // structural gate above because a skill that fails structurally is already
+    // rolled back; this one decides whether structurally-valid content is safe.
+    //
+    // Source tier drives the threshold: platform-published skills
+    // (`create_uid === '0'`) are only rejected on an outright DO_NOT_INSTALL,
+    // while community uploads are also held back at CAUTION. Unknown
+    // provenance falls to the stricter tier, never the looser one.
+    const sourceTier: SkillSource = String(detail.create_uid || '') === '0'
+      ? 'official'
+      : 'community';
+    const scan = await scanSkillDir(staging, sourceTier);
+    // An informed user may accept a refusal the gate is willing to have waived —
+    // currently only a scanner outage, never a red line. Checked through
+    // `scanVerdictAllowsOverride` rather than trusting the flag, so consent
+    // cannot be asserted for something that was never overridable.
+    const decision = resolveInstallDecision(scan, opts.acceptSecurityRisk === true);
+    const overridden = decision.overridden;
+    if (overridden) {
+      log.warn('install proceeding on user security override', {
+        skillId, outcome: scan.outcome,
+      });
+    }
+    if (!decision.allowed) {
+      // Remove staging before throwing so a rejected skill leaves nothing on
+      // disk — the spec requires "formal assets unchanged" after a
+      // high-risk block. The final location was never touched.
+      //
+      // `unknown` rolls back too (fail closed, spec §6.2: a new executable
+      // asset whose check could not run is not installed), but is flagged
+      // separately on the error so the UI can say "check unavailable" rather
+      // than "malicious" — conflating the two would train users to dismiss
+      // real blocks.
+      await fsp.rm(staging, { recursive: true, force: true });
+      throw _securityInstallError(skillId, skillName, scan);
+    }
+
+    admittedScan = scan;
+    // Promote: swap the verified tree into the final location. An existing
+    // install moves to a dot-prefixed trash first, so `rename` onto a
+    // non-empty directory cannot silently nest the new tree inside the old.
+    // The name carries the content id so boot-time recovery can put it back if the process
+    // dies before the second rename (发现 15).
+    const trash = path.join(skillsRoot, quarantineTrashName(skillId, randomBytes(6).toString('hex')));
+    if (fs.existsSync(target)) await fsp.rename(target, trash);
+    await fsp.rename(staging, target);
+    await fsp.rm(trash, { recursive: true, force: true });
+
+    // Bind this verdict to the exact bytes and ruleset that produced it, so a
+    // later edit or a ruleset upgrade makes the verdict provably stale instead
+    // of silently standing forever. Reuses the report above rather than
+    // rescanning: the receipt must record the verdict that actually gated the
+    // install, not a second opinion.
+    if (skillTreeHash) {
+      // Top finding computed by severity, not by position: the validator
+      // returns violations in scan order, so `violations[0]` is only
+      // incidentally the most severe one.
+      const top = topViolationOf(skillReport.violations);
+      // Shared with the custom-import path so the two cannot drift; it swallows
+      // its own failures, since a receipt is an audit aid and not part of the
+      // gate the install already passed.
+      writeInstallReceipt(
+        uid, skillId, skillTreeHash,
+        // The override rides on the scan so the receipt records what was waived,
+        // not merely that something was.
+        overridden
+          ? { ...scan, userOverride: { outcome: scan.outcome, at: Date.now() } }
+          : scan,
+        {
+          violationCount: skillReport.violations.length,
+          ...(top?.rule ? { topRule: top.rule } : {}),
+          ...(top?.level ? { topLevel: top.level } : {}),
+        },
+        undefined,
+        target,
+      );
+    }
+    await fsp.writeFile(path.join(target, '_install.json'),
+      JSON.stringify({
+        version: detail.version,
+        published_at: detail.published_at,
+        ...(typeof detail.updated_at === 'number' ? { updated_at: detail.updated_at } : {}),
+        // Hub 内容不再有对象存储地址；保留字段形状但恒为空，版本身份见 artifact_*。
+        bundle_url: '',
+        ...(detail.artifact?.sha256 ? { artifact_sha256: detail.artifact.sha256 } : {}),
+        ...(typeof detail.artifact?.size_bytes === 'number'
+          ? { artifact_size_bytes: detail.artifact.size_bytes } : {}),
+        installed_at: installedAt,
+        create_uid: detail.create_uid || '',
+        ...(typeof detail.default_install === 'boolean' ? { default_install: detail.default_install } : {}),
+        ...(typeof detail.is_open_source === 'boolean' ? { is_open_source: detail.is_open_source } : {}),
+        ...(detail.status ? { status: detail.status } : {}),
+        ...(detail.min_app_version ? { min_app_version: detail.min_app_version } : {}),
+        ...(skillContentSha ? { content_sha: skillContentSha } : {}),
+        ...(skillTreeHash ? { content_tree_hash: skillTreeHash } : {}),
+      }, null, 2), 'utf8');
+    // T035：安装成功后写一份不可变版本副本。写在 success marker 之后，所以副本只在
+    // 内容确实落盘之后才出现；写副本失败不回滚安装——副本是钉固用的冗余，不是安装的前提。
+    if (detail.artifact?.sha256) {
+      try {
+        await writeVersionCopy(uid, {
+          contentId: skillId,
+          version: detail.version,
+          sha256: detail.artifact.sha256,
+          sizeBytes: detail.artifact.size_bytes,
+        }, target);
+      } catch (err) {
+        log.warn('immutable version copy not written; install itself is unaffected', {
+          skillId, version: detail.version, error: (err as Error).message,
+        });
+      }
+    }
+    await touchCacheEntryForUser(uid, 'skill', skillId);
+    invalidateCoreAgentSkills();
+  } catch (err) {
+    // Safety net: a refusal, an engine crash, or a killed process between
+    // materialize and promote must never leave the unverified tree on disk.
+    // Idempotent — the refusal paths above may already have removed it, and
+    // after promotion the staging path no longer exists.
+    await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  return admittedScan;
 }
 
 /** Check if a skill is already present in any local source — either as a custom skill under

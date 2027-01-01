@@ -5,10 +5,12 @@ import {
 } from '../api/desktopSettings';
 import { brandAvatar } from './Avatar';
 import { BotLegalLinks } from './BotLogin';
+import { HubAccountManage } from './HubAccountManage';
 import {
   SettingsActionError, SettingsConfirm, SettingsLoadState, SettingsRow, SettingsSection,
   useSettingsAction, useSettingsLoad, type SettingsTranslate,
 } from './DesktopSettingsControls';
+import { Button, SharedField, Switch } from './SharedFormControls';
 import {
   autoUpdateAuthoritative, autoUpdateView, updateErrorText, updateNoticeFor,
 } from '../updateView';
@@ -43,22 +45,22 @@ export function BotSettingsGeneral({ t, language }: PanelProps & { language: Rea
   const access = t('settings.localexec.title', 'Tool execution access');
   const toggle = (key: string, checked: boolean, update: (value: boolean) => void,
     accessibleName = key) =>
-    <label className="desktop-settings-toggle">
-      <input type="checkbox" role="switch" aria-label={t(accessibleName)} checked={checked}
-        disabled={action.busy} onChange={event => update(event.target.checked)} />
-      {t(key)}
-    </label>;
+    <div className="desktop-settings-toggle">
+      <Switch label={t(accessibleName)} checked={checked} disabled={action.busy} onChange={update} />
+      <span>{t(key)}</span>
+    </div>;
   return <>
     <SettingsSection>
       {language}
       {value ? <>
         <SettingsRow title={thinking} description={t('settings.thinking.sub')}>
-          <select aria-label={thinking} value={value.level} disabled={action.busy} onChange={event => {
-            const next = thinkingLevel.safeParse(event.target.value);
-            if (next.success) save('level', next.data, generalSettings.level);
-          }}>
-            {thinkingLevel.options.map(level => <option key={level} value={level}>{t(`model_effort.${level}`)}</option>)}
-          </select>
+          <SharedField kind="select" id="bot-settings-thinking" ariaLabel={thinking} value={value.level}
+            disabled={action.busy}
+            options={thinkingLevel.options.map(level => ({ value: level, label: t(`model_effort.${level}`) }))}
+            onChange={next => {
+              const parsed = thinkingLevel.safeParse(next);
+              if (parsed.success) save('level', parsed.data, generalSettings.level);
+            }} />
         </SettingsRow>
         <SettingsRow title={t('settings.task_notifications.title')} description={t('settings.task_notifications.sub')}>
           {toggle('settings.task_notifications.toggle', value.notifications,
@@ -71,6 +73,9 @@ export function BotSettingsGeneral({ t, language }: PanelProps & { language: Rea
     </SettingsSection>
     <SettingsSection title={t('settings.a2a.title')} description={t('settings.a2a.sub')}>
       {communication.value ? <div className="desktop-settings-inline-list">
+        {communication.value.source === 'unavailable' && <p className="desktop-settings-status" role="status">
+          {t('settings.a2a.offline_hint', 'Hub 暂时不可达，当前显示的是本机缓存；修改授权需要先恢复登录与网络。')}
+        </p>}
         {toggle('settings.a2a.discoverable', communication.value.discoverable, next => saveCommunication('discoverable', next))}
         {toggle('settings.a2a.questions', communication.value.assistantQuestions, next => saveCommunication('assistantQuestions', next))}
       </div> : <SettingsLoadState t={t} failed={communication.failed} reload={communication.reload} />}
@@ -87,7 +92,7 @@ export function BotSettingsGeneral({ t, language }: PanelProps & { language: Rea
           </label>)}
         </div>
       </SettingsSection>}
-    {action.failed && <SettingsActionError t={t} />}
+    {action.failed && <SettingsActionError t={t} error={action.error} errorCode={action.errorCode} />}
   </>;
 }
 
@@ -123,18 +128,18 @@ export function BotSettingsData({ t, lang, onNavigate }: PanelProps & { lang: st
   return <>
     {onNavigate && <SettingsSection title={t('memory.section', 'Cognitive assets')}>
       <SettingsRow title={t('memory.entry_title')} description={t('memory.entry_desc')}>
-        <button type="button" className="text-button" onClick={() => onNavigate('recall')}>{t('memory.entry_title')}</button>
+        <Button size="sm" role="secondary" label={t('common.open', '打开')} onClick={() => onNavigate('recall')} />
       </SettingsRow>
     </SettingsSection>}
     <SettingsSection title={t('settings.section.local', 'Local data')}>
       {onNavigate && <SettingsRow title={t('settings.contexts.title')} description={t('settings.contexts.sub')}>
-        <button type="button" className="text-button" onClick={() => onNavigate('kb')}>{t('settings.contexts.open')}</button>
+        <Button size="sm" role="secondary" label={t('settings.contexts.open')} onClick={() => onNavigate('kb')} />
       </SettingsRow>}
       <SettingsRow title={t('settings.data_root.title')} description={t('settings.data_root.sub')}>
-        {root.value ? <button type="button" className="text-button desktop-settings-path" disabled={action.busy}
-          title={root.value.path} onClick={() => void action.run(async () => { await dataSettings.openRoot(); })}>
-          {root.value.path}
-        </button> : <SettingsLoadState t={t} failed={root.failed} reload={root.reload} />}
+        {root.value ? <Button size="sm" role="secondary" className="desktop-settings-path" label={root.value.path}
+          disabled={action.busy} title={root.value.path}
+          onClick={() => void action.run(async () => { await dataSettings.openRoot(); })} />
+          : <SettingsLoadState t={t} failed={root.failed} reload={root.reload} />}
       </SettingsRow>
     </SettingsSection>
     <SettingsSection title={t('settings.recycle.title')} description={t('settings.recycle.sub')}>
@@ -142,11 +147,12 @@ export function BotSettingsData({ t, lang, onNavigate }: PanelProps & { lang: st
         : recycle.value.length === 0 ? <p className="desktop-settings-status">{t('settings.recycle.empty')}</p>
         : recycle.value.map(batch => <SettingsRow key={batch.id}
           title={batch.display_title || batch.label || batch.paths_preview?.[0] || batch.items?.[0]?.path || t('settings.recycle.display_unknown')}
-          description={new Date(batch.created_at_ms).toLocaleString(lang)}>
-          <button type="button" className="text-button" disabled={action.busy}
-            onClick={() => setPrompt({ batch, action: 'restore' })}>{t('settings.recycle.restore')}</button>
-          <button type="button" className="text-button desktop-settings-danger" disabled={action.busy}
-            onClick={() => setPrompt({ batch, action: 'remove' })}>{t('settings.recycle.delete')}</button>
+          description={[batch.display_summary, new Date(batch.created_at_ms).toLocaleString(lang)]
+            .filter(Boolean).join(' · ')}>
+          <Button size="sm" role="secondary" label={t('settings.recycle.restore')} disabled={action.busy}
+            onClick={() => setPrompt({ batch, action: 'restore' })} />
+          <Button size="sm" role="danger" className="desktop-settings-danger" label={t('settings.recycle.delete')}
+            disabled={action.busy} onClick={() => setPrompt({ batch, action: 'remove' })} />
         </SettingsRow>)}
     </SettingsSection>
     {message && <p className="desktop-settings-status" role={message.alert ? 'alert' : 'status'}>{message.text}</p>}
@@ -195,16 +201,29 @@ export function BotSettingsAccount({ t }: PanelProps) {
       : <SettingsRow title={signedIn ? t('hub.account.signed_in_title') : t('hub.account.local_mode')}
         description={signedIn ? t('hub.account.signed_in_desc') : t(!enabled ? 'hub.account.release_gate_closed'
           : status.value.hub_reachable ? 'hub.account.signed_out_desc' : 'hub.account.hub_unreachable')}>
-        {signedIn ? <button type="button" className="text-button" disabled={action.busy}
-          onClick={() => setPrompt(true)}>{t('hub.account.sign_out')}</button>
-          : enabled && status.value.hub_reachable && <button type="button" className="primary-button"
-            disabled={action.busy} onClick={() => void action.run(async () => { await accountSettings.login(); })}>
-            {t(action.busy ? 'hub.account.signing_in' : 'hub.account.sign_in')}
-          </button>}
+        {signedIn ? <Button size="sm" role="secondary" label={t('hub.account.sign_out')} disabled={action.busy}
+          onClick={() => setPrompt(true)} />
+          : enabled && status.value.hub_reachable && <Button size="sm" role="primary" loading={action.busy}
+            label={t(action.busy ? 'hub.account.signing_in' : 'hub.account.sign_in')}
+            onClick={() => void action.run(async () => { await accountSettings.login(); })} />}
       </SettingsRow>}
-    {me?.community_profile?.display_name && <SettingsRow title={t('hub.account.nickname_label')}>{me.community_profile.display_name}</SettingsRow>}
-    {me?.login_id && <SettingsRow title={t('hub.account.login_id')}>{me.login_id}</SettingsRow>}
-    {me?.phone && <SettingsRow title={t('hub.account.phone_masked')}>{me.phone.masked}</SettingsRow>}
+    {me && (me.community_profile?.display_name || me.login_id || me.phone) && (
+      <dl className="desktop-settings-account-info">
+        {me.community_profile?.display_name && <div>
+          <dt>{t('hub.account.nickname_label')}</dt>
+          <dd>{me.community_profile.display_name}</dd>
+        </div>}
+        {me.login_id && <div>
+          <dt>{t('hub.account.login_id')}</dt>
+          <dd>{me.login_id}</dd>
+        </div>}
+        {me.phone && <div>
+          <dt>{t('hub.account.phone_masked')}</dt>
+          <dd>{me.phone.masked}</dd>
+        </div>}
+      </dl>
+    )}
+    <HubAccountManage t={t} signedIn={signedIn && enabled} />
     <BotLegalLinks t={t} />
     {detailsFailed && <SettingsLoadState t={t} failed={true} reload={reload} />}
     {action.failed && <p className="desktop-settings-status desktop-settings-error" role="alert">
@@ -229,9 +248,9 @@ export function BotSettingsUsage({ t, onNavigate, onConfigure }: PanelProps & { 
         : availability.value === false ? t('rendererNext.settingsModelUnconfigured', 'No local model is configured')
         : t('settings.model')}>
         {availability.value === undefined && <SettingsLoadState t={t} failed={availability.failed} reload={availability.reload} />}
-        <button type="button" className="text-button" onClick={onConfigure}>{t('settings.tab.configuration')}</button>
-        {onNavigate && <button type="button" className="text-button"
-          onClick={() => onNavigate('connections')}>{t('settings.usage.open_connections')}</button>}
+        <Button size="sm" role="secondary" label={t('settings.tab.configuration')} onClick={onConfigure} />
+        {onNavigate && <Button size="sm" role="secondary" label={t('settings.usage.open_connections')}
+          onClick={() => onNavigate('connections')} />}
       </SettingsRow>
     </SettingsSection>
   </>;
@@ -346,40 +365,38 @@ export function BotSettingsAbout({ t }: PanelProps) {
               description={offer ? t('settings.updates.available', undefined, { version: offer })
                 : checkedVersion ? t('settings.updates.up_to_date', undefined, { version: checkedVersion }) : undefined}>
               {!autoOwns && (current.value.install_ready
-                ? <button type="button" className="text-button" disabled={action.busy}
-                  onClick={() => void action.run(async () => { await updateSettings.open(); })}>{t('settings.updates.open_installer')}</button>
-                : offer && <button type="button" className="text-button" disabled={action.busy}
-                  onClick={() => void action.run(async () => { await updateSettings.download(); current.reload(); })}>{t('settings.updates.download')}</button>)}
-              <button type="button" className="text-button" disabled={action.busy || autoBusy} onClick={() => {
-                setCheckedVersion(undefined);
-                void action.run(async () => {
-                  const result = await updateSettings.check();
-                  if (!result.checked) throw new Error('Update check failed');
-                  if (!result.has_update) setCheckedVersion(result.current_version);
-                  current.reload();
-                });
-              }}>{t('settings.updates.check')}</button>
+                ? <Button size="sm" role="primary" label={t('settings.updates.open_installer')} disabled={action.busy}
+                  onClick={() => void action.run(async () => { await updateSettings.open(); })} />
+                : offer && <Button size="sm" role="primary" label={t('settings.updates.download')} disabled={action.busy}
+                  onClick={() => void action.run(async () => { await updateSettings.download(); current.reload(); })} />)}
+              <Button size="sm" role="secondary" label={t('settings.updates.check')}
+                disabled={action.busy || autoBusy} onClick={() => {
+                  setCheckedVersion(undefined);
+                  void action.run(async () => {
+                    const result = await updateSettings.check();
+                    if (!result.checked) throw new Error('Update check failed');
+                    if (!result.has_update) setCheckedVersion(result.current_version);
+                    current.reload();
+                  });
+                }} />
             </SettingsRow>
             {notice && <SettingsRow
               title={t('settings.updates.notice_title', UPDATE_FALLBACKS['settings.updates.notice_title'])}
               description={noticeText}
               tone={notice.blocking ? 'error' : undefined}
               attrs={{ 'data-update-notice': notice.action || notice.key }}>
-              {notice.action === 'auto_retry' && <button type="button" className="primary-button" data-update-retry
-                disabled={autoBusy} onClick={() => void retryAutoInstall()}>
-                {updateText('settings.updates.check')}
-              </button>}
+              {notice.action === 'auto_retry' && <Button size="sm" role="primary"
+                label={updateText('settings.updates.check')} attrs={{ 'data-update-retry': '' }}
+                loading={autoBusy} onClick={() => void retryAutoInstall()} />}
             </SettingsRow>}
             {autoView.kind === 'status' && !autoPending && <SettingsRow
               title={updateText('settings.updates.auto.title')}
               description={updateText(autoView.key, autoView.vars)}
               tone={autoView.tone === 'error' ? 'error' : undefined}
               attrs={{ 'data-update-auto': autoView.key }}>
-              {autoView.downloadedVersion && !notice?.hidesInstallAction && <button type="button"
-                className="primary-button" data-update-auto-install disabled={autoBusy}
-                onClick={() => void installAutoUpdate()}>
-                {updateText('settings.updates.auto.install')}
-              </button>}
+              {autoView.downloadedVersion && !notice?.hidesInstallAction && <Button size="sm" role="primary"
+                label={updateText('settings.updates.auto.install')} attrs={{ 'data-update-auto-install': '' }}
+                loading={autoBusy} onClick={() => void installAutoUpdate()} />}
             </SettingsRow>}
             {autoError && <p className="desktop-settings-status desktop-settings-error" role="alert" data-update-error>
               {updateText('settings.updates.error', { message: autoError })}

@@ -90,7 +90,6 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       // an empty body — looking only at the JSON-RPC envelope makes a
       // failed turn look successful. We sniff stderr for these and
       // promote them to the run-level error if no text streamed.
-      let stderrErrorHint: string | undefined;
       let promptContent: Array<{ type: string; text?: string }> | undefined;
 
       // Fallback file-change detection: ACP session/update never reports
@@ -262,23 +261,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       const initTimer = setTimeout(sendSessionNew, 250);
       if (typeof initTimer.unref === 'function') initTimer.unref();
 
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => {
-        tail.push(chunk);
-        for (const line of chunk.split(/\r?\n/)) {
-          if (line) opts.onEvent({ type: 'stderr-line', line });
-          // Sniff for upstream-provider failures hermes prints just
-          // before silently returning end_turn. The most useful line
-          // is the "Error: HTTP 400: ..." one with the API's message;
-          // we keep the FIRST hit so retries don't overwrite the root
-          // cause. Pattern is intentionally loose because hermes log
-          // formatting drifts version-to-version.
-          if (!stderrErrorHint) {
-            const m = /(HTTP\s+\d{3}[^\n]*|Non-retryable[^\n]*|Error code:\s+\d{3}[^\n]*)/.exec(line);
-            if (m) stderrErrorHint = m[1].trim();
-          }
-        }
-      });
+      const readErrorHint = observeAcpStderr(child, tail, opts);
 
       return new Promise<void>(resolve => {
         const finish = (status: 'completed' | 'failed' | 'cancelled' | 'timeout', extra: Record<string, unknown> = {}) => {
@@ -310,6 +293,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
             // does this on auth/model misconfig (HTTP 400). Surface
             // the captured error so the chat shows a real reason
             // instead of an empty bubble.
+            const stderrErrorHint = readErrorHint();
             if (!resultText && stderrErrorHint) {
               return finish('failed', {
                 error: `${def.logName.replace('local-agents:', '')} reported success but produced no text — upstream: ${stderrErrorHint}`,
@@ -325,6 +309,28 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
       });
     },
   };
+}
+
+function observeAcpStderr(child: ReturnType<typeof spawnCli>, tail: StderrTail, opts: BackendRunOptions) {
+  let stderrErrorHint: string | undefined;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => {
+    tail.push(chunk);
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line) opts.onEvent({ type: 'stderr-line', line });
+      // Sniff for upstream-provider failures hermes prints just
+      // before silently returning end_turn. The most useful line
+      // is the "Error: HTTP 400: ..." one with the API's message;
+      // we keep the FIRST hit so retries don't overwrite the root
+      // cause. Pattern is intentionally loose because hermes log
+      // formatting drifts version-to-version.
+      if (!stderrErrorHint) {
+        const m = /(HTTP\s+\d{3}[^\n]*|Non-retryable[^\n]*|Error code:\s+\d{3}[^\n]*)/.exec(line);
+        if (m) stderrErrorHint = m[1].trim();
+      }
+    }
+  });
+  return () => stderrErrorHint;
 }
 
 interface AcpHandlers {

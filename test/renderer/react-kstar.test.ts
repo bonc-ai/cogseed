@@ -10,7 +10,7 @@ const rendererEntry = resolve(__dirname, '../../src/renderer-next/dist/index.htm
 const refreshOnly = process.env.COGSEED_VERIFY_KSTAR_REFRESH_ONLY === '1';
 it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1')(
   refreshOnly ? 'refreshes the KSTAR review page with its own accessible label'
-    : 'completes the original KSTAR review with a fenced idempotent write', () => {
+    : 'opens the current BOT KSTAR review workbench and persists envelope confirmation', () => {
   expect(existsSync(rendererEntry), 'Build the production renderer before opening Electron').toBe(true);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;

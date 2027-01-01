@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('../../../src/main/features/recall/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
+vi.mock('../../../src/main/features/cognition/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
 vi.mock('../../../src/main/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
 
 const userId = 'ontology-usage-user';
@@ -31,7 +31,7 @@ describe('ontology usage receipt', () => {
   it('records a same-turn citation from the persisted answer without copying answer text', async () => {
     const [{ finalizeOntologyUsageCitations, listOntologyUsageReceipts }, store] = await Promise.all([
       import('../../../src/main/features/cognition/ontology-shared/usage-receipt'),
-      import('../../../src/main/features/recall/store'),
+      import('../../../src/main/features/cognition/store'),
     ]);
     const read = await seedReadReceipt('turn-ontology-applied');
     const citation = '[[ontology:project-module/owner-rule@3]]';

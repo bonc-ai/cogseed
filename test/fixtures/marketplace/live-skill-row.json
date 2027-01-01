@@ -1,0 +1,19 @@
+{
+  "id": "bce729a4c300",
+  "content_id": "bce729a4c300",
+  "content_type": "skill",
+  "name": "study-plan-risk-reviewer",
+  "description": "当用户提供学习目标、可用时间、截止日期和当前学习计划时，推导可量化负荷，识别负荷冲突、依赖关系与不可执行风险，并给出带取舍、编号与优先级的调整方案。",
+  "category": "education",
+  "version": "1.0.0",
+  "create_uid": "0",
+  "download_count": 0,
+  "published_at": 1766500000000,
+  "updated_at": 1766500000000,
+  "disabled": false,
+  "status": "approved",
+  "tags": ["学习", "计划"],
+  "examples": [],
+  "does": ["识别负荷冲突", "给出调整方案"],
+  "artifact": { "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "size_bytes": 1694, "format": "tar.gz" }
+}

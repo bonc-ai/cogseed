@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 const embeds = vi.hoisted(() => ({ texts: [] as string[], gates: new Map<string, Promise<void>>() }));
-vi.mock('../../../../src/main/features/recall/similarity', () => ({
+vi.mock('../../../../src/main/features/cognition/similarity', () => ({
   embedForDedup: async (_userId: string, text: string) => {
     embeds.texts.push(text);
     const gate = embeds.gates.get(text);
@@ -33,7 +33,7 @@ afterEach(() => {
 
 describe('catalog vector cache', () => {
   it('keeps canonical IDs across restart, same-title documents, owner boundaries and namespaced pruning', async () => {
-    const cache = await import('../../../../src/main/features/recall/catalog-vector-cache');
+    const cache = await import('../../../../src/main/features/cognition/catalog-vector-cache');
     const rows = [{ id: 'md-entity:alpha:周报:联系人', text: '共同内容' },
       { id: 'md-entity:beta:周报:联系人', text: '共同内容' },
       { id: 'md-rule:alpha:例外', text: '审批规则' },
@@ -66,7 +66,7 @@ describe('catalog vector cache', () => {
   });
 
   it('limits explicit large corpus work to one bounded batch per request', async () => {
-    const cache = await import('../../../../src/main/features/recall/catalog-vector-cache');
+    const cache = await import('../../../../src/main/features/cognition/catalog-vector-cache');
     const assets = Array.from({ length: 70 }, (_, i) => ({ id: `md-rule:project:item-${i}`, text: 'profile-' + i }));
     const query = () => cache.catalogVectors('owner', 'current', assets, { waitForMissing: true });
     expect((await query()).byId.size).toBe(0);
@@ -79,8 +79,8 @@ describe('catalog vector cache', () => {
   });
 
   it('six-node closure: invalidates a changed tail and keeps full task and boundary profiles in catalog lookup', async () => {
-    const { catalogAssetProfile, catalogMatches } = await import('../../../../src/main/features/recall/catalog-relevance');
-    const cache = await import('../../../../src/main/features/recall/catalog-vector-cache');
+    const { catalogAssetProfile, catalogMatches } = await import('../../../../src/main/features/cognition/catalog-relevance');
+    const cache = await import('../../../../src/main/features/cognition/catalog-vector-cache');
     const prefix = 'shared introduction '.repeat(160);
     const profile = catalogAssetProfile({ id: 'aa-long', title: 'Project guidance', statement: prefix + 'retain the last exception',
       applicableWhen: ['a', 'b', 'c', 'last applicable condition'], forbiddenWhen: ['x', 'y', 'last forbidden condition'] });
@@ -97,7 +97,7 @@ describe('catalog vector cache', () => {
     await cache.drainCatalogEmbeddingsForTest();
   });
   it('reuses unchanged asset vectors, invalidates changed profiles, and prunes deleted assets', async () => {
-    const cache = await import('../../../../src/main/features/recall/catalog-vector-cache');
+    const cache = await import('../../../../src/main/features/cognition/catalog-vector-cache');
     const first = await cache.catalogVectors('vectoruser', 'query', [{ id: 'aa-one', text: 'first private profile' }]);
     expect(first.byId.size).toBe(0);
     await cache.drainCatalogEmbeddingsForTest();
@@ -115,7 +115,7 @@ describe('catalog vector cache', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).entries['aa-one']).toBeUndefined();
   });
   it('returns cached hits without waiting for missing asset embeddings and persists them after the background drain', async () => {
-    const cache = await import('../../../../src/main/features/recall/catalog-vector-cache');
+    const cache = await import('../../../../src/main/features/cognition/catalog-vector-cache');
     let release!: () => void;
     embeds.gates.set('slow private profile', new Promise<void>((resolve) => { release = resolve; }));
     const outcome = await Promise.race([

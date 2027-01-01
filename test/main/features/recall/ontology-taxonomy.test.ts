@@ -33,7 +33,7 @@ afterEach(async () => {
 describe('Ontology T-Box taxonomy', () => {
   it('loads the group ledger with titles and field vocabulary', async () => {
     const groups = await import('../../../../src/main/features/personal_ontology_groups');
-    const taxonomy = await import('../../../../src/main/features/recall/ontology-taxonomy');
+    const taxonomy = await import('../../../../src/main/features/cognition/ontology-taxonomy');
 
     const group = await groups.createGroup('tbox-user', '工作方式');
     const groupId = group.group!.group_id;
@@ -50,14 +50,14 @@ describe('Ontology T-Box taxonomy', () => {
   });
 
   it('returns empty groups for a fresh user and tolerates a broken group file', async () => {
-    const taxonomy = await import('../../../../src/main/features/recall/ontology-taxonomy');
+    const taxonomy = await import('../../../../src/main/features/cognition/ontology-taxonomy');
     expect((await taxonomy.loadOntologyTaxonomy('tbox-user')).groups).toEqual([]);
     expect(taxonomy.ontologyGroupExists('tbox-user', 'nope')).toBe(false);
   });
 
   it('validates group existence synchronously against the ledger', async () => {
     const groups = await import('../../../../src/main/features/personal_ontology_groups');
-    const taxonomy = await import('../../../../src/main/features/recall/ontology-taxonomy');
+    const taxonomy = await import('../../../../src/main/features/cognition/ontology-taxonomy');
 
     const group = await groups.createGroup('tbox-user', '决策习惯');
     expect(taxonomy.ontologyGroupExists('tbox-user', group.group!.group_id)).toBe(true);

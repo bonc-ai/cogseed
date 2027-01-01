@@ -305,7 +305,7 @@ export async function extractCognitionsFromSession(input: ExtractionInput): Prom
 
   // Validate and normalize
   const candidates: ExtractionCandidate[] = [];
-  const { normalizeAssetScopeValue } = await import('./recall/scope-policy');
+  const { normalizeAssetScopeValue } = await import('./cognition/scope-policy');
   for (const item of extracted) {
     if (!item || typeof item.judgment !== 'string' || !item.judgment.trim()) continue;
     const type = ['personal', 'rule', 'template', 'skill_method'].includes(item.type) ? item.type : 'personal';

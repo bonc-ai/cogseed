@@ -16,7 +16,6 @@ import { capToolResult } from '../../../../../src/main/util/tool-result-cap';
 import { DEFAULT_RUNTIME_TOOL_POLICY } from '../../../../../src/main/features/cogseed_runtime/kernel/config';
 import type { RuntimeKernelRequest, RuntimeKernelEvent } from '../../../../../src/main/features/cogseed_runtime/kernel/types';
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/metrics-store', () => ({ appendRuntimeRoundMetric: async () => {}, appendRuntimeToolMetric: async () => {} }));
-vi.mock('../../../../../src/main/features/kstar/step-comparison', () => ({ appendStepComparison: async () => {} }));
 let root: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'a3-restart-')); vi.spyOn(paths, 'cogseedRuntimeRoot').mockReturnValue(root); vi.spyOn(paths, 'cogseedRuntimeSessionFile').mockReturnValue(path.join(root, 'session.jsonl')); vi.spyOn(paths, 'cogseedRuntimeSessionToolResultsDir').mockReturnValue(path.join(root, 'results')); });
 afterEach(() => { vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }); });

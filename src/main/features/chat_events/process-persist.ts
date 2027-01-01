@@ -26,6 +26,14 @@ export type PersistedChatEntry =
 export interface ProcessCollector {
   /** 喂入上游 StreamEvent（与实时投影同一形状）。幂等安全：finish 后忽略。 */
   feed(event: unknown): void;
+  /** Drop provisional text after interruption, preserving tools and timing. */
+  discardIntermediateText(): void;
+  /** Stage the terminal event for the message write. Commit only after the
+   * write succeeds, so a failed write can still finish the turn as failed. */
+  stageFinish(status: ChatTurnTerminalStatus, error?: string): {
+    entries: readonly PersistedChatEntry[];
+    commit(): void;
+  };
   /** 终态定格（首调用生效）：产出 {type:'turn'} 条目（含 durationMs）。 */
   finish(status?: ChatTurnTerminalStatus, error?: string): void;
   /** 新格式条目（含 turn 终态条目）。持久化时与老格式条目拼接。 */
@@ -52,6 +60,29 @@ export function createProcessCollector(input: {
   }
   const entries: PersistedChatEntry[] = [];
   let finished = false;
+  function stageFinish(status: ChatTurnTerminalStatus, error?: string) {
+    if (finished) return { entries, commit() {} };
+    // Closing a copy cannot set completedSent on a failed write. No new
+    // events are accepted by the turn owner once it begins persistence.
+    const terminal: PersistedChatEntry[] = [];
+    try {
+      for (const turn of completeChatTurn({ ...state }, status, error)) {
+        const start = Date.parse(state.startedAt);
+        if (Number.isFinite(start)) {
+          (turn as { durationMs?: number }).durationMs = Math.max(0, Date.now() - start);
+        }
+        terminal.push({ type: 'turn', turn });
+      }
+    } catch { /* Losing timing must not prevent a message write. */ }
+    return {
+      entries: terminal.length ? entries.concat(terminal) : entries,
+      commit() {
+        if (finished) return;
+        finished = true;
+        entries.push(...terminal);
+      },
+    };
+  }
   return {
     feed(event: unknown) {
       if (finished || entries.length >= MAX_CHAT_ENTRIES) return;
@@ -62,28 +93,27 @@ export function createProcessCollector(input: {
           // inProgress reasoning 增量逐 delta 产出，落盘会刷爆条目上限
           // 并与截断冲刷的 completed 整段重复——重放只消费 completed。
           const shape = chatEvent as { kind?: string; status?: string };
-          if (shape.kind === 'reasoning' && shape.status === 'inProgress') continue;
+          // Text deltas may contain incomplete control blocks. Only completed
+          // intermediate segments belong here. The message owns the final text.
+          if ((shape.kind === 'reasoning' || shape.kind === 'text') && shape.status === 'inProgress') continue;
           entries.push({ type: 'chatItem', item: chatEvent });
         }
       } catch {
         // 投影失败不影响持久化老链路（与实时投影同一约定：未知形状跳过）。
       }
     },
-    finish(status: ChatTurnTerminalStatus = 'completed', error?: string) {
+    discardIntermediateText() {
       if (finished) return;
-      finished = true;
-      try {
-        for (const turnEvent of completeChatTurn(state, status, error)) {
-          // 持久化条目自洽：补权威 durationMs（实时链路不需要，历史徽章直读）。
-          const started = Date.parse(state.startedAt);
-          if (Number.isFinite(started)) {
-            (turnEvent as { durationMs?: number }).durationMs = Math.max(0, Date.now() - started);
-          }
-          entries.push({ type: 'turn', turn: turnEvent });
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.type === 'chatItem' && entry.item.type === 'chat.item' && entry.item.kind === 'text') {
+          entries.splice(i, 1);
         }
-      } catch {
-        // 同上：终态条目失败最多让历史缺总耗时，不拖垮消息落盘。
       }
+    },
+    stageFinish,
+    finish(status: ChatTurnTerminalStatus = 'completed', error?: string) {
+      if (!finished) stageFinish(status, error).commit();
     },
     get entries() {
       return entries;

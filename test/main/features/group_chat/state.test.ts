@@ -62,6 +62,20 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+it('keeps the latest manual workspace across a stale form replay and late initialization', async () => {
+  const { setCodingProjectDir, readState } = await import('../../../../src/main/features/group_chat/state');
+  const oldDir = path.join(tmpDir, 'previous');
+  const current = path.join(tmpDir, 'selected');
+  await setCodingProjectDir(TEST_UID, TEST_CID, current, { explicit: true });
+  await expect(setCodingProjectDir(TEST_UID, TEST_CID, oldDir, { explicit: true, replay: true }))
+    .rejects.toThrow('project_dir_changed');
+  await setCodingProjectDir(TEST_UID, TEST_CID, oldDir, { explicit: false });
+  await setCodingProjectDir(TEST_UID, TEST_CID, current, { explicit: true, replay: true });
+  expect(await readState(TEST_UID, TEST_CID)).toMatchObject({
+    coding_project_dir: current, coding_project_dir_explicit: true,
+  });
+});
+
 describe('group_chat state › sessionId builders', () => {
   // session_id format is `<kind>-<tail>` (CLAUDE.md §5 — uid no longer in session_id; user
   // scoping comes from the path root `<activeUid>/cloud/sessions/<sid>.jsonl`).
@@ -918,5 +932,26 @@ describe('group_chat state › atomic handoff finalization', () => {
     await expect(
       rollback(TEST_UID, TEST_CID, rollbackToken),
     ).rejects.toThrow('handoff state rollback invariant');
+  });
+});
+
+it('requires the exact user selection for delayed takeover and preserves a newer choice on rollback', async () => {
+  const state = await import('../../../../src/main/features/group_chat/state');
+  const choose = (messageId: string, targetId: string) => state.recordUserRecipientIntent(
+    TEST_UID, TEST_CID, { messageId, targetId }, async () => null, 'commander',
+  );
+  const approve = (expectedUserMessageId: string, recipient_id: string) =>
+    state.commitHandoffState(TEST_UID, TEST_CID, { expectedUserMessageId, recipient_id, requireSelectedRecipient: true });
+  await choose('old-request', 'writer');
+  await choose('new-request', 'coach');
+  await approve('old-request', 'writer');
+  await approve('new-request', 'writer');
+  expect((await state.readState(TEST_UID, TEST_CID)).active_recipient).toBeUndefined();
+  const accepted = await approve('new-request', 'coach');
+  expect(accepted.state.active_recipient).toBe('coach');
+  await state.recordUserRecipientIntent(TEST_UID, TEST_CID, { messageId: 'reselected', targetId: 'coach' }, async () => null, 'coach');
+  await state.rollbackHandoffState(TEST_UID, TEST_CID, accepted.rollbackToken!);
+  expect(await state.readState(TEST_UID, TEST_CID)).toMatchObject({
+    active_recipient: 'coach', latest_user_recipient_intent: { messageId: 'reselected' },
   });
 });

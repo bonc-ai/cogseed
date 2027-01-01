@@ -200,7 +200,7 @@ describe('ipc/connectors renderer DTO', () => {
       catalogWithAvailability: vi.fn((_uid, catalog) => catalog),
       isConnectorRuntimeEnabled: vi.fn(() => true),
     }));
-    vi.doMock('../../../src/main/features/recall/source-removal', () => ({ recordRemovedConnector }));
+    vi.doMock('../../../src/main/features/cognition/source-removal', () => ({ recordRemovedConnector }));
 
     const { invokeHandlers } = await import('../../../src/main/ipc/connectors');
     const out = await invokeHandlers['connectors.remove']({ id: instance.id }, { userId: 'u-ipc' });
@@ -229,7 +229,7 @@ describe('ipc/connectors renderer DTO', () => {
       catalogWithAvailability: vi.fn((_uid, catalog) => catalog),
       isConnectorRuntimeEnabled: vi.fn(() => true),
     }));
-    vi.doMock('../../../src/main/features/recall/source-removal', () => ({ recordRemovedConnector }));
+    vi.doMock('../../../src/main/features/cognition/source-removal', () => ({ recordRemovedConnector }));
 
     const { invokeHandlers } = await import('../../../src/main/ipc/connectors');
     const out = await invokeHandlers['connectors.remove']({ id: instance.id }, { userId: 'u-ipc' });

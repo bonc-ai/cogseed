@@ -31,6 +31,7 @@
   --color-line-field: rgba(20, 40, 30, 0.12);
   --color-line-strong: rgba(20, 40, 30, 0.14);
   --color-line-control: rgba(20, 40, 30, 0.22);
+  --color-bot-reply: #e5e5e5;
   --color-surface: #FFFFFF;
   --color-surface-2: #EDF3EF;
   --color-surface-3: #DCE5DF;
@@ -293,7 +294,6 @@
   --z-base: 0;
   --z-raised: 5;
   --z-sticky: 20;
-  --z-sidebar-peek: 50;
   --z-popover: 1000;
   --z-tour: 9000;
   --z-overlay: 10000;
@@ -669,6 +669,7 @@
 /* Override the semantic tokens for the BOT entry, including the shared controls. */
 :root[data-color-theme="dark"] {
   color-scheme: dark;
+  --color-bot-reply: #303238;
   --color-bg: #151619;
   --color-sidebar-top: #191a1e;
   --color-sidebar-bottom: #1c1e22;
@@ -729,7 +730,7 @@
   --bot-sidebar-fill: linear-gradient(#edf0ee, #e8ecea);
   --bot-selection: #d3e9dd;
   --bot-user-bubble: #daede4;
-  --bot-reply-bubble: #fdfefd;
+  --bot-reply-bubble: var(--color-bot-reply);
   --bot-chat-bg:
     radial-gradient(700px 340px at 88% -6%, rgb(14 159 110 / 6.5%), transparent 70%),
     radial-gradient(540px 290px at 10% 6%, rgb(66 184 130 / 3.5%), transparent 72%),

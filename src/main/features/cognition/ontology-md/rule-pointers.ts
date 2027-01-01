@@ -6,11 +6,12 @@
  */
 import { createLogger } from '../../../logger';
 import { logErrorRef, maskId } from '../../../util/log-redact';
+import { isLightweightTurnText } from '../../kstar/task-route';
 import { isP3FeatureEnabled, type P3FeatureFlags } from '../p3-feature-flags';
 import { normalizeOntologySearchText, ontologySearchScore } from '../ontology-shared/search-text';
 import { rankOntologyMdItemsHybrid, type HybridRankCandidate } from './hybrid-ranker';
 import type { OntologyMdDocument } from './model';
-import { ontologyMdVisibleToTask } from './standing';
+import { evaluateBotRuleCondition, ontologyMdVisibleToTask } from './standing';
 import type { OntologyMdTaskScope } from './task-scope';
 import { listOntologiesMd, readOntologyMd } from './store';
 import { safeMdReadRefId } from './ref-id';
@@ -133,7 +134,9 @@ export function selectOntologyMdRulePointers(
     }
 
     for (const rule of rules) {
-      if (rule.unconditional) continue;
+      const botCheck = evaluateBotRuleCondition(rule.condition, scope.agentId);
+      if (!botCheck.visible) continue;
+      if (rule.unconditional || (botCheck.botScoped && !botCheck.effectiveCondition)) continue;
       if (scanned >= MAX_SCAN_RULES) {
         truncated = true;
         break;
@@ -144,7 +147,7 @@ export function selectOntologyMdRulePointers(
       eligibleCountByModule.set(doc.id, (eligibleCountByModule.get(doc.id) ?? 0) + 1);
 
       const title = cleanText(rule.title, 120);
-      const cond = cleanText(rule.condition, 160);
+      const cond = cleanText(botCheck.effectiveCondition || rule.condition, 160);
       const body = cleanText(rule.body, 2_000);
       if (normalizeOntologySearchText(`${title} ${cond} ${body}`).length < MIN_TEXT_CHARS) continue;
 
@@ -223,10 +226,14 @@ export function selectApplicableRulePointers(
   }
 }
 
+export const DEFAULT_BEFORE_TURN_SEMANTIC_TIMEOUT_MS = 300;
+
 export interface RulePointerSemanticOptions {
   p3Flags?: Partial<P3FeatureFlags> | null;
   embedTexts?: (texts: readonly string[]) => Promise<Array<number[] | null>>;
   useDefaultEmbedder?: boolean;
+  /** Strict timeout for beforeTurn semantic embedding so first-turn latency stays bounded. */
+  semanticTimeoutMs?: number;
   maxPointers?: number;
   maxSemanticPointers?: number;
 }
@@ -251,6 +258,10 @@ export async function selectApplicableRulePointersWithSemantic(
     const normalizedTurn = normalizeOntologySearchText(cleanedTurn);
     if (normalizedTurn.length < MIN_TEXT_CHARS) {
       return { pointers: [], semanticPointers: [], complete: true, scanned: 0, truncated: false };
+    }
+    if (isLightweightTurnText(cleanedTurn)) {
+      const lexical = selectApplicableRulePointers(userId, turnText, scope);
+      return { ...lexical, semanticPointers: [] };
     }
 
     const summaries = listOntologiesMd(userId, { includeArchived: false });
@@ -277,7 +288,9 @@ export async function selectApplicableRulePointersWithSemantic(
       }
 
       for (const rule of rules) {
-        if (rule.unconditional) continue;
+        const botCheck = evaluateBotRuleCondition(rule.condition, scope.agentId);
+        if (!botCheck.visible) continue;
+        if (rule.unconditional || (botCheck.botScoped && !botCheck.effectiveCondition)) continue;
         if (scanned >= MAX_SCAN_RULES) {
           truncated = true;
           break;
@@ -288,7 +301,7 @@ export async function selectApplicableRulePointersWithSemantic(
         eligibleCountByModule.set(doc.id, (eligibleCountByModule.get(doc.id) ?? 0) + 1);
 
         const title = cleanText(rule.title, 120);
-        const cond = cleanText(rule.condition, 160);
+        const cond = cleanText(botCheck.effectiveCondition || rule.condition, 160);
         const body = cleanText(rule.body, 2_000);
         if (normalizeOntologySearchText(`${title} ${cond} ${body}`).length < MIN_TEXT_CHARS) continue;
 
@@ -344,6 +357,7 @@ export async function selectApplicableRulePointersWithSemantic(
       maxItems: maxPointers + maxSemantic,
       embedTexts: options.embedTexts,
       useDefaultEmbedder: options.useDefaultEmbedder,
+      semanticTimeoutMs: options.semanticTimeoutMs ?? DEFAULT_BEFORE_TURN_SEMANTIC_TIMEOUT_MS,
     });
 
     const primaryRanked = hybrid.items.slice(0, maxPointers);

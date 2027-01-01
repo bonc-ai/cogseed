@@ -27,7 +27,7 @@
 
 import { createLogger } from '../logger';
 import { safeId } from '../storage';
-import type { RecallAgentReadContext } from './recall/prompt-injection';
+import type { RecallAgentReadContext } from './cognition/asset-read-filter';
 import {
   getRoleTemplate,
   listRoleTemplates,
@@ -373,8 +373,8 @@ export async function getRoleProfileForRuntime(
     let projectedAssets = new Map<string, string>();
     try {
       const [{ listAbilityAssets }, { filterRecallAssetsForAgentRead }] = await Promise.all([
-        import('./recall/asset-service'),
-        import('./recall/prompt-injection'),
+        import('./cognition/asset-service'),
+        import('./cognition/asset-read-filter'),
       ]);
       const assets = (await listAbilityAssets(uid)).filter((asset) => asset.type === 'personal');
       const eligible = await filterRecallAssetsForAgentRead(uid, assets, readContext);

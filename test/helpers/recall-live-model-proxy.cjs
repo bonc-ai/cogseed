@@ -74,8 +74,8 @@ req('tsx/esm/api').register();
   }
   if (isolated || process.env.COGSEED_RECALL_LIVE_ACTIVATE_USER === '1')
     req(path.join(root, 'src/main/features/users.ts')).activateUser(uid);
-  const { readRecallCaptureSettings } = req(path.join(root, 'src/main/features/recall/capture-settings.ts'));
-  const { resolveRecallCaptureModelCandidates } = req(path.join(root, 'src/main/features/recall/capture-model-selection.ts'));
+  const { readRecallCaptureSettings } = req(path.join(root, 'src/main/features/cognition/capture-settings.ts'));
+  const { resolveRecallCaptureModelCandidates } = req(path.join(root, 'src/main/features/cognition/capture-model-selection.ts'));
   const settings = await readRecallCaptureSettings(uid);
   if (process.env.COGSEED_RECALL_LIVE_DIAG === '1') {
     process.stdout.write(JSON.stringify({ configured: req(path.join(root, 'src/main/features/auth.ts')).hasConfiguredModelForUser(uid), routeCount: (await resolveRecallCaptureModelCandidates(uid, settings.modelCandidates)).length }) + '\n');
@@ -138,7 +138,7 @@ req('tsx/esm/api').register();
       toolAllowlist: tools.map(tool => tool.name), extraTools: tools });
     response = { result: await runner.run({ message: input.message, cacheRetention: 'none' }) };
   } else {
-    const { runRecallCaptureModel } = req(path.join(root, 'src/main/features/recall/capture-model-routing.ts'));
+    const { runRecallCaptureModel } = req(path.join(root, 'src/main/features/cognition/capture-model-routing.ts'));
     response = await runRecallCaptureModel(uid, { sessionId: `one-shot-quality-live-${Date.now()}`,
       systemPrompt: input.systemPrompt, message: input.message, maxOutputTokens, modelCandidates,
       ...(input.responseFormat ? { responseFormat: input.responseFormat } : {}) });

@@ -149,7 +149,7 @@ function workspaceInputObject(file: string): Record<string, unknown> | null {
  * A prospective implicit subdirectory may be created by the original tools;
  * retain its original existing ancestor and canonical path, never rebase the
  * proof after that creation. Existing bound roots retain their own inode. */
-function captureWorkspacePathIdentity(selected: string): () => void {
+export function captureWorkspacePathIdentity(selected: string): () => void {
   const canonical = canonicalizePath(selected);
   let existing = path.resolve(selected);
   while (!fs.existsSync(existing)) {

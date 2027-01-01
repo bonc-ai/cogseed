@@ -25,6 +25,34 @@ let tmpDir: string;
 let previousWorkspace: string | undefined;
 const UID = 'u-run-finalize';
 
+function writeDependencySupersessions(
+  file: string,
+  entries: Array<{ agentId: string; turnId: string }>,
+): void {
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  record.dependency_versions = {
+    version: 1,
+    consumptions: [],
+    supersessions: entries.map(({ agentId, turnId }) => ({
+      step_id: `step-${agentId}`,
+      agent_id: agentId,
+      turn_id: turnId,
+      delivery_message_id: `message-${agentId}`,
+      at: '2026-01-01T00:00:00.000Z',
+      reason: 'upstream_republished',
+      input: {
+        step_id: 'step-agent-a',
+        agent_id: 'agent-a',
+        message_id: 'message-agent-a',
+        turn_id: 'turn-agent-a',
+        files: [],
+        artifacts: [],
+      },
+    })),
+  };
+  fs.writeFileSync(file, JSON.stringify(record), 'utf8');
+}
+
 beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-run-finalize-'));
   previousWorkspace = process.env.COGSEED_WORKSPACE_ROOT;
@@ -938,5 +966,126 @@ describe('group_chat › durable run finalization (FR-018)', () => {
     expect(after?.summary).toEqual(finalized?.summary);
     expect(after?.summary_publication?.publication_id)
       .toBe(finalized?.summary_publication?.publication_id);
+  });
+
+  it('汇总排除与当前 actor 最新 dispatched turn 匹配的 superseded 分支，保留 done/produced 且不可重试', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const conversation = await chats.createConversation(UID, { title: 'Superseded dependency summary' });
+    const cid = conversation.conversation_id;
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const agentIds = ['agent-a', 'agent-b', 'agent-c', 'agent-d'];
+    const run = await store.createRun({
+      uid: UID,
+      cid,
+      submittedText: 'A 发布，B 依赖 A，C 独立，D 依赖 B',
+      memberAgentIds: agentIds,
+      mentionAgentIds: agentIds,
+    });
+    for (const agentId of agentIds) {
+      await store.recordRunDispatch(UID, cid, run!.run_id, agentId, `turn-${agentId}`);
+      await store.recordRunActorTerminal(UID, cid, run!.run_id, agentId, {
+        terminal: 'done', messages: 1, artifacts: [`artifact-${agentId}`],
+      });
+    }
+    writeDependencySupersessions(store.runFileOf(UID, cid, run!.run_id), [
+      { agentId: 'agent-b', turnId: 'turn-agent-b' },
+      { agentId: 'agent-d', turnId: 'turn-agent-d' },
+    ]);
+
+    const finalized = await store.finalizeRun(UID, cid, run!.run_id);
+
+    expect(finalized?.status).toBe('failed');
+    expect(finalized?.summary).toEqual({
+      contributed: [
+        { agent_id: 'agent-a', messages: 1, artifacts: ['artifact-agent-a'] },
+        { agent_id: 'agent-c', messages: 1, artifacts: ['artifact-agent-c'] },
+      ],
+      missing: [
+        { agent_id: 'agent-b', reason: 'dependency_superseded' },
+        { agent_id: 'agent-d', reason: 'dependency_superseded' },
+      ],
+    });
+    for (const agentId of ['agent-b', 'agent-d']) {
+      expect(finalized?.actors.find((actor) => actor.agent_id === agentId)).toMatchObject({
+        terminal: 'done',
+        produced: { messages: 1, artifacts: [`artifact-${agentId}`] },
+      });
+    }
+    expect(store.retryableRunActorIds(finalized!, ['agent-b', 'agent-d'])).toEqual([]);
+    expect(store.decideRunActorRetryScope(finalized!, ['agent-b', 'agent-d'])).toBeNull();
+  });
+
+  it('旧 turn 的 supersession 不命中当前最新 dispatched turn，后续 turn 与独立分支仍正常贡献', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const conversation = await chats.createConversation(UID, { title: 'Stale supersession turn' });
+    const cid = conversation.conversation_id;
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const run = await store.createRun({
+      uid: UID,
+      cid,
+      submittedText: '旧回合被取代后重新派发',
+      memberAgentIds: ['agent-b', 'agent-c'],
+      mentionAgentIds: ['agent-b', 'agent-c'],
+    });
+    await store.recordRunDispatch(UID, cid, run!.run_id, 'agent-b', 'turn-agent-b-old');
+    await store.recordRunDispatch(UID, cid, run!.run_id, 'agent-b', 'turn-agent-b-new');
+    await store.recordRunDispatch(UID, cid, run!.run_id, 'agent-c', 'turn-agent-c');
+    await store.recordRunActorTerminal(UID, cid, run!.run_id, 'agent-b', {
+      terminal: 'done', messages: 1, artifacts: ['b-output'],
+    });
+    await store.recordRunActorTerminal(UID, cid, run!.run_id, 'agent-c', {
+      terminal: 'done', messages: 1, artifacts: [],
+    });
+    writeDependencySupersessions(store.runFileOf(UID, cid, run!.run_id), [
+      { agentId: 'agent-b', turnId: 'turn-agent-b-old' },
+    ]);
+
+    const finalized = await store.finalizeRun(UID, cid, run!.run_id);
+
+    expect(finalized?.status).toBe('completed');
+    expect(finalized?.summary).toEqual({
+      contributed: [
+        { agent_id: 'agent-b', messages: 1, artifacts: ['b-output'] },
+        { agent_id: 'agent-c', messages: 1, artifacts: [] },
+      ],
+      missing: [],
+    });
+    expect(finalized?.actors.find((actor) => actor.agent_id === 'agent-b')?.dispatched).toEqual([
+      'turn-agent-b-old', 'turn-agent-b-new',
+    ]);
+  });
+
+  it('已终结 run 不因 supersession 重开，done actor 的终态与产出仍可追溯', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const conversation = await chats.createConversation(UID, { title: 'Terminal supersession summary' });
+    const cid = conversation.conversation_id;
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const run = await store.createRun({
+      uid: UID,
+      cid,
+      submittedText: '已终结后到达的 supersession',
+      memberAgentIds: ['agent-b'],
+      mentionAgentIds: ['agent-b'],
+    });
+    await store.recordRunDispatch(UID, cid, run!.run_id, 'agent-b', 'turn-agent-b');
+    await store.recordRunActorTerminal(UID, cid, run!.run_id, 'agent-b', {
+      terminal: 'done', messages: 1, artifacts: ['b-output'],
+    });
+    const completed = await store.finalizeRun(UID, cid, run!.run_id);
+    expect(completed?.status).toBe('completed');
+
+    writeDependencySupersessions(store.runFileOf(UID, cid, run!.run_id), [
+      { agentId: 'agent-b', turnId: 'turn-agent-b' },
+    ]);
+    const finalized = await store.finalizeRun(UID, cid, run!.run_id);
+
+    expect(finalized?.status).toBe('completed');
+    expect(finalized?.actors.find((actor) => actor.agent_id === 'agent-b')).toMatchObject({
+      terminal: 'done',
+      produced: { messages: 1, artifacts: ['b-output'] },
+    });
+    expect(finalized?.summary?.missing).toContainEqual({
+      agent_id: 'agent-b', reason: 'dependency_superseded',
+    });
   });
 });

@@ -9,7 +9,7 @@ import { acquireCogSeedResultDeliveryLease } from '../cogseed_backend/result-del
 import { cogseedResultDeliveryLeaseFile } from '../cogseed_backend/paths';
 import { safeId } from '../../storage';
 import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
-import type { RecallJsonRecord } from '../recall/types';
+import type { RecallJsonRecord } from './recall-types';
 
 /** Reuse the existing cross-process lease with a reserved migration identity.
  * Any pre-existing lease (including malformed/dead/old) remains unresolved;

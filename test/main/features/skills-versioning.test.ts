@@ -38,7 +38,7 @@ describe('versioned Recall Skill edits', () => {
     const skills = await import('../../../src/main/features/skills');
     const snapshots = await import('../../../src/main/features/skills/snapshot-service');
     const versions = await import('../../../src/main/features/skills/version-store');
-    const bindings = await import('../../../src/main/features/recall/skill-binding-service');
+    const bindings = await import('../../../src/main/features/cognition/skill-binding-service');
     const initial = await snapshots.captureSkillTree(skillDir());
     const first = await versions.appendFullSkillVersion(USER, 'bound-skill', {
       operation: 'install',

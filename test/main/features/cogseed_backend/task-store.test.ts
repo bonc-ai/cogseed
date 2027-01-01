@@ -440,6 +440,166 @@ describe('CogSeed task and session store', () => {
     })).rejects.toThrow(/forecast/i);
   });
 
+  it('rechecks live waits, outstanding reviews and deliveries even on previously archived records', async () => {
+    const store = await backend();
+    const lifecycle = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const service = (await import('../../../../src/main/features/cogseed_backend/ipc-service')).createCogSeedIpcService();
+    const protectedTasks = [
+      { status: 'completed', reviewStatus: 'waiting_confirmation' },
+      { status: 'waiting_user', errorCode: 'browser_verification_required' },
+      { status: 'waiting_user', conversationId: 'cid-confirmation' },
+      { status: 'recoverable', groupChatRunId: 'run-recovery', conversationId: 'cid-recovery' },
+      { status: 'failed', resultDeliveryState: 'pending-recovery' },
+      { status: 'running' }, { status: 'background' }, { status: 'created' }, { status: 'queued' },
+    ] as const;
+    const ids: string[] = [];
+    for (const [i, patch] of protectedTasks.entries()) {
+      const { task } = await store.createCogSeedTask(USER_A, { requestId: 'req-protect-' + i, task: 'Keep evidence.' });
+      await store.updateCogSeedTask(USER_A, task.taskId, current => ({ ...current, ...patch }));
+      ids.push(task.taskId);
+    }
+    await expect(lifecycle.archiveCogSeedTask(USER_A, ids[0])).rejects.toThrow(/review/i);
+    await expect(lifecycle.archiveCogSeedTasksBatch(USER_A, ids)).resolves.toMatchObject({
+      archivedCount: 0, skippedCount: ids.length,
+    });
+    const board = await service.board(USER_A);
+    expect(board.tasks).toHaveLength(ids.length);
+    for (const row of board.tasks) expect(row.actions).toMatchObject({ archive: false, archiveBatch: false, purge: false });
+    for (const id of ids) {
+      await store.updateCogSeedTask(USER_A, id, current => ({ ...current, archivedAt: current.updatedAt }));
+    }
+    for (const row of (await service.board(USER_A)).tasks) {
+      expect(row).toMatchObject({ column: 'archived', actions: { purge: false } });
+    }
+    const report = await store.purgeCogSeedArchivedTasks(USER_A);
+    expect(report.retainedTaskIds.sort()).toEqual([...ids].sort());
+    expect(report.purgedTaskIds).toEqual([]);
+    expect(report.failedTaskIds).toEqual([]);
+    for (const id of ids) expect(await store.readCogSeedTask(USER_A, id)).not.toBeNull();
+  });
+
+  it('withholds cleanup during browser ownership and rechecks grants after lock waits', async () => {
+    const store = await backend();
+    const paths = await backendPaths();
+    const { fileEditLock } = await import('../../../../src/main/util/locks');
+    const lifecycle = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const { cogseedBrowserManager } = await import('../../../../src/main/features/cogseed_backend/browser-manager');
+    const service = (await import('../../../../src/main/features/cogseed_backend/ipc-service')).createCogSeedIpcService();
+    const { task } = await store.createCogSeedTask(USER_A, { requestId: 'req-browser-ownership', task: 'Review.' });
+    const id = task.taskId;
+    await store.updateCogSeedTask(USER_A, id, current => ({ ...current, status: 'completed' }));
+    const grant = async () => (await service.board(USER_A)).tasks.find(row => row.taskId === id)?.actions;
+    const owned = vi.spyOn(cogseedBrowserManager, 'hasOwned').mockReturnValue(true);
+    try {
+      expect(await grant()).toMatchObject({ archive: false, archiveBatch: false, purge: false });
+      await expect(lifecycle.archiveCogSeedTask(USER_A, id)).rejects.toThrow(/browser/);
+      owned.mockReturnValue(false);
+      expect(await grant()).toMatchObject({ archive: true, archiveBatch: true });
+      const taskLock = fileEditLock(paths.cogseedTaskFile(USER_A, id));
+      let batch!: ReturnType<typeof lifecycle.archiveCogSeedTasksBatch>;
+      await taskLock.runExclusive(async () => {
+        owned.mockClear();
+        batch = lifecycle.archiveCogSeedTasksBatch(USER_A, [id]);
+        await vi.waitFor(() => expect(owned).toHaveBeenCalled());
+        owned.mockReturnValue(true);
+      });
+      await expect(batch).resolves.toMatchObject({ archivedIds: [], skippedCount: 1 });
+      owned.mockReturnValue(false);
+      await lifecycle.archiveCogSeedTask(USER_A, id);
+      expect(await grant()).toMatchObject({ purge: true });
+      const eventLock = fileEditLock(paths.cogseedTaskEventsFile(USER_A, id));
+      let purge!: ReturnType<typeof service.purgeArchived>;
+      await eventLock.runExclusive(async () => {
+        purge = service.purgeArchived(USER_A, { taskIds: [id] });
+        await vi.waitFor(() => expect(taskLock.isLocked()).toBe(true));
+        owned.mockReturnValue(true);
+      });
+      await expect(purge).resolves.toMatchObject({ retainedTaskIds: [id], purgedTaskIds: [] });
+      expect(await grant()).toMatchObject({ purge: false });
+      owned.mockReturnValue(false);
+      await expect(service.purgeArchived(USER_A, { taskIds: [id] })).resolves.toMatchObject({ purgedTaskIds: [id] });
+    } finally { owned.mockRestore(); }
+  });
+
+  it('rechecks a stale purge grant under the task lock and accounts for every confirmed ID', async () => {
+    const store = await backend();
+    const paths = await backendPaths();
+    const { fileEditLock } = await import('../../../../src/main/util/locks');
+    const { archiveCogSeedTask, transitionCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const service = (await import('../../../../src/main/features/cogseed_backend/ipc-service')).createCogSeedIpcService();
+    const create = async (key: string) => (await store.createCogSeedTask(USER_A, {
+      requestId: 'req-purge-' + key, task: key, initialStatus: 'planned',
+    })).task;
+    const stale = await create('stale');
+    const cancelled = await create('cancelled');
+    const plan = await create('plan');
+    await archiveCogSeedTask(USER_A, stale.taskId);
+    await transitionCogSeedTask(USER_A, cancelled.taskId, 'cancelled');
+    const board = await service.board(USER_A);
+    const granted = board.tasks.filter(row => row.actions.purge).map(row => row.taskId);
+    expect(granted.sort()).toEqual([stale.taskId, cancelled.taskId].sort());
+    const file = paths.cogseedTaskFile(USER_A, stale.taskId);
+    const claim = fileEditLock(paths.cogseedRequestClaimFile(USER_A, stale.requestId));
+    let pending!: ReturnType<typeof service.purgeArchived>;
+    await fileEditLock(file).runExclusive(async () => {
+      pending = service.purgeArchived(USER_A, { taskIds: [...granted, plan.taskId, 'cogseed-task-missing'] });
+      await vi.waitFor(() => expect(claim.isLocked()).toBe(true));
+      const row = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({ ...row, resultDeliveryState: 'pending-recovery' }));
+    });
+    const receipt = await pending;
+    expect(receipt.purgedTaskIds).toEqual([cancelled.taskId]);
+    expect(receipt.retainedTaskIds.sort()).toEqual([stale.taskId, plan.taskId, 'cogseed-task-missing'].sort());
+    expect(receipt.failedTaskIds).toEqual([]);
+    expect(await store.readCogSeedTask(USER_A, stale.taskId)).toMatchObject({ resultDeliveryState: 'pending-recovery' });
+    expect(fs.existsSync(paths.cogseedRequestClaimFile(USER_A, stale.requestId))).toBe(true);
+  });
+
+  it('reports only durable changes when an item fails halfway through an archive batch', async () => {
+    const logger = await import('../../../../src/main/logger');
+    const createLogger = logger.createLogger;
+    const warn = vi.fn();
+    const spy = vi.spyOn(logger, 'createLogger').mockImplementation(scope => scope === 'cogseed-backend:lifecycle'
+      ? { ...createLogger(scope), warn } : createLogger(scope));
+    const store = await backend();
+    const paths = await backendPaths();
+    const lifecycle = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    spy.mockRestore();
+    const ids: string[] = [];
+    for (const key of ['first', 'broken', 'last']) {
+      const { task } = await store.createCogSeedTask(USER_A, { requestId: 'req-' + key, task: key, initialStatus: 'planned' });
+      ids.push(task.taskId);
+    }
+    fs.appendFileSync(paths.cogseedTaskEventsFile(USER_A, ids[1]), '{}\n');
+    await expect(lifecycle.archiveCogSeedTasksBatch(USER_A, ids)).resolves.toEqual({
+      archivedCount: 2, skippedCount: 0, archivedIds: [ids[0], ids[2]], failedIds: [ids[1]],
+    });
+    expect(warn).toHaveBeenCalledExactlyOnceWith('Batch archive item failed', {
+      taskId: ids[1], reason: 'malformed-event', error: expect.objectContaining({ name: 'Error', message_hash: expect.any(String) }),
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(tmpDir);
+    expect((await store.readCogSeedTask(USER_A, ids[1]))?.archivedAt).toBeUndefined();
+  });
+
+  it('limits destructive cleanup to the confirmed records, validates the entire list first and deduplicates it', async () => {
+    const store = await backend();
+    const lifecycle = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const ids: string[] = [];
+    for (const key of ['visible', 'filtered', 'arrived-later']) {
+      const { task } = await store.createCogSeedTask(USER_A, { requestId: 'req-' + key, task: key });
+      await lifecycle.transitionCogSeedTask(USER_A, task.taskId, 'cancelled');
+      ids.push(task.taskId);
+    }
+    for (const invalid of [[], [ids[0], '../invalid'], Array(501).fill(ids[0])]) {
+      await expect(store.purgeCogSeedArchivedTasks(USER_A, invalid)).rejects.toThrow();
+    }
+    await expect(store.purgeCogSeedArchivedTasks(USER_A, [ids[0], ids[0]])).resolves.toEqual({
+      purgedTaskIds: [ids[0]], retainedTaskIds: [], failedTaskIds: [],
+    });
+    expect(await store.readCogSeedTask(USER_A, ids[0])).toBeNull();
+    for (const id of ids.slice(1)) expect(await store.readCogSeedTask(USER_A, id)).not.toBeNull();
+  });
+
   it('purges every task shown as archived in the owner scope without touching hidden safety assets', async () => {
     const store = await backend();
     const paths = await backendPaths();

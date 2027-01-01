@@ -75,6 +75,48 @@ describe('run actor recovery', () => {
     expect((await closeStaleRunActorsAtBoot(USER)).closedActors).toBe(0);
   });
 
+  it.each(['redispatched', 'waiting_user', 'done'] as const)('preserves a concurrent change during recovery: %s', async (change) => {
+    const chats = await import('../../../../src/main/features/chats');
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const { closeStaleRunActorsAtBoot } = await recovery();
+    const cid = (await chats.createConversation(USER, { title: 'Concurrent recovery' })).conversation_id;
+    const run = (await store.createRun({ uid: USER, cid, submittedText: 'review', memberAgentIds: ['worker-a'], mentionAgentIds: ['worker-a'] }))!;
+    const report = await closeStaleRunActorsAtBoot(USER, async (_, runId, agentId) => {
+      if (change === 'redispatched') await store.recordRunDispatch(USER, cid, runId, agentId, 'next-turn');
+      else await store.recordRunActorTerminal(USER, cid, runId, agentId, change === 'done'
+        ? { terminal: 'done', messages: 1 } : { terminal: 'blocked', reason: 'waiting_user' });
+      return false;
+    });
+    const actor = (await store.readRun(USER, cid, run.run_id))?.actors[0];
+    expect(actor).toMatchObject(change === 'redispatched'
+      ? { terminal: 'pending', dispatched: ['next-turn'] } : change === 'done'
+        ? { terminal: 'done', produced: { messages: 1 } } : { terminal: 'blocked', reason: 'waiting_user' });
+    expect(report.closedActors).toBe(0);
+  });
+
+  it('isolates one failed form lookup and still closes the other stale participants', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const forms = await import('../../../../src/main/features/group_chat/form-continuation');
+    const { closeStaleRunActorsAtBoot } = await recovery();
+    const cid = (await chats.createConversation(USER, { title: 'Isolated recovery' })).conversation_id;
+    const ids = ['worker-a', 'worker-b'];
+    const create = () => store.createRun({ uid: USER, cid, submittedText: 'review', memberAgentIds: ids, mentionAgentIds: ids });
+    const runs = [(await create())!, (await create())!];
+    const lookup = vi.spyOn(forms, 'hasPendingFormContinuation').mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      const report = await closeStaleRunActorsAtBoot(USER);
+      expect(report.closedActors).toBe(2);
+      for (const run of runs) {
+        const actors = (await store.readRun(USER, cid, run.run_id))!.actors;
+        const unchanged = run.run_id === lookup.mock.calls[0][2];
+        expect(actors.map(actor => actor.terminal)).toEqual(unchanged ? ['pending', 'pending'] : ['blocked', 'blocked']);
+      }
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('closes stale actors at boot and reports how many (nothing to close here)', async () => {
     const { closeStaleRunActorsAtBoot } = await recovery();
     // No conversations in a fresh workspace: recovery must be a no-op, not a throw.

@@ -844,3 +844,26 @@ describe('CogSeed Runtime native execution loop', () => {
   });
 
 });
+
+it('parks a browser challenge before the next write or model round, ignoring lookalikes from other tools', async () => {
+  for (const name of ['browser_snapshot', 'read_file']) {
+    const model = adapterFromRuns([[
+      { type: 'tool_call', call: { id: 'probe', name, arguments: {} } },
+      { type: 'tool_call', call: { id: 'later', name: 'write_file', arguments: { path: 'report.txt', content: 'test' } } },
+      { type: 'done' },
+    ], [{ type: 'delta', text: 'Finished.' }, { type: 'done' }]]);
+    const calls: string[] = [];
+    const runner = createRuntimeSessionRunner({ modelAdapter: model, maxToolRounds: 2, toolRunner: {
+      catalog: [], async run(tool) {
+        calls.push(tool);
+        return { content: '[E_BROWSER_WAF_USER_ACTION_REQUIRED] wait', isError: true };
+      },
+    } });
+    const events = await collect(runner.run(request({ requestId: 'req-' + name, runtimeSessionId: 'mruntime-' + name })));
+    if (name === 'browser_snapshot') {
+      expect(events.at(-1)).toMatchObject({ type: 'error', metadata: { code: 'browser_verification_required' } });
+      expect(calls).toEqual([name]);
+      expect(model.seen).toHaveLength(1);
+    } else expect(calls).toContain('write_file');
+  }
+});

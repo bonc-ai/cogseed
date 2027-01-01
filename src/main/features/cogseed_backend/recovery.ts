@@ -1,7 +1,8 @@
 import { nowIso, writeJson } from '../../storage';
 import { createLogger } from '../../logger';
 import { maskId } from '../../util/log-redact';
-import { isCogSeedTaskActiveStatus, markCogSeedTaskRecoverable } from './lifecycle';
+import { needsLocalExecutor } from './task-status';
+import { markCogSeedTaskRecoverable } from './lifecycle';
 import { assertCogSeedUserId, cogseedRecoveryStateFile } from './paths';
 import { listCogSeedTasks, readCogSeedTask } from './task-store';
 import type { CogSeedGroupChatProjectionInput } from './group-chat-projection';
@@ -28,7 +29,7 @@ const inFlightRecoveries = new Map<string, Promise<CogSeedRecoveryReport>>();
 
 function isRecoveryCandidate(task: CogSeedTaskRecord): boolean {
   // Waiting for a decision is a durable interaction, not an orphaned worker.
-  return task.status !== 'waiting_user' && isCogSeedTaskActiveStatus(task.status);
+  return needsLocalExecutor(task);
 }
 
 export interface RecoverCogSeedTaskOptions {

@@ -7,9 +7,12 @@ import type { AgentSummary } from '../api/agents';
 import { Avatar } from './Avatar';
 import type { Bot } from '../api/directory';
 import { createWorkspace, type SpaceItem } from '../api/spaces';
+import { useCreationRequest } from './useCreationRequest';
 import type { useI18n } from '../i18n';
 import { ContactsDialog } from './ContactsDialog';
 import { readWorkspaceConfiguration, WorkspaceConfiguration } from './WorkspaceConfiguration';
+import { chatCreationDraft, type ChatCreationDraft } from '../../../shared/chat-creation-draft';
+import { Button } from './SharedFormControls';
 import './bot-workspace-dialog.css';
 
 type T = ReturnType<typeof useI18n>['t'];
@@ -19,7 +22,7 @@ type FormState = 'loading' | 'ready' | 'error';
 type Saved = { spaceId: string; newAssistantId?: string };
 
 export type BotWorkspaceAction =
-  | { kind: 'space'; assistant: Bot }
+  | { kind: 'space'; assistant: Pick<Bot, 'agent_id' | 'name'>; draft?: ChatCreationDraft }
   | { kind: 'team'; assistant: Bot; space: SpaceItem };
 
 interface DialogProps {
@@ -37,7 +40,23 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function reviewedDraft(action: BotWorkspaceAction): ChatCreationDraft | undefined {
+  if (action.kind !== 'space' || action.draft?.kind !== 'workspace') return undefined;
+  const parsed = chatCreationDraft.safeParse(action.draft);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function workspaceActionKey(action: BotWorkspaceAction) {
+  if (action.kind === 'team') return JSON.stringify(['team', action.assistant.agent_id, action.space.space_id]);
+  const draft = reviewedDraft(action);
+  return JSON.stringify(['space', action.assistant.agent_id, draft?.name ?? '', draft?.description ?? '', draft?.instructions ?? '']);
+}
+
 export function BotWorkspaceDialog(props: DialogProps) {
+  return <BotWorkspaceDialogBody key={workspaceActionKey(props.action)} {...props} />;
+}
+
+function BotWorkspaceDialogBody(props: DialogProps) {
   const { action, t, spaces, accountGeneration, onClose, onChanged } = props;
   const assistantId = action.assistant.agent_id;
   const teamSpace = action.kind === 'team' ? action.space : null;
@@ -45,7 +64,8 @@ export function BotWorkspaceDialog(props: DialogProps) {
   const formId = useId();
   const [mode, setMode] = useState<WorkspaceMode>('create');
   const [teamMode, setTeamMode] = useState<TeamMode>('internal');
-  const [name, setName] = useState('');
+  const draft = reviewedDraft(action);
+  const [name, setName] = useState(draft?.name ?? '');
   const [selection, setSelection] = useState('');
   const [retryAgentId, setRetryAgentId] = useState<string>();
   const [saved, setSaved] = useState<Saved | null>(null);
@@ -59,6 +79,7 @@ export function BotWorkspaceDialog(props: DialogProps) {
   const request = useRef(0);
   const mounted = useRef(false);
   const writing = useRef(false);
+  const creationRequest = useCreationRequest();
 
   const load = useCallback(async () => {
     const serial = ++request.current;
@@ -121,12 +142,14 @@ export function BotWorkspaceDialog(props: DialogProps) {
     try {
       if (!receipt) {
         if (!spaceId) {
-          const space = mode === 'create'
-            ? await createWorkspace(readWorkspaceConfiguration(event.currentTarget, assistantId))
+          const input = mode === 'create' ? readWorkspaceConfiguration(event.currentTarget, assistantId) : null;
+          const space = input
+            ? await createWorkspace({ ...input, requestId: creationRequest(input) })
             : (await linkBotWorkspace(assistantId, selection)).space;
           receipt = { spaceId: space.space_id };
         } else if (teamMode === 'new') {
-          const result = await createBotWorkspaceMember(assistantId, spaceId, name.trim(), retryAgentId);
+          const requestId = creationRequest([assistantId, spaceId, name.trim()]);
+          const result = await createBotWorkspaceMember(assistantId, spaceId, name.trim(), requestId);
           if (!current()) return;
           if (!('space' in result)) {
             setRetryAgentId(result.agentId);
@@ -178,20 +201,18 @@ export function BotWorkspaceDialog(props: DialogProps) {
 
   return (
     <ContactsDialog title={title} description={description}
+      closeLabel={t('common.close')} busy={busy}
       initialFocus={teamSpace ? '[data-bot-team-mode]' : '[data-bot-workspace-mode]'}
       onClose={() => { if (!writing.current) onClose(); }}
       footer={<>
-        <button type="button" className="secondary-button" onClick={onClose} disabled={busy}>
-          {teamSpace ? t('common.done', '完成') : t('common.cancel', '取消')}
-        </button>
-        <button type="submit" form={formId} className="primary-button" disabled={!valid || busy}
-          data-bot-workspace-confirm={teamSpace ? undefined : ''}
-          data-bot-team-confirm={teamSpace ? '' : undefined}>
-          {busy ? t('rendererNext.botWorkspace.saving', '正在保存…')
+        <Button label={teamSpace ? t('common.done', '完成') : t('common.cancel', '取消')} disabled={busy}
+          attrs={{ 'data-bot-workspace-cancel': '' }} onClick={onClose} />
+        <Button role="primary" submitForm={formId} disabled={!valid || busy}
+          attrs={teamSpace ? { 'data-bot-team-confirm': '' } : { 'data-bot-workspace-confirm': '' }}
+          label={busy ? t('rendererNext.botWorkspace.saving', '正在保存…')
             : saved || retryAgentId ? t('rendererNext.retry', '重试')
               : teamSpace ? t('rendererNext.botWorkspace.addMember', '添加协作助手')
-                : t('rendererNext.botWorkspace.addAndOpen', '添加并打开')}
-        </button>
+                : t('rendererNext.botWorkspace.addAndOpen', '添加并打开')} />
       </>}>
       <form id={formId} className="bot-workspace-form" onSubmit={event => void save(event)}
         onInput={event => {
@@ -246,13 +267,16 @@ export function BotWorkspaceDialog(props: DialogProps) {
           <label>
             {t('rendererNext.botWorkspace.addMode', '添加方式')}
             <select data-bot-workspace-mode value={mode} disabled={locked}
-              onChange={event => { setMode(event.target.value as WorkspaceMode); clearSelection(); }}>
+              onChange={event => { setMode(event.target.value as WorkspaceMode); clearSelection();
+                if (event.target.value === 'create' && draft) setName(draft.name); }}>
               <option value="create">{t('rendererNext.botWorkspace.create', '新建空间')}</option>
               <option value="link">{t('rendererNext.botWorkspace.link', '关联已有空间')}</option>
             </select>
           </label>
           {mode === 'create' ? <fieldset disabled={locked} className="workspace-setup-fields">
-            <WorkspaceConfiguration ownerId={assistantId} t={t} />
+            <WorkspaceConfiguration ownerId={assistantId} t={t} seed={draft && {
+              name: draft.name, sustained_outcome: draft.description, instructions: draft.instructions,
+            }} />
           </fieldset> : <label>
             {t('rendererNext.botWorkspace.existingSpace', '已有空间')}
             <select data-bot-workspace-link value={selectionAvailable ? selection : ''} disabled={locked || loaded !== 'ready'}

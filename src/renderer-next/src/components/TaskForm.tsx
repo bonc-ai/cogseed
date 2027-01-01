@@ -1,4 +1,4 @@
-import { Checkbox } from './SharedFormControls';
+import { Checkbox, SharedButton } from './SharedFormControls';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ThreadTask } from '../api/directory';
 import { continuePersonalTask, readPersonalTaskContinuation } from '../api/continuation';
@@ -99,12 +99,13 @@ function validValues(fields: TaskFormField[], values: Record<string, unknown>): 
   return null;
 }
 
-export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, onLayoutChange, inline = false }: {
+export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, onCancel, onLayoutChange, inline = false }: {
   task: ThreadTask;
   assistantId: string;
   t: T;
   accountGeneration: { current: number };
   onAccepted: () => void;
+  onCancel?: () => Promise<void> | void;
   onLayoutChange?: () => void;
   inline?: boolean;
 }) {
@@ -118,6 +119,7 @@ export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, 
   const [pending, setPending] = useState(() => pendingByTask.get(task.id) ?? null);
   const [submitState, setSubmitState] = useState<SubmitState>(pending ? 'unconfirmed' : 'idle');
   const [submitError, setSubmitError] = useState('');
+  const [cancelling, setCancelling] = useState(false);
   const [fieldBusy, setFieldBusy] = useState(false);
   const fieldOperation = useRef<symbol | null>(null);
   const request = useRef(0);
@@ -346,6 +348,31 @@ export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, 
     }
   }, [accept, accountGeneration, pending, t]);
 
+  const cancel = useCallback(async () => {
+    if (!onCancel || cancelling || lock.current || submitState === 'submitting' || Boolean(pending) || fieldOperation.current) return;
+    const account = accountGeneration.current;
+    lock.current = true;
+    setCancelling(true);
+    setSubmitError('');
+    try {
+      await onCancel();
+      if (!mounted.current || account !== accountGeneration.current) return;
+      formDrafts.delete(sourceKey);
+      pendingByTask.delete(task.id);
+      setPending(null);
+    } catch (cause) {
+      if (mounted.current && account === accountGeneration.current) {
+        setSubmitState('error');
+        setSubmitError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      if (mounted.current && account === accountGeneration.current) {
+        lock.current = false;
+        setCancelling(false);
+      }
+    }
+  }, [accountGeneration, cancelling, onCancel, pending, sourceKey, submitState, task.id]);
+
   if (!eligible && !pending) return null;
 
   const sourceLabel = waiting
@@ -357,22 +384,40 @@ export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, 
     <section className="task-form" data-task-form={task.id} aria-label={t('composer.form_title', '任务表单')}>
       <div className="task-form-head">
         <strong>{t('composer.form_waiting', '原任务等待表单')}</strong>
-        {sourceLabel && !inline && <code data-task-form-source>{sourceLabel}</code>}
       </div>
       {loadState === 'loading' && <div className="state-row" role="status"><Icon name="loader" />{t('composer.form_loading', '正在读取原表单…')}</div>}
       {loadState === 'error' && (
         <div className="state-card plugin-error" role="alert" data-task-form-status="unavailable">
           <Icon name="x-circle" />
           <div><strong>{t('composer.form_unavailable', '原表单来源不可用')}</strong><p>{loadError}</p></div>
-          <button type="button" className="text-button" onClick={() => void load()}>{t('rendererNext.retry', '重试')}</button>
+          <button type="button" className="text-button" disabled={cancelling} onClick={() => void load()}>{t('rendererNext.retry', '重试')}</button>
+          {onCancel && (
+            <button type="button" className="secondary-button" data-task-form-cancel
+              disabled={submitState === 'submitting' || cancelling || Boolean(pending) || fieldBusy} onClick={() => void cancel()}>
+              {cancelling ? t('composer.form_cancelling', '正在取消…') : t('common.cancel', '取消')}
+            </button>
+          )}
         </div>
       )}
       {loadState === 'unsupported' && (
         <div className="state-card plugin-error" role="alert" data-task-form-status="unsupported">
           <Icon name="x-circle" />
-          <div><strong>{t('composer.form_unsupported', '此表单包含暂未接入的字段')}</strong>
+          <div>
+            <strong>{t('composer.form_unsupported', '此表单包含暂未接入的字段')}</strong>
             <p>{unsupported.map((field) => `${field.label || field.id} (${field.type})`).join(', ')}</p>
-            <p>{sourceLabel}</p></div>
+            {sourceLabel && (
+              <details className="task-form-tech-details" data-task-form-source>
+                <summary>{t('rendererNext.taskDetails', '查看详情')}</summary>
+                <code>{sourceLabel}</code>
+              </details>
+            )}
+          </div>
+          {onCancel && (
+            <button type="button" className="secondary-button" data-task-form-cancel
+              disabled={submitState === 'submitting' || cancelling || Boolean(pending) || fieldBusy} onClick={() => void cancel()}>
+              {cancelling ? t('composer.form_cancelling', '正在取消…') : t('common.cancel', '取消')}
+            </button>
+          )}
         </div>
       )}
       {loadState === 'submitted' && (
@@ -387,20 +432,32 @@ export function TaskForm({ task, assistantId, t, accountGeneration, onAccepted, 
             <div className="task-form-field" key={`${formIdentity}:${field.id}`} data-task-form-field={field.id}>
               <label htmlFor={`task-form-${task.id}-${field.id}`}>{field.label || field.id}{field.required ? ' *' : ''}</label>
               {field.description && <p className="plugin-install-hint">{field.description}</p>}
-              <FormInput field={field} values={values} setValue={setFieldValue} disabled={submitState === 'submitting' || Boolean(pending)}
+              <FormInput field={field} values={values} setValue={setFieldValue} disabled={submitState === 'submitting' || cancelling || Boolean(pending)}
                 fieldBusy={fieldBusy} beginFieldOperation={beginFieldOperation} cid={task.cid} taskId={task.id} t={t} />
             </div>
           ))}
           <div className="task-form-actions">
             <button type="button" className="primary-button" data-task-form-submit
-              disabled={submitState === 'submitting' || Boolean(pending) || fieldBusy || Boolean(incompleteRequired)} onClick={() => void submit()}>
+              disabled={submitState === 'submitting' || cancelling || Boolean(pending) || fieldBusy || Boolean(incompleteRequired)} onClick={() => void submit()}>
               {submitState === 'submitting' ? t('composer.continue_submitting', '正在提交…') : t('composer.form_submit', '提交表单')}
             </button>
+            {onCancel && (
+              <button type="button" className="secondary-button" data-task-form-cancel
+                disabled={submitState === 'submitting' || cancelling || Boolean(pending) || fieldBusy} onClick={() => void cancel()}>
+                {cancelling ? t('composer.form_cancelling', '正在取消…') : t('common.cancel', '取消')}
+              </button>
+            )}
           </div>
         </>
       )}
       {pending && <button type="button" className="text-button" data-task-form-query
         disabled={submitState === 'submitting'} onClick={() => void query()}>{t('composer.continue_query', '查询原回执')}</button>}
+      {sourceLabel && !inline && loadState !== 'unsupported' && (
+        <details className="task-form-tech-details" data-task-form-source>
+          <summary>{t('rendererNext.taskDetails', '查看详情')}</summary>
+          <code>{sourceLabel}</code>
+        </details>
+      )}
       <div aria-live="polite">
         {submitState === 'accepted' && <p className="task-continuation-ok" role="status" data-task-form-result="accepted">{t('composer.form_accepted', '已接受，正在刷新任务和时间线。')}</p>}
         {submitState === 'unconfirmed' && <p className="task-continuation-error" role="alert" data-task-form-result="unconfirmed">
@@ -631,4 +688,41 @@ function FormInput({ field, values, setValue, disabled, fieldBusy, beginFieldOpe
   return <input id={id} data-task-form-input={field.id} type={field.type === 'number' ? 'number' : 'text'}
     value={String(value ?? '')} placeholder={field.placeholder} min={field.min} max={field.max} disabled={disabled}
     onChange={(event) => set(field.type === 'number' ? (event.target.value === '' ? '' : Number(event.target.value)) : event.target.value)} />;
+}
+
+/** Group forms continue by the original message identity, without inventing
+ * a personal assistant or changing the task that asked the question. */
+export function GroupForm({ message, cid, t, onSubmit }: {
+  message: TaskFormMessage; cid: string; t: T; onSubmit: (values: Record<string, unknown>) => Promise<void>;
+}) {
+  const form = message.form!;
+  const [values, setValues] = useState<Record<string, unknown>>(() => form.values ??
+    Object.fromEntries(form.fields.map(field => [field.id, initialValue(field)])));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  if (form.submitted && !form.continuation_pending && !error) return <p role="status">{t('chat.form.submitted_no_time')}</p>;
+  if (form.fields.some(field => !SUPPORTED.has(field.type))) return <p role="alert">{t('composer.form_reason.confirmation_unavailable')}</p>;
+  return <div className="task-form">
+    {form.fields.map(field => <div key={field.id} className="task-form-field">
+      <label htmlFor={`task-form-${message.id}-${field.id}`}>{field.label}</label>
+      <FormInput field={field} values={values} setValue={(id, value) => setValues(old => ({ ...old, [id]: value }))}
+        disabled={busy || form.submitted === true} fieldBusy={busy} cid={cid} taskId={message.id} t={t}
+        beginFieldOperation={() => {
+          if (busy) return null;
+          setBusy(true);
+          return { isCurrent: () => mounted.current, end: () => setBusy(false) };
+        }} />
+    </div>)}
+    <SharedButton label={t('composer.form_submit')} attrs={{ 'data-group-form-submit': '' }} role="primary" loading={busy} disabled={Boolean(validValues(form.fields, values))}
+      onClick={() => {
+        setBusy(true);
+        void onSubmit(values).then(() => setError('')).catch(err => setError(err.message)).finally(() => setBusy(false));
+      }} />
+    {error && <p role="alert">{error}</p>}
+  </div>;
 }

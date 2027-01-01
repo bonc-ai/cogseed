@@ -95,6 +95,63 @@ describe('CogSeed task lifecycle', () => {
     ]);
   });
 
+  it('verifies an ordinary terminal whose append reached disk before an I/O rejection', async () => {
+    const { taskId } = (await createTask()).task;
+    const { transitionCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const storage = await import('../../../../src/main/storage');
+    const append = storage.appendJsonlAtomic;
+    const lost = vi.spyOn(storage, 'appendJsonlAtomic').mockImplementationOnce(async (...args) => {
+      await append(...args);
+      throw new Error('lost append acknowledgement');
+    });
+    const payload = { reason: 'user' };
+    try {
+      await expect(transitionCogSeedTask(USER, taskId, 'cancelled', payload)).resolves.toMatchObject({ status: 'cancelled' });
+      expect(lost).toHaveBeenCalledOnce();
+    } finally { lost.mockRestore(); }
+    await transitionCogSeedTask(USER, taskId, 'cancelled', payload);
+    await expect(tasks.ensureCogSeedTaskLifecycleArtifact(USER, taskId, payload, async () => {})).resolves.toBe(false);
+    const history = await events.readCogSeedTaskEvents(USER, taskId);
+    expect(history.map(event => event.type)).toEqual(['task.created', 'task.cancelled']);
+    expect(history[1].payload).toEqual(payload);
+  });
+
+  it('reuses only the exact durable terminal after task JSON rollback, including owned replays', async () => {
+    const { taskId } = (await createTask()).task;
+    const { transitionCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const append = events.appendCogSeedTaskEvent;
+    const lost = vi.spyOn(events, 'appendCogSeedTaskEvent').mockImplementationOnce(async (...args) => {
+      await append(...args);
+      throw new Error('lost event acknowledgement');
+    });
+    try {
+      await expect(transitionCogSeedTask(USER, taskId, 'cancelled', { reason: 'user' })).rejects.toThrow('lost event');
+    } finally { lost.mockRestore(); }
+    expect((await tasks.readCogSeedTask(USER, taskId))?.status).toBe('created');
+    const original = await events.readCogSeedTaskEvents(USER, taskId);
+    expect(original.map(event => event.type)).toEqual(['task.created', 'task.cancelled']);
+    await expect(transitionCogSeedTask(USER, taskId, 'cancelled', { reason: 'different' })).rejects.toThrow('terminal event conflict');
+    await transitionCogSeedTask(USER, taskId, 'cancelled', { reason: 'user' });
+    await expect(tasks.ensureCogSeedTaskLifecycleArtifact(USER, taskId, { reason: 'user' }, async () => {})).resolves.toBe(false);
+    expect(await events.readCogSeedTaskEvents(USER, taskId)).toEqual(original);
+  });
+
+  it('preserves distinct ordinary terminal events across a legal failed-to-queued retry', async () => {
+    const { taskId } = (await createTask()).task;
+    const { transitionCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    for (const status of ['queued', 'running', 'failed', 'queued', 'running', 'completed'] as const) {
+      await transitionCogSeedTask(USER, taskId, status);
+    }
+    expect((await events.readCogSeedTaskEvents(USER, taskId)).map(row => row.type)).toEqual([
+      'task.created', 'task.queued', 'task.started', 'task.failed', 'task.queued', 'task.started', 'task.completed',
+    ]);
+  });
+
   it('rolls back the task record when its matching lifecycle event cannot be persisted', async () => {
     const created = (await createTask()).task;
     const lifecycle = await import('../../../../src/main/features/cogseed_backend/lifecycle');

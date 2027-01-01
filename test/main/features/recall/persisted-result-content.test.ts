@@ -6,7 +6,7 @@ import AdmZip from 'adm-zip';
 import { makeMinimalPdf } from '../../../fixtures/make-minimal-pdf';
 import { makeMinimalDocx } from '../../../fixtures/make-minimal-docx';
 import { makeMinimalPptx, makeMinimalXlsx } from '../../../fixtures/make-minimal-office';
-import { locatePersistedResultExcerpt, readPersistedResultContent } from '../../../../src/main/features/recall/persisted-result-content';
+import { locatePersistedResultExcerpt, readPersistedResultContent } from '../../../../src/main/features/cognition/persisted-result-content';
 vi.mock('../../../../src/main/features/chats', () => ({ getConversation: async () => ({ conversation_id: 'conv-a' }) }));
 vi.mock('../../../../src/main/features/user_workspace', () => ({ getWorkspacePath: () => process.env.COGSEED_WORKSPACE_ROOT }));
 let root: string;

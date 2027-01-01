@@ -14,11 +14,7 @@ vi.mock('../../../src/main/model/client', () => ({
   async chatWithModel() { throw new Error('segment routing must not call a model'); },
 }));
 
-// T03a first RED contracts only. Proposed optional fourth argument to the
-// ORIGINAL chats.ensurePersonalBotConversation, not an implemented API claim:
-// { requireExplicitDefault: true, isCurrent?: () => boolean }.
-// Marker creation/normalization belongs to the original chats owner. Never
-// adopt or stamp a legacy orphan; this suite does not prescribe a migration.
+// Scoped opens must never adopt an unmarked legacy conversation as the default.
 const UID = 't03a-routing-user';
 const AGENT = 't03a-routing-assistant';
 let root: string;
@@ -42,10 +38,7 @@ afterEach(async () => {
 
 async function strictDefault(isCurrent?: () => boolean) {
   const chats = await import('../../../src/main/features/chats');
-  // RED may precede the owning module's type change. Keep the escape local.
-  return (chats.ensurePersonalBotConversation as any)(UID, AGENT, null, {
-    requireExplicitDefault: true, ...(isCurrent ? { isCurrent } : {}),
-  }) as Promise<{ conversation: Conversation; created: boolean } | null>;
+  return chats.ensurePersonalBotConversation(UID, AGENT, null, { isCurrent });
 }
 
 async function originalFiles(conversation: Conversation) {
@@ -146,8 +139,8 @@ describe('T03a: original conversation default segment find/create', () => {
     const guard = vi.fn(() => current);
     // Call the original function directly so the request enters while the
     // lifecycle owner is held; no timers or mocked locks drive the race.
-    const settled = Promise.allSettled([(chats.ensurePersonalBotConversation as any)(UID, AGENT, null,
-      { requireExplicitDefault: true, isCurrent: guard })]);
+    const settled = Promise.allSettled([chats.ensurePersonalBotConversation(UID, AGENT, null,
+      { isCurrent: guard })]);
     current = false;
     release.resolve();
     await held;
@@ -190,8 +183,7 @@ describe('T03a: original conversation default segment find/create', () => {
       personalBotAgentId: AGENT, spaceId: 'sp_t03a' });
     expect(await chats.ensurePersonalBotConversation(UID, AGENT, 'sp_t03a'))
       .toMatchObject({ created: false, conversation: { conversation_id: existing.conversation_id } });
-    const strict = await (chats.ensurePersonalBotConversation as any)(UID, AGENT, 'sp_t03a',
-      { requireExplicitDefault: true });
+    const strict = await chats.ensurePersonalBotConversation(UID, AGENT, 'sp_t03a', {});
     expect(strict).toMatchObject({ created: false, conversation: {
       conversation_id: existing.conversation_id, space_id: 'sp_t03a',
     } });
@@ -240,22 +232,9 @@ describe('T08: original personal conversation space ownership', () => {
 });
 
 type ResolveConversation = () => Promise<{ conversation: Conversation; created: boolean }>;
-type WithResolution = <T>(
-  userId: string, agentId: string, spaceId: string | null,
-  options: { requireExplicitDefault?: boolean; isCurrent?: () => boolean },
-  operation: (resolve: ResolveConversation) => Promise<T>,
-) => Promise<T>;
-
-async function originalResolution(): Promise<WithResolution> {
-  const chats = await import('../../../src/main/features/chats');
-  const { withPersonalBotConversationResolution } = chats as { withPersonalBotConversationResolution?: WithResolution };
-  expect(withPersonalBotConversationResolution, 'original lifecycle resolution scope').toBeTypeOf('function');
-  return withPersonalBotConversationResolution!;
-}
-
 describe('original personal conversation lifecycle resolution scope', () => {
   it('allows one resolution under the held lifecycle gate, then closes the saved resolver', async () => {
-    const withResolution = await originalResolution();
+    const { withPersonalBotConversationResolution: withResolution } = await import('../../../src/main/features/chats');
     const { withAssistantLifecycleGateLock } = await import('../../../src/main/features/assistant_lifecycle/admission');
     const lifecycleHeld = Promise.withResolvers<void>();
     const releaseLifecycle = Promise.withResolvers<void>();
@@ -271,7 +250,7 @@ describe('original personal conversation lifecycle resolution scope', () => {
       return resolve;
     });
     try {
-      const scoped = withResolution(UID, AGENT, null, { requireExplicitDefault: true }, operation);
+      const scoped = withResolution(UID, AGENT, null, {}, operation);
       expect(operation).not.toHaveBeenCalled();
       releaseLifecycle.resolve();
       const escaped = await scoped;
@@ -286,7 +265,7 @@ describe('original personal conversation lifecycle resolution scope', () => {
   });
 
   it.each(['return', 'throw'] as const)('revokes and drains a pending resolution when the callback chooses to %s', async action => {
-    const withResolution = await originalResolution();
+    const { withPersonalBotConversationResolution: withResolution } = await import('../../../src/main/features/chats');
     const { default: fsp } = await import('node:fs/promises');
     const { userChatsDir } = await import('../../../src/main/paths');
     const { withAssistantLifecycleGateLock } = await import('../../../src/main/features/assistant_lifecycle/admission');
@@ -312,7 +291,7 @@ describe('original personal conversation lifecycle resolution scope', () => {
     const events: string[] = [];
     let saved: ResolveConversation | undefined;
     let contender: Promise<void> | undefined;
-    const scoped = withResolution(UID, AGENT, null, { requireExplicitDefault: true }, async resolve => {
+    const scoped = withResolution(UID, AGENT, null, {}, async resolve => {
       saved = resolve;
       void resolve().then(() => events.push('created'), () => events.push('revoked'));
       await reached.promise;

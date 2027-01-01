@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import type { useI18n } from '../i18n';
+import { hasDroppedFiles } from '../utils/fileDrop';
 import { _safeHref, _chatVideoNativeControlsHit } from './markdown';
 import { documentIcon } from './documentControls';
 
@@ -74,6 +75,15 @@ export function useDocumentInteractions(t: ReturnType<typeof useI18n>['t']) {
       }
       void window.cogseed?.invoke('auth.openExternal', { url: href }).catch(() => undefined);
     }, { signal });
+    function preventUnhandledFileDrop(event: DragEvent) {
+      if (event.defaultPrevented || !hasDroppedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.type === 'dragover' && event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'none';
+      }
+    }
+    document.addEventListener('dragover', preventUnhandledFileDrop, { signal });
+    document.addEventListener('drop', preventUnhandledFileDrop, { signal });
     return () => controller.abort();
   }, [t]);
 }

@@ -71,6 +71,270 @@ const TRUSTED_LOCAL_APPROVAL_POLICY = 'never';
 const TRUSTED_LOCAL_SANDBOX_MODE = 'danger-full-access';
 const TRUSTED_LOCAL_SANDBOX_POLICY = { type: 'dangerFullAccess' } as const;
 
+function emitCodexItem(method: string, item: Record<string, any>, emit: BackendRunOptions['onEvent']) {
+  if (method === 'item/started') {
+    if (item.type === 'commandExecution') {
+      emit({
+        type: 'tool-event',
+        tool: 'exec_command',
+        callId: String(item.id || ''),
+        phase: 'use',
+        input: { command: item.command || item.script || '' },
+      });
+    } else if (item.type === 'fileChange' || item.type === 'patchApply') {
+      emit({
+        type: 'tool-event',
+        tool: 'patch_apply',
+        callId: String(item.id || ''),
+        phase: 'use',
+      });
+    } else if (item.type === 'agentReasoning') {
+      // Reasoning chunks — surface as thinking. Some codex versions
+      // include text directly on item.text, others stream via a
+      // dedicated reasoning/delta we don't see today.
+      const text = typeof item.text === 'string' ? item.text : '';
+      if (text) emit({ type: 'thinking', text });
+    }
+    return;
+  }
+  if (method === 'item/completed') {
+    if (item.type === 'commandExecution') {
+      emit({
+        type: 'tool-event',
+        tool: 'exec_command',
+        callId: String(item.id || ''),
+        phase: 'result',
+        output: typeof item.output === 'string' ? item.output : (item.aggregatedOutput ?? ''),
+      });
+    } else if (item.type === 'fileChange' || item.type === 'patchApply') {
+      emit({
+        type: 'tool-event',
+        tool: 'patch_apply',
+        callId: String(item.id || ''),
+        phase: 'result',
+      });
+    }
+  }
+}
+
+/** Per-process turn state. Both generations of notifications share the same
+ * completion guard, output and usage accounting. */
+function createCodexTurn(opts: BackendRunOptions, child: ReturnType<typeof spawnCli>) {
+  let threadId: string | undefined;
+  let turnStarted = false;
+  let turnAborted = false;
+  let turnCompleted = false;
+  const seenTurnIds = new Set<string>();
+  let collectedText = '';
+  let turnError: string | undefined;
+  // Fallback file-change detection for writes made via exec_command (or
+  // any tool) that codex's own `turn/diff/updated` never reports — see
+  // FileChangeFallbackTracker's doc comment in backends/base.ts.
+  const fileChangeFallback = new FileChangeFallbackTracker(opts.cwd);
+  // Latest usage snapshot from `thread/tokenUsage/updated` —
+  // each notification is a cumulative state (not an increment),
+  // so we just overwrite. Threaded into the done event below.
+  let lastUsage: Record<string, number | string> | undefined;
+
+  function emitTextDelta(text: string) {
+    if (!text) return;
+    collectedText += text;
+    opts.onEvent({ type: 'text-delta', text });
+  }
+
+  // Codex 0.125+ uses fine-grained notifications:
+  //   thread/started, thread/status/changed, thread/tokenUsage/updated
+  //   turn/started, turn/completed
+  //   item/started, item/completed (with item.type: userMessage,
+  //     agentMessage, agentReasoning, commandExecution, ...)
+  //   item/agentMessage/delta (params.delta is the streamed text chunk)
+  //   account/rateLimits/updated, mcpServer/startupStatus/updated (noise)
+  // Older codex (per multica) used `codex/event` notifications wrapping
+  // events with type:task_started/agent_message/etc — we keep a
+  // best-effort handler for that shape too in case older codex builds
+  // are encountered.
+  function handleNotification(method: string, params: Record<string, any>) {
+    const eventThreadId = typeof params.threadId === 'string' ? params.threadId : '';
+    if (threadId && eventThreadId && eventThreadId !== threadId) return;
+
+    // ── Streaming agent text (the important one) ─────────────────
+    if (method === 'item/agentMessage/delta') {
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      if (delta) emitTextDelta(delta);
+      return;
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────────
+    if (method === 'turn/started') {
+      turnStarted = true;
+      opts.onEvent({ type: 'status', status: 'running' });
+      return;
+    }
+    if (method === 'turn/completed') {
+      const turn = params?.turn || {};
+      const turnId: string = typeof turn?.id === 'string' ? turn.id : '';
+      const status: string = typeof turn?.status === 'string' ? turn.status : '';
+      if (turnId && seenTurnIds.has(turnId)) return;
+      if (turnId) seenTurnIds.add(turnId);
+      if (status === 'failed') {
+        turnError = (turn?.error?.message && String(turn.error.message)) || 'codex turn failed';
+      }
+      const aborted = status === 'cancelled' || status === 'canceled'
+                   || status === 'aborted' || status === 'interrupted';
+      finishTurn(aborted);
+      return;
+    }
+
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = params.item || {};
+      if (method === 'item/completed' && item.type === 'agentMessage') {
+        // Some versions only send final text. Do not repeat streamed deltas.
+        const text = typeof item.text === 'string' ? item.text : '';
+        if (text && !collectedText.includes(text)) emitTextDelta(text);
+      } else {
+        emitCodexItem(method, item, opts.onEvent);
+      }
+      return;
+    }
+
+    // ── Top-level error ──────────────────────────────────────────
+    if (method === 'error') {
+      const willRetry = !!params.willRetry;
+      const errMsg = (params.error?.message && String(params.error.message))
+                  || (typeof params.message === 'string' ? params.message : '');
+      if (errMsg && !willRetry) turnError = errMsg;
+      return;
+    }
+
+    // ── Idle fallback when turn/completed never arrives ─────────
+    if (method === 'thread/status/changed') {
+      const statusType = params?.status?.type;
+      if (statusType === 'idle' && turnStarted) finishTurn(false);
+      return;
+    }
+
+    // ── Token-usage streaming pulse ─────────────────────────────
+    // codex 0.125+ emits this notification through a turn whenever
+    // the cumulative token count advances. Strongest 'still alive'
+    // signal short of actual text — surface as a status:'usage'
+    // event the rail can render as a live counter row, and stash
+    // the latest value for the terminal done event.
+    if (method === 'thread/tokenUsage/updated') {
+      const u = extractCodexUsage(params);
+      if (u) {
+        lastUsage = u;
+        opts.onEvent({ type: 'status', status: 'usage', usage: u });
+      }
+      return;
+    }
+
+    if (method === 'turn/diff/updated') {
+      const files = extractCodexDiffFiles(typeof params?.diff === 'string' ? params.diff : '');
+      if (files.length) {
+        fileChangeFallback.noteReported(files.map(f => path.resolve(opts.cwd, f)));
+        opts.onEvent({ type: 'file-change', paths: files });
+      }
+      opts.onEvent({
+        type: 'log',
+        level: 'debug',
+        message: `turn/diff/updated: ${files.join(', ') || 'diff updated'}`,
+        source: 'codex',
+      });
+      return;
+    }
+
+    // ── Legacy codex/event protocol (older codex builds) ─────────
+    if (method === 'codex/event' || method.startsWith('codex/event/')) {
+      const ev = (params && typeof params === 'object' && typeof params.type === 'string')
+        ? params
+        : (params?.msg && typeof params.msg === 'object' ? params.msg : null);
+      if (ev) handleLegacyCodexEvent(ev);
+      return;
+    }
+
+    // Anything else — surface as a log event. Bucketed noise
+    // (CODEX_DROP_TO_DEBUG) goes at level=debug so it's visible only
+    // with COGSEED_LOG_LEVEL=debug; everything genuinely unknown goes
+    // at level=info so users see what the binary is doing instead
+    // of staring at a quiet rail. Trimmed to keep rail rows short.
+    const lvl: 'debug' | 'info' = CODEX_DROP_TO_DEBUG.has(method) ? 'debug' : 'info';
+    const summary = JSON.stringify(params || {}).slice(0, 200);
+    opts.onEvent({
+      type: 'log',
+      level: lvl,
+      message: `${method}: ${summary}`,
+      source: 'codex',
+    });
+  }
+
+  function handleLegacyCodexEvent(ev: Record<string, any>) {
+    switch (ev.type) {
+      case 'task_started':
+        turnStarted = true;
+        opts.onEvent({ type: 'status', status: 'running' });
+        return;
+      case 'agent_message': {
+        const text = typeof ev.message === 'string' ? ev.message : '';
+        emitTextDelta(text);
+        return;
+      }
+      case 'agent_message_delta': {
+        const text = typeof ev.delta === 'string' ? ev.delta
+                   : (typeof ev.message === 'string' ? ev.message : '');
+        emitTextDelta(text);
+        return;
+      }
+      case 'exec_command_begin':
+        opts.onEvent({
+          type: 'tool-event', tool: 'exec_command',
+          callId: String(ev.call_id || ev.callId || ''),
+          phase: 'use', input: { command: ev.command },
+        });
+        return;
+      case 'exec_command_end':
+        opts.onEvent({
+          type: 'tool-event', tool: 'exec_command',
+          callId: String(ev.call_id || ev.callId || ''),
+          phase: 'result', output: typeof ev.output === 'string' ? ev.output : '',
+        });
+        return;
+      case 'patch_apply_begin':
+        opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'use' });
+        return;
+      case 'patch_apply_end':
+        opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'result' });
+        return;
+      case 'task_complete':
+        finishTurn(false);
+        return;
+      case 'turn_aborted':
+        turnAborted = true;
+        finishTurn(true);
+        return;
+    }
+  }
+
+  function finishTurn(aborted: boolean) {
+    if (turnCompleted) return;
+    turnCompleted = true;
+    if (aborted) turnAborted = true;
+    // Fallback file-change sweep: catches writes codex made via
+    // exec_command (or any tool) that never surfaced through
+    // `turn/diff/updated`. Best-effort — errors must never block turn
+    // shutdown (FileChangeFallbackTracker.sweep already swallows them).
+    if (!aborted) fileChangeFallback.sweep(e => opts.onEvent(e));
+    // Close stdin so codex shuts down cleanly. The `close` handler
+    // below resolves the outer promise once the process exits.
+    try { child.stdin.end(); } catch { /* */ }
+  }
+
+  return {
+    handleNotification,
+    setThreadId(id: string | undefined) { threadId = id; },
+    snapshot: () => ({ threadId, turnAborted, turnCompleted, turnError, collectedText, lastUsage }),
+  };
+}
+
 export const codexBackend: LocalBackend = {
   async run(opts: BackendRunOptions): Promise<void> {
     const args = buildCodexArgs(opts);
@@ -102,21 +366,7 @@ export const codexBackend: LocalBackend = {
     // ─── JSON-RPC client state ────────────────────────────────────────
     let nextRpcId = 1;
     const pending = new Map<number, { method: string; resolve: (r: any) => void; reject: (e: Error) => void }>();
-    let threadId: string | undefined;
-    let turnStarted = false;
-    let turnAborted = false;
-    let turnCompleted = false;
-    const seenTurnIds = new Set<string>();
-    let collectedText = '';
-    let turnError: string | undefined;
-    // Fallback file-change detection for writes made via exec_command (or
-    // any tool) that codex's own `turn/diff/updated` never reports — see
-    // FileChangeFallbackTracker's doc comment in backends/base.ts.
-    const fileChangeFallback = new FileChangeFallbackTracker(opts.cwd);
-    // Latest usage snapshot from `thread/tokenUsage/updated` —
-    // each notification is a cumulative state (not an increment),
-    // so we just overwrite. Threaded into the done event below.
-    let lastUsage: Record<string, number | string> | undefined;
+    const turn = createCodexTurn(opts, child);
 
     const sendLine = (msg: object) => {
       try { child.stdin.write(JSON.stringify(msg) + '\n'); }
@@ -169,7 +419,7 @@ export const codexBackend: LocalBackend = {
         }
         // Notification (no id, has method).
         if (env && typeof env.method === 'string') {
-          handleNotification(env.method, env.params || {});
+          turn.handleNotification(env.method, env.params || {});
         }
       });
     });
@@ -182,246 +432,13 @@ export const codexBackend: LocalBackend = {
       }
     });
 
-    function emitTextDelta(text: string) {
-      if (!text) return;
-      collectedText += text;
-      opts.onEvent({ type: 'text-delta', text });
-    }
-
-    // Codex 0.125+ uses fine-grained notifications:
-    //   thread/started, thread/status/changed, thread/tokenUsage/updated
-    //   turn/started, turn/completed
-    //   item/started, item/completed (with item.type: userMessage,
-    //     agentMessage, agentReasoning, commandExecution, ...)
-    //   item/agentMessage/delta (params.delta is the streamed text chunk)
-    //   account/rateLimits/updated, mcpServer/startupStatus/updated (noise)
-    // Older codex (per multica) used `codex/event` notifications wrapping
-    // events with type:task_started/agent_message/etc — we keep a
-    // best-effort handler for that shape too in case older codex builds
-    // are encountered.
-    function handleNotification(method: string, params: Record<string, any>) {
-      const eventThreadId = typeof params.threadId === 'string' ? params.threadId : '';
-      if (threadId && eventThreadId && eventThreadId !== threadId) return;
-
-      // ── Streaming agent text (the important one) ─────────────────
-      if (method === 'item/agentMessage/delta') {
-        const delta = typeof params.delta === 'string' ? params.delta : '';
-        if (delta) emitTextDelta(delta);
-        return;
-      }
-
-      // ── Lifecycle ────────────────────────────────────────────────
-      if (method === 'turn/started') {
-        turnStarted = true;
-        opts.onEvent({ type: 'status', status: 'running' });
-        return;
-      }
-      if (method === 'turn/completed') {
-        const turn = params?.turn || {};
-        const turnId: string = typeof turn?.id === 'string' ? turn.id : '';
-        const status: string = typeof turn?.status === 'string' ? turn.status : '';
-        if (turnId && seenTurnIds.has(turnId)) return;
-        if (turnId) seenTurnIds.add(turnId);
-        if (status === 'failed') {
-          turnError = (turn?.error?.message && String(turn.error.message)) || 'codex turn failed';
-        }
-        const aborted = status === 'cancelled' || status === 'canceled'
-                     || status === 'aborted' || status === 'interrupted';
-        finishTurn(aborted);
-        return;
-      }
-
-      // ── item/* — surface tool-equivalent events; fallback final text ──
-      if (method === 'item/started') {
-        const item = params.item || {};
-        if (item.type === 'commandExecution') {
-          opts.onEvent({
-            type: 'tool-event',
-            tool: 'exec_command',
-            callId: String(item.id || ''),
-            phase: 'use',
-            input: { command: item.command || item.script || '' },
-          });
-        } else if (item.type === 'fileChange' || item.type === 'patchApply') {
-          opts.onEvent({
-            type: 'tool-event',
-            tool: 'patch_apply',
-            callId: String(item.id || ''),
-            phase: 'use',
-          });
-        } else if (item.type === 'agentReasoning') {
-          // Reasoning chunks — surface as thinking. Some codex versions
-          // include text directly on item.text, others stream via a
-          // dedicated reasoning/delta we don't see today.
-          const text = typeof item.text === 'string' ? item.text : '';
-          if (text) opts.onEvent({ type: 'thinking', text });
-        }
-        return;
-      }
-      if (method === 'item/completed') {
-        const item = params.item || {};
-        if (item.type === 'commandExecution') {
-          opts.onEvent({
-            type: 'tool-event',
-            tool: 'exec_command',
-            callId: String(item.id || ''),
-            phase: 'result',
-            output: typeof item.output === 'string' ? item.output : (item.aggregatedOutput ?? ''),
-          });
-        } else if (item.type === 'fileChange' || item.type === 'patchApply') {
-          opts.onEvent({
-            type: 'tool-event',
-            tool: 'patch_apply',
-            callId: String(item.id || ''),
-            phase: 'result',
-          });
-        } else if (item.type === 'agentMessage') {
-          // Fallback when delta-streaming didn't fire: emit the final
-          // text once. We compare against what we already collected
-          // to avoid duplication.
-          const text = typeof item.text === 'string' ? item.text : '';
-          if (text && !collectedText.includes(text)) emitTextDelta(text);
-        }
-        return;
-      }
-
-      // ── Top-level error ──────────────────────────────────────────
-      if (method === 'error') {
-        const willRetry = !!params.willRetry;
-        const errMsg = (params.error?.message && String(params.error.message))
-                    || (typeof params.message === 'string' ? params.message : '');
-        if (errMsg && !willRetry) turnError = errMsg;
-        return;
-      }
-
-      // ── Idle fallback when turn/completed never arrives ─────────
-      if (method === 'thread/status/changed') {
-        const statusType = params?.status?.type;
-        if (statusType === 'idle' && turnStarted) finishTurn(false);
-        return;
-      }
-
-      // ── Token-usage streaming pulse ─────────────────────────────
-      // codex 0.125+ emits this notification through a turn whenever
-      // the cumulative token count advances. Strongest 'still alive'
-      // signal short of actual text — surface as a status:'usage'
-      // event the rail can render as a live counter row, and stash
-      // the latest value for the terminal done event.
-      if (method === 'thread/tokenUsage/updated') {
-        const u = extractCodexUsage(params);
-        if (u) {
-          lastUsage = u;
-          opts.onEvent({ type: 'status', status: 'usage', usage: u });
-        }
-        return;
-      }
-
-      if (method === 'turn/diff/updated') {
-        const files = extractCodexDiffFiles(typeof params?.diff === 'string' ? params.diff : '');
-        if (files.length) {
-          fileChangeFallback.noteReported(files.map(f => path.resolve(opts.cwd, f)));
-          opts.onEvent({ type: 'file-change', paths: files });
-        }
-        opts.onEvent({
-          type: 'log',
-          level: 'debug',
-          message: `turn/diff/updated: ${files.join(', ') || 'diff updated'}`,
-          source: 'codex',
-        });
-        return;
-      }
-
-      // ── Legacy codex/event protocol (older codex builds) ─────────
-      if (method === 'codex/event' || method.startsWith('codex/event/')) {
-        const ev = (params && typeof params === 'object' && typeof params.type === 'string')
-          ? params
-          : (params?.msg && typeof params.msg === 'object' ? params.msg : null);
-        if (ev) handleLegacyCodexEvent(ev);
-        return;
-      }
-
-      // Anything else — surface as a log event. Bucketed noise
-      // (CODEX_DROP_TO_DEBUG) goes at level=debug so it's visible only
-      // with COGSEED_LOG_LEVEL=debug; everything genuinely unknown goes
-      // at level=info so users see what the binary is doing instead
-      // of staring at a quiet rail. Trimmed to keep rail rows short.
-      const lvl: 'debug' | 'info' = CODEX_DROP_TO_DEBUG.has(method) ? 'debug' : 'info';
-      const summary = JSON.stringify(params || {}).slice(0, 200);
-      opts.onEvent({
-        type: 'log',
-        level: lvl,
-        message: `${method}: ${summary}`,
-        source: 'codex',
-      });
-    }
-
-    function handleLegacyCodexEvent(ev: Record<string, any>) {
-      switch (ev.type) {
-        case 'task_started':
-          turnStarted = true;
-          opts.onEvent({ type: 'status', status: 'running' });
-          return;
-        case 'agent_message': {
-          const text = typeof ev.message === 'string' ? ev.message : '';
-          emitTextDelta(text);
-          return;
-        }
-        case 'agent_message_delta': {
-          const text = typeof ev.delta === 'string' ? ev.delta
-                     : (typeof ev.message === 'string' ? ev.message : '');
-          emitTextDelta(text);
-          return;
-        }
-        case 'exec_command_begin':
-          opts.onEvent({
-            type: 'tool-event', tool: 'exec_command',
-            callId: String(ev.call_id || ev.callId || ''),
-            phase: 'use', input: { command: ev.command },
-          });
-          return;
-        case 'exec_command_end':
-          opts.onEvent({
-            type: 'tool-event', tool: 'exec_command',
-            callId: String(ev.call_id || ev.callId || ''),
-            phase: 'result', output: typeof ev.output === 'string' ? ev.output : '',
-          });
-          return;
-        case 'patch_apply_begin':
-          opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'use' });
-          return;
-        case 'patch_apply_end':
-          opts.onEvent({ type: 'tool-event', tool: 'patch_apply', callId: String(ev.call_id || ev.callId || ''), phase: 'result' });
-          return;
-        case 'task_complete':
-          finishTurn(false);
-          return;
-        case 'turn_aborted':
-          turnAborted = true;
-          finishTurn(true);
-          return;
-      }
-    }
-
-    function finishTurn(aborted: boolean) {
-      if (turnCompleted) return;
-      turnCompleted = true;
-      if (aborted) turnAborted = true;
-      // Fallback file-change sweep: catches writes codex made via
-      // exec_command (or any tool) that never surfaced through
-      // `turn/diff/updated`. Best-effort — errors must never block turn
-      // shutdown (FileChangeFallbackTracker.sweep already swallows them).
-      if (!aborted) fileChangeFallback.sweep(e => opts.onEvent(e));
-      // Close stdin so codex shuts down cleanly. The `close` handler
-      // below resolves the outer promise once the process exits.
-      try { child.stdin.end(); } catch { /* */ }
-    }
-
     function finish(status: 'completed' | 'failed' | 'cancelled' | 'timeout', extra: Record<string, unknown> = {}) {
       if (exited) return;
       exited = true;
       watchdog.disarm();
       detachAbort();
       closePending(new Error('codex shutting down'));
+      const { threadId, lastUsage } = turn.snapshot();
       opts.onEvent({
         type: 'done', status,
         durationMs: Date.now() - startedAt,
@@ -437,6 +454,7 @@ export const codexBackend: LocalBackend = {
       finish('failed', { error: (err as Error).message, stderrTail: tail.toString() });
     });
     child.on('close', code => {
+      const { turnAborted, turnError, turnCompleted, collectedText } = turn.snapshot();
       if (opts.signal.aborted) return finish('cancelled', { output: collectedText });
       if (watchdog.fired()) return finish('timeout', { error: `cli ${watchdog.reason()}`, output: collectedText, stderrTail: tail.toString() });
       if (turnAborted) return finish('cancelled', { output: collectedText });
@@ -460,7 +478,8 @@ export const codexBackend: LocalBackend = {
         });
         notify('initialized');
 
-        threadId = await startOrResumeThread(opts);
+        const threadId = await startOrResumeThread(opts);
+        turn.setThreadId(threadId);
         if (!threadId) {
           finish('failed', { error: 'codex thread/start returned no thread id', stderrTail: tail.toString() });
           return;

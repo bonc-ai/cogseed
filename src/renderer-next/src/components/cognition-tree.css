@@ -5,6 +5,8 @@
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  overflow-y: auto;
+  background: var(--bot-surface);
 }
 
 .cognition-tree-stage {
@@ -12,18 +14,17 @@
   flex: 1 1 auto;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  min-height: calc(100vh - 140px);
+  min-height: 0;
   gap: var(--space-3);
-  padding: var(--space-5);
-  border: 1px solid var(--bot-line);
-  border-radius: var(--radius-card, 12px);
+  padding: 24px clamp(24px, 4vw, 44px);
+  border: 0;
+  border-radius: 0;
   background: radial-gradient(
-    ellipse 76% 52% at 50% 44%,
-    color-mix(in srgb, var(--bot-brand-soft) 28%, var(--bot-surface)) 0%,
-    var(--bot-surface) 64%,
-    color-mix(in srgb, var(--ca-mound-top) 24%, var(--bot-surface)) 100%
+    ellipse 70% 50% at 50% 44%,
+    color-mix(in srgb, var(--bot-brand-soft) 18%, var(--bot-surface)) 0%,
+    var(--bot-surface) 70%
   );
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   overflow: hidden;
 }
 

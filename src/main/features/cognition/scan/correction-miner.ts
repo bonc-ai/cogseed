@@ -104,7 +104,9 @@ function extractConversationFeature(conv: CorrectionConversationInput): Conversa
   const correctionHits = countMarkerHits(lower, CORRECTION_MARKERS);
   const transientHits = countMarkerHits(lower, TRANSIENT_MARKERS);
   const tokens = topicTokenSet(joined);
-  const isTransientCandidate = correctionHits === 0 && (transientHits > 0 || conv.messages.length <= 1);
+  // Only conversations carrying explicit transient markers (without durable correction cues)
+  // are classified as transient chatter; short single-turn factual/entity statements must not be dropped.
+  const isTransientCandidate = correctionHits === 0 && transientHits > 0;
   return {
     id: conv.id,
     text: joined.slice(0, 300),

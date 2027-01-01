@@ -11,13 +11,15 @@
  */
 
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 
 import { app, Notification, shell } from 'electron';
 
-import { APP_BRAND } from '../brand';
+import { resolveRuntimeIdentity } from '../brand';
 import { createLogger } from '../logger';
+import type { TaskNotificationRuntime } from './task_notifications';
 
 const log = createLogger('notification-permissions');
 const execFileAsync = promisify(execFile);
@@ -43,7 +45,8 @@ let lastLoggedPermissionState: SystemNotificationPermissionState | null = null;
 let lastPermissionQueryFailure = '';
 
 function notificationAppId(): string {
-  return APP_BRAND.appId;
+  // Match both the source bundle's macOS identity and the AppUserModelID set at boot.
+  return resolveRuntimeIdentity(app.isPackaged).appId;
 }
 
 /** A delivered notification is stronger evidence than a stale preference file. */
@@ -91,7 +94,7 @@ export function permissionFromWindowsSetting(value: unknown): SystemNotification
   return 'unknown';
 }
 
-export function systemNotificationSettingsUrl(platform: NodeJS.Platform, appId: string): string | null {
+export function systemNotificationSettingsUrl(platform: NodeJS.Platform, appId = notificationAppId()): string | null {
   if (platform === 'darwin') {
     return `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=${encodeURIComponent(appId)}`;
   }
@@ -114,7 +117,7 @@ export interface WindowsNotificationPermissionProbe {
  * flags stay independently testable. AppUserModelIDs may contain an apostrophe;
  * PowerShell single-quoted literals escape it by doubling the character.
  */
-export function windowsNotificationPermissionProbe(appId: string): WindowsNotificationPermissionProbe {
+export function windowsNotificationPermissionProbe(appId = notificationAppId()): WindowsNotificationPermissionProbe {
   const safeAppId = appId.replace(/'/g, "''");
   const command = [
     `$notifier = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::CreateToastNotifier('${safeAppId}')`,
@@ -135,14 +138,86 @@ function macAddonPath(): string {
     : bundled;
 }
 
+type MacNotificationEvent = 'click' | 'dismiss' | 'denied' | 'failed';
+interface MacNotificationDelivery {
+  startNotifications: (handler: (event: MacNotificationEvent, id: string) => void) => void;
+  postNotification: (id: string, title: string, body: string) => void;
+}
+
+type NotificationDelivery = Pick<TaskNotificationRuntime, 'isSupported' | 'createNotification'>;
+
+function macAddon(): MacNotificationPermissionAddon & MacNotificationDelivery {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require(macAddonPath());
+}
+
+/** One shared delegate for task and contact clicks. Keep routing data out of the OS payload. */
+export function createMacNotificationDelivery(addon: MacNotificationDelivery): NotificationDelivery {
+  // Dismissing an ordinary banner need not emit a response. Bound retained closures.
+  const clicks = new Map<string, () => void>();
+  addon.startNotifications((event, id) => {
+    const click = clicks.get(id);
+    clicks.delete(id);
+    if (event === 'denied') markSystemNotificationFailed();
+    if (event === 'failed') log.warn('macOS notification request failed');
+    if (event === 'click' && click) {
+      try { click(); }
+      catch { log.warn('macOS notification click failed'); }
+    }
+  });
+  return {
+    isSupported: () => true,
+    createNotification: ({ title, body }) => {
+      let click: (() => void) | undefined;
+      return {
+        onClick: (listener) => { click = listener; },
+        show: () => {
+          const id = randomUUID();
+          if (click) clicks.set(id, click);
+          try { addon.postNotification(id, title, body); }
+          catch (error) { clicks.delete(id); throw error; }
+          if (clicks.size > 256) clicks.delete(clicks.keys().next().value);
+        },
+      };
+    },
+  };
+}
+
+/** Never initialize Electron's legacy presenter alongside UNUserNotificationCenter. */
+export function createSystemNotificationDelivery(): NotificationDelivery {
+  if (process.platform === 'darwin') {
+    try { return createMacNotificationDelivery(macAddon()); }
+    catch (error) {
+      logPermissionQueryFailure('macOS delivery initialization', error);
+      return {
+        isSupported: () => false,
+        createNotification: () => { throw new Error('macOS notification delivery unavailable'); },
+      };
+    }
+  }
+  return {
+    isSupported: () => Notification.isSupported(),
+    createNotification: (options) => {
+      const notification = new Notification(options);
+      notification.on('show', markSystemNotificationDelivered);
+      notification.on('failed', () => {
+        markSystemNotificationFailed();
+        log.warn('native notification rejected by OS');
+      });
+      return {
+        onClick: (listener) => { notification.on('click', listener); },
+        show: () => { notification.show(); },
+      };
+    },
+  };
+}
+
 async function queryMacPermission(): Promise<SystemNotificationPermissionState> {
   try {
     // This must run inside CogSeed itself. Reading com.apple.ncprefs is both
     // unreliable on current macOS releases and loses the process identity
     // that UNUserNotificationCenter uses for the per-app authorization row.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const addon = require(macAddonPath()) as MacNotificationPermissionAddon;
-    const state = permissionFromMacNativeState(await addon.getPermissionState());
+    const state = permissionFromMacNativeState(await macAddon().getPermissionState());
     lastPermissionQueryFailure = '';
     if (state === 'unknown' || state === 'not_determined') {
       return observedDeliveryState || state;
@@ -154,11 +229,11 @@ async function queryMacPermission(): Promise<SystemNotificationPermissionState> 
   }
 }
 
-async function queryWindowsPermission(appId: string): Promise<SystemNotificationPermissionState> {
+async function queryWindowsPermission(): Promise<SystemNotificationPermissionState> {
   // ToastNotifier.Setting is the Windows API that distinguishes app-level,
   // user-level, policy, and manifest blocking. Electron has already registered
   // this same AppUserModelID during startup.
-  const probe = windowsNotificationPermissionProbe(appId);
+  const probe = windowsNotificationPermissionProbe();
   try {
     const { stdout } = await execFileAsync(probe.file, probe.args, probe.options);
     const state = permissionFromWindowsSetting(String(stdout).trim());
@@ -172,16 +247,16 @@ async function queryWindowsPermission(appId: string): Promise<SystemNotification
 
 export async function getSystemNotificationPermission(): Promise<SystemNotificationPermission> {
   let result: SystemNotificationPermission;
-  if (!Notification.isSupported()) {
-    result = { state: 'unsupported', can_open_settings: false };
-  } else if (process.platform === 'darwin') {
+  if (process.platform === 'darwin') {
     result = {
       state: await queryMacPermission(),
       can_open_settings: true,
     };
+  } else if (!Notification.isSupported()) {
+    result = { state: 'unsupported', can_open_settings: false };
   } else if (process.platform === 'win32') {
     result = {
-      state: await queryWindowsPermission(notificationAppId()),
+      state: await queryWindowsPermission(),
       can_open_settings: true,
     };
   } else {
@@ -193,7 +268,7 @@ export async function getSystemNotificationPermission(): Promise<SystemNotificat
 }
 
 export async function openSystemNotificationSettings(): Promise<boolean> {
-  const url = systemNotificationSettingsUrl(process.platform, notificationAppId());
+  const url = systemNotificationSettingsUrl(process.platform);
   if (!url) return false;
 
   try {

@@ -2,13 +2,15 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { MAX_COMPOSER_REFERENCES } from '../../../shared/personal-bot-thread-contract';
 import type { AgentSummary } from '../api/agents';
 import type { WorkspaceMemberCandidate } from '../api/botWorkspaces';
+import type { ContactRecord } from '../api/contacts';
 import { listComposerReferences, type ComposerReference } from '../api/composer';
 import type { useI18n } from '../i18n';
 import { Checkbox, SharedButton, SharedField } from './SharedFormControls';
 import { SharedTabs } from './SharedPageParts';
 import type { Addressing, Edit } from './composerMentions';
+import { A2A_CONTACT_PREFIX } from './a2aComposeGuard';
 
-type Tab = 'agents' | 'skills' | 'artifacts' | 'assets';
+type Tab = 'agents' | 'contacts' | 'skills' | 'artifacts' | 'assets';
 type T = ReturnType<typeof useI18n>['t'];
 export type PickerState = Edit & { mode: 'members' | 'mentions'; query: string };
 type Skill = { id: string; name: string };
@@ -30,10 +32,10 @@ export function navigatePicker(event: React.KeyboardEvent, panel: HTMLElement | 
   return true;
 }
 
-export function ComposerPicker({ t, picker, owner, spaceId, agents, collaborators, addressing, onMember,
+export function ComposerPicker({ t, picker, owner, spaceId, agents, collaborators, contacts, addressing, onMember,
   onDone, onManage, skills, skillId, onSkill, references, onReference, availability, onRetry }: {
   t: T; picker: PickerState; owner: { agent_id: string; name: string }; spaceId: string | null;
-  agents: ReadonlyMap<string, AgentSummary>; collaborators: WorkspaceMemberCandidate[];
+  agents: ReadonlyMap<string, AgentSummary>; collaborators: WorkspaceMemberCandidate[]; contacts: ContactRecord[];
   addressing: Addressing; onMember: (id: string, name: string) => void; onDone: () => void; onManage?: () => void;
   skills: Skill[]; skillId: string; onSkill: (id: string) => void;
   references: ComposerReference[]; onReference: (ref: ComposerReference) => void;
@@ -60,8 +62,10 @@ export function ComposerPicker({ t, picker, owner, spaceId, agents, collaborator
   const matches = (name: string) => name.toLocaleLowerCase().includes(needle);
   const members = picker.mode === 'members';
   const ids = members ? [owner.agent_id, ...addressing.members] : [...new Set(addressing.marks.map(mark => mark.id))];
-  const tabs: Tab[] = spaceId ? ['agents', 'skills', 'artifacts', 'assets'] : ['agents', 'skills', 'assets'];
-  const searchLabel = t(tab === 'agents' ? 'agent_picker.search_placeholder' : 'agent_picker.search_' + tab + '_placeholder');
+  const tabs: Tab[] = ['agents', ...(contacts.length ? ['contacts' as const] : []),
+    ...(spaceId ? ['skills', 'artifacts', 'assets'] as const : ['skills', 'assets'] as const)];
+  const searchLabel = tab === 'contacts' ? t('contacts.search_placeholder', '搜索联系人')
+    : t(tab === 'agents' ? 'agent_picker.search_placeholder' : 'agent_picker.search_' + tab + '_placeholder');
   const rows: { key: string; group: string; name: string; detail: string; locked: boolean }[] = [{
     key: owner.agent_id, group: t('composer.members.group_owner'), name: owner.name,
     detail: t('rendererNext.collab.ownerHint'), locked: members,
@@ -97,7 +101,7 @@ export function ComposerPicker({ t, picker, owner, spaceId, agents, collaborator
   }, [tab, query, resources, availability, skills.length]);
   return <div ref={panel} className="bot-picker">
     <SharedTabs<Tab> label={t('rendererNext.workspaces.recipient')} value={tab} className="bot-picker-tabs"
-      items={tabs.map(value => ({ value, label: t('agent_picker.tab_' + value), attrs: { 'data-picker-tab': value } }))}
+      items={tabs.map(value => ({ value, label: value === 'contacts' ? t('contacts.tab.contacts', '联系人') : t('agent_picker.tab_' + value), attrs: { 'data-picker-tab': value } }))}
       onChange={value => { if (value !== tab) { setTab(value); setQuery(''); setResources(undefined); } requestAnimationFrame(focusSearch); }} />
     <SharedField id={id + '-search'} type="search" value={query} onChange={setQuery}
       placeholder={searchLabel} attrs={{ 'aria-label': searchLabel, autoComplete: 'off', 'data-picker-search': '' }}
@@ -116,6 +120,18 @@ export function ComposerPicker({ t, picker, owner, spaceId, agents, collaborator
           </label>
         </div>)}
         {!visible.length && <p data-composer-recipient-empty>{t('composer.members.no_match')}</p>}
+      </>}
+      {tab === 'contacts' && <>
+        {contacts.filter(contact => matches(contact.name)).map((contact, index) => {
+          const id = A2A_CONTACT_PREFIX + contact.userId;
+          return <label className="picker-row" key={id} title={contact.assistantAgentId || contact.defaultAgentId || contact.name}>
+            <span className="picker-check"><Checkbox id={id + '-row-' + index} label={contact.name}
+              value={addressing.marks.some(mark => mark.id === id)} onChange={() => onMember(id, contact.name)}
+              attrs={{ 'data-picker-choice': '', 'data-composer-recipient-option': id }} /></span>
+            <span className="picker-description"><strong>{contact.name}</strong><small>{t('composer.a2a.recipient_external', '外部联系人')}</small></span>
+          </label>;
+        })}
+        {!contacts.some(contact => matches(contact.name)) && <p>{t('contacts.search_placeholder', '搜索联系人')}</p>}
       </>}
       {tab === 'skills' && <>
         {choices.map(item => <div className="picker-row" key={item.id}>

@@ -9,8 +9,8 @@ vi.mock('../../../../src/main/features/local_agents/runner', () => ({
   run: mocks.cli,
   supportsNoTools: (cli: string) => cli === 'claude',
 }));
-vi.mock('../../../../src/main/features/recall/capture-model-budget', () => ({ withCaptureModelBudget: mocks.budget, recordCaptureModelOutcome: mocks.outcome }));
-import { runRecallCaptureModel } from '../../../../src/main/features/recall/capture-model-routing';
+vi.mock('../../../../src/main/features/cognition/capture-model-budget', () => ({ withCaptureModelBudget: mocks.budget, recordCaptureModelOutcome: mocks.outcome }));
+import { runRecallCaptureModel } from '../../../../src/main/features/cognition/capture-model-routing';
 const routes = [{ provider: 'openai', model: 'first' }, { provider: 'anthropic', model: 'second' }];
 const options = { sessionId: 'memory-test', systemPrompt: 'analyze', message: 'source', modelCandidates: routes };
 const success = { text: 'complete response', meta: { aborted: false } };

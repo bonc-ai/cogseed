@@ -28,14 +28,17 @@ import { buildAgentSubmissionManifest } from './agent-submission-request';
 import {
   stageAgent, type AgentStaging, type AgentStagingSources,
 } from './agent-staging';
-import { missingDeclarations, termsStale, type DeclarationKind } from './declarations';
 import type { IdentityGateResult } from './identity';
+import {
+  confirmContributionPreview, submitConfirmedContribution,
+  type ConfirmResult, type SubmitResult,
+} from './flow';
 import { buildPackage } from './package';
 import { buildPreview, type PreviewManifest } from './preview';
 import {
-  createSession, endSession, getSession, type ContributionSession,
+  createSession, getSession, invalidate, type ContributionSession,
 } from './session';
-import type { ContributionTerms, TermsState } from './terms';
+import type { TermsState } from './terms';
 import { isHigherSemVer, parseSemVer } from './version';
 
 /** 外部能力。真实实现由 `ipc/contribution.ts` 注入。 */
@@ -124,14 +127,7 @@ export async function startAgentContribution(uid: string, agentId: string, deps:
   };
 }
 
-export type ConfirmResult =
-  | { confirmed: true }
-  | { confirmed: false; reason: 'declarations_missing'; missing: DeclarationKind[] }
-  | { confirmed: false; reason: 'terms_stale'; terms_state: TermsState }
-  | { confirmed: false; reason: 'digest_mismatch'; preview: PreviewManifest }
-  | { confirmed: false; reason: 'package_limits'; violations: ReturnType<typeof checkPackageLimits> }
-  /** 预览里有可能含本机信息的位置，用户还没明确确认已看过。 */
-  | { confirmed: false; reason: 'hints_unacknowledged'; count: number };
+export type { ConfirmResult, SubmitResult } from './flow';
 
 function requireAgentSession(uid: string, token: string): ContributionSession {
   const session = getSession(uid, token);
@@ -148,36 +144,24 @@ export async function confirmAgentPreview(
   opts: { acknowledgeHints?: boolean } = {},
 ): Promise<ConfirmResult> {
   const session = requireAgentSession(uid, token);
-  if (session.agent!.admission?.outcome !== 'pass') throw new Error('admission not passed');
-
-  const missing = missingDeclarations(session.declarations);
-  if (missing.length) return { confirmed: false, reason: 'declarations_missing', missing };
-
-  // Content that may carry local paths or credential-like text is sent only after the user has
-  // said they looked at those spots. Nothing is rewritten for them: what they confirm is what goes.
-  const hintCount = session.agent!.hints.length;
-  if (hintCount > 0 && opts.acknowledgeHints !== true) return { confirmed: false, reason: 'hints_unacknowledged', count: hintCount };
-
-  const termsState = await deps.fetchTerms();
-  const currentTerms: ContributionTerms | null = termsState.status === 'open' ? termsState.terms : null;
-  if (termsStale(session.declarations.terms, currentTerms)) {
-    session.declarations.terms = null;
-    return { confirmed: false, reason: 'terms_stale', terms_state: termsState };
-  }
-
-  const current = buildPreview(session.staging);
-  if (!digest || digest !== current.digest) return { confirmed: false, reason: 'digest_mismatch', preview: current };
-
   const limits = deps.limits ?? DEFAULT_PACKAGE_LIMITS;
-  // 不让 buildPackage 自行按压缩后上限抛错：统一交给 checkPackageLimits 判定，才能给出真实数值
-  const pkg = buildPackage(session.staging, current, { maxCompressedBytes: Number.MAX_SAFE_INTEGER });
-  const violations = checkPackageLimits(pkg.stats, limits);
-  if (violations.length) return { confirmed: false, reason: 'package_limits', violations };
-
-  session.confirmedPreview = current;
-  session.confirmedPackage = pkg;
-  session.idempotencyKey = deps.newIdempotencyKey();
-  return { confirmed: true };
+  return confirmContributionPreview(session, session.agent!.admission, digest, deps.fetchTerms, {
+    precheck: (current) => {
+      // Content that may carry local paths or credential-like text is sent only after the user
+      // has said they looked at those spots. Nothing is rewritten for them: what they confirm is what goes.
+      const hintCount = current.agent!.hints.length;
+      if (hintCount > 0 && opts.acknowledgeHints !== true) {
+        return { confirmed: false, reason: 'hints_unacknowledged', count: hintCount };
+      }
+      return null;
+    },
+    accept: (current, preview) => {
+      const pkg = buildPackage(current.staging, preview, { maxCompressedBytes: Number.MAX_SAFE_INTEGER });
+      const violations = checkPackageLimits(pkg.stats, limits);
+      if (violations.length) return { confirmed: false, reason: 'package_limits', violations };
+      return { ok: true, snapshot: pkg, idempotencyKey: deps.newIdempotencyKey() };
+    },
+  });
 }
 
 export interface SubmitPayload {
@@ -187,67 +171,70 @@ export interface SubmitPayload {
   replaceConfirmed?: boolean;
 }
 
-export type SubmitResult =
-  | { ok: true; delivery: 'arrived'; result: unknown }
-  | { ok: false; reason: string; [extra: string]: unknown }
-  /** 网络/接口错误，原样交给 IPC 层转成可渲染错误；保留幂等键与字节，可同键重试。 */
-  | { ok: false; apiError: unknown };
-
 export async function submitAgentContribution(
   uid: string, token: string, payload: SubmitPayload, deps: AgentContributionDeps,
 ): Promise<SubmitResult> {
   const session = requireAgentSession(uid, token);
-  if (!session.confirmedPreview || !session.confirmedPackage || !session.idempotencyKey) {
-    throw new Error('preview_not_confirmed');
-  }
-  const now = buildPreview(session.staging);
-  if (now.digest !== session.confirmedPreview.digest) return { ok: false, reason: 'snapshot_drift' };
+  const target = payload.targetContentId;
+  return submitConfirmedContribution({
+    uid, token, session,
+    deps: { gateIdentity: deps.gateIdentity, createSubmission: deps.createSubmission },
+    prepare: async (identity) => {
+      if (!parseSemVer(payload.version)) return { ok: false, reason: 'invalid_semver' };
+      if (target) {
+        const targetState = deps.contributionTarget(uid, identity.accountId, target);
+        if (!targetState?.currentVersion) return { ok: false, reason: 'target_version_unavailable' };
+        if (!isHigherSemVer(payload.version, targetState.currentVersion)) {
+          return { ok: false, reason: 'version_not_higher', current_version: targetState.currentVersion };
+        }
+        if (targetState.pendingSubmissionId && payload.replaceConfirmed !== true) {
+          return { ok: false, reason: 'replacement_confirmation_required' };
+        }
+      }
 
-  const identity = await deps.gateIdentity(uid);
-  if (identity.outcome !== 'ready' || !identity.accountId) return { ok: false, reason: identity.reason ?? 'identity_unavailable' };
-
-  if (!parseSemVer(payload.version)) return { ok: false, reason: 'invalid_semver' };
-  if (payload.targetContentId) {
-    const target = deps.contributionTarget(uid, identity.accountId, payload.targetContentId);
-    if (!target?.currentVersion) return { ok: false, reason: 'target_version_unavailable' };
-    if (!isHigherSemVer(payload.version, target.currentVersion)) {
-      return { ok: false, reason: 'version_not_higher', current_version: target.currentVersion };
-    }
-    if (target.pendingSubmissionId && payload.replaceConfirmed !== true) {
-      return { ok: false, reason: 'replacement_confirmation_required' };
-    }
-  }
-
-  const agentJson = JSON.parse(fs.readFileSync(path.join(session.staging.dir, 'agent.json'), 'utf8')) as Record<string, unknown>;
-  const manifest = buildAgentSubmissionManifest({
-    agent: agentJson,
-    declarations: session.declarations as unknown as Record<string, unknown>,
-    fileList: session.confirmedPackage.fileList,
-    // 阻断项已在准入阶段拦下，能走到这里的 blocking 恒为空；与 Skill 的 checker.version 同源
-    localCheck: { checker: { side: 'client', version: deps.clientVersion() }, blocking: [], warnings: [] },
-    localAgentId: deps.localAgentUuid(uid, identity.accountId, session.staging.sourceSkillId),
-    packageDigest: session.confirmedPackage.digest,
-    packageSize: session.confirmedPackage.size,
-    targetContentId: payload.targetContentId,
-    version: payload.version,
+      const agentJson = JSON.parse(fs.readFileSync(path.join(session.staging.dir, 'agent.json'), 'utf8')) as Record<string, unknown>;
+      const manifest = buildAgentSubmissionManifest({
+        agent: agentJson,
+        declarations: session.declarations as unknown as Record<string, unknown>,
+        fileList: session.confirmedPackage!.fileList,
+        // 阻断项已在准入阶段拦下，能走到这里的 blocking 恒为空；与 Skill 的 checker.version 同源
+        localCheck: { checker: { side: 'client', version: deps.clientVersion() }, blocking: [], warnings: [] },
+        localAgentId: deps.localAgentUuid(uid, identity.accountId, session.staging.sourceSkillId),
+        packageDigest: session.confirmedPackage!.digest,
+        packageSize: session.confirmedPackage!.size,
+        targetContentId: target,
+        version: payload.version,
+      });
+      return { ok: true, manifest: manifest as unknown as Record<string, unknown> };
+    },
   });
+}
 
-  const controller = new AbortController();
-  session.uploadController = controller;
-  try {
-    const result = await deps.createSubmission(uid, {
-      idempotencyKey: session.idempotencyKey,
-      manifest,
-      packageBytes: session.confirmedPackage.bytes,
-      signal: controller.signal,
-    });
-    session.uploadController = null;
-    await endSession(uid, token);
-    return { ok: true, delivery: 'arrived', result };
-  } catch (err) {
-    const cancelled = session.uploadController?.signal.aborted === true;
-    session.uploadController = null;
-    if (cancelled) return { ok: false, reason: 'upload_cancelled', retryable: true, delivery: 'not_confirmed' };
-    return { ok: false, apiError: err };
-  }
+/** Re-run Agent admission after the staging copy changed, keeping the same token. */
+export async function recheckAgentContribution(uid: string, token: string, deps: AgentContributionDeps) {
+  const session = requireAgentSession(uid, token);
+  invalidate(session);
+  const staging = session.agent!.staging;
+  const admission = await admitAgentContribution(staging, {
+    ...deps.admission, limits: deps.limits ?? deps.admission?.limits,
+  });
+  session.agent!.admission = admission;
+  const preview = admission.outcome === 'pass' ? buildPreview(session.staging) : null;
+  const hints = preview
+    ? scanFilesForHints(preview.files, (rel) => fs.readFileSync(path.join(staging.dir, ...rel.split('/'))))
+    : [];
+  session.agent!.hints = hints;
+  return {
+    admission,
+    preview,
+    hints,
+    handled: staging.handled,
+    bundledSkills: staging.bundledSkills,
+    hubRefs: staging.hubRefs,
+    builtinRefs: staging.builtinRefs,
+    hubRefNames: Object.fromEntries(staging.hubRefs.flatMap((id) => {
+      const name = deps.skillDisplayName?.(uid, id);
+      return name ? [[id, name]] : [];
+    })),
+  };
 }

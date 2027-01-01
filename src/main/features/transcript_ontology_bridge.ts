@@ -26,7 +26,7 @@ import { loadEntries as loadMemoryEntries } from './memory';
 import { ontologyMdVisibleToTask } from './cognition/ontology-md/standing';
 import { listOntologiesMd, readOntologyMd } from './cognition/ontology-md/store';
 import { safeMdReadRefId } from './cognition/ontology-md/ref-id';
-import { loadOntologyTaxonomy } from './recall/ontology-taxonomy';
+import { loadOntologyTaxonomy } from './cognition/ontology-taxonomy';
 import {
   collectTemplateFileFields,
   isTemplateFileText,

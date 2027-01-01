@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 describe('P3 Feature Flags & P3-1 Hybrid Retrieval', () => {
-  it('defaults all 5 P3 flags to false and resolves user config < env < explicit overrides', async () => {
+  it('defaults active P3 flags to true and resolves user config < env < explicit overrides', async () => {
     const {
       DEFAULT_P3_FEATURE_FLAGS,
       P3_FEATURE_FLAG_ENV_KEYS,
@@ -33,48 +33,46 @@ describe('P3 Feature Flags & P3-1 Hybrid Retrieval', () => {
     const paths = await import('../../../../src/main/paths');
 
     expect(DEFAULT_P3_FEATURE_FLAGS).toEqual({
-      hybridRetrieval: false,
-      scanVectorClustering: false,
-      bayesianObservation: false,
-      confidenceCalibration: false,
-      localIntentRouter: false,
+      hybridRetrieval: true,
+      scanVectorClustering: true,
+      bayesianObservation: true,
     });
     expect(resolveP3FeatureFlags(undefined, { env: {} })).toEqual(DEFAULT_P3_FEATURE_FLAGS);
-    expect(isP3FeatureEnabled('hybridRetrieval', undefined, { env: {} })).toBe(false);
+    expect(isP3FeatureEnabled('hybridRetrieval', undefined, { env: {} })).toBe(true);
 
-    // User config enables hybridRetrieval and scanVectorClustering
+    // User config disables hybridRetrieval and scanVectorClustering; unknown legacy keys are ignored safely
     const localCfgDir = paths.userLocalConfigDir(UID);
     fs.mkdirSync(localCfgDir, { recursive: true });
     fs.writeFileSync(
       path.join(localCfgDir, 'p3-feature-flags.json'),
-      JSON.stringify({ flags: { hybridRetrieval: true, scanVectorClustering: true } }),
+      JSON.stringify({ flags: { hybridRetrieval: false, scanVectorClustering: false, confidenceCalibration: true } }),
       'utf8',
     );
-    expect(resolveP3FeatureFlags(undefined, { userId: UID, env: {} })).toMatchObject({
-      hybridRetrieval: true,
-      scanVectorClustering: true,
-      bayesianObservation: false,
+    expect(resolveP3FeatureFlags(undefined, { userId: UID, env: {} })).toEqual({
+      hybridRetrieval: false,
+      scanVectorClustering: false,
+      bayesianObservation: true,
     });
 
     // Env overrides user config
     const envFlags = resolveP3FeatureFlags(undefined, {
       userId: UID,
       env: {
-        [P3_FEATURE_FLAG_ENV_KEYS.hybridRetrieval]: 'false',
-        [P3_FEATURE_FLAG_ENV_KEYS.bayesianObservation]: '1',
+        [P3_FEATURE_FLAG_ENV_KEYS.hybridRetrieval]: 'true',
+        [P3_FEATURE_FLAG_ENV_KEYS.bayesianObservation]: '0',
       },
     });
-    expect(envFlags.hybridRetrieval).toBe(false);
-    expect(envFlags.scanVectorClustering).toBe(true);
-    expect(envFlags.bayesianObservation).toBe(true);
+    expect(envFlags.hybridRetrieval).toBe(true);
+    expect(envFlags.scanVectorClustering).toBe(false);
+    expect(envFlags.bayesianObservation).toBe(false);
 
     // Explicit overrides win over both user config and env
     const explicit = resolveP3FeatureFlags(
-      { hybridRetrieval: true, bayesianObservation: false },
-      { userId: UID, env: { [P3_FEATURE_FLAG_ENV_KEYS.hybridRetrieval]: '0', [P3_FEATURE_FLAG_ENV_KEYS.bayesianObservation]: 'true' } },
+      { hybridRetrieval: false, bayesianObservation: true },
+      { userId: UID, env: { [P3_FEATURE_FLAG_ENV_KEYS.hybridRetrieval]: '1', [P3_FEATURE_FLAG_ENV_KEYS.bayesianObservation]: 'false' } },
     );
-    expect(explicit.hybridRetrieval).toBe(true);
-    expect(explicit.bayesianObservation).toBe(false);
+    expect(explicit.hybridRetrieval).toBe(false);
+    expect(explicit.bayesianObservation).toBe(true);
   });
 
   it('combines BM25 + embeddings + RRF(k=60) + 1–2 hop wikilink graph diffusion + MMR, falling back cleanly when embeddings fail', async () => {
@@ -307,5 +305,51 @@ Beta 专属规则 [[共享桥梁]]。
     expect(rpRes.pointers.map((p) => p.moduleId)).toEqual(['personal']);
     expect(JSON.stringify(rpRes)).not.toContain(SECRET_TITLE);
     expect(JSON.stringify(rpRes)).not.toContain(OTHER_PROJ_TITLE);
+
+    // 4. beforeTurn semantic pointer path enforces strict short timeout and degrades cleanly to sync BM25+graph
+    const { DEFAULT_BEFORE_TURN_SEMANTIC_TIMEOUT_MS } = await import('../../../../src/main/features/cognition/ontology-md/rule-pointers');
+    expect(DEFAULT_BEFORE_TURN_SEMANTIC_TIMEOUT_MS).toBeLessThanOrEqual(500);
+    const stalledEmbed = () => new Promise<Array<number[] | null>>(() => { /* intentionally stalls past timeout */ });
+    const startedAt = Date.now();
+    const timedOutRes = await selectApplicableRulePointersWithSemantic(UID, '触发 共享桥梁', scopeCtx, {
+      embedTexts: stalledEmbed,
+      semanticTimeoutMs: 40,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(timedOutRes.semanticDegraded).toBe(true);
+    expect(timedOutRes.pointers.map((p) => p.moduleId)).toEqual(['personal']);
+
+    // 5. Lightweight greeting/ack turns short-circuit without invoking embedTexts, and bot-scoped
+    //    rules from another bot never leak into hybrid L1.5 pointers.
+    const { mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await mutateOntologyMd(UID, 'personal', {
+      kind: 'upsertRule',
+      title: '其他Bot专属秘密规范',
+      condition: 'bot=bot-other; 触发 共享桥梁 时',
+      body: '只能给 bot-other 使用的 共享桥梁 规则。',
+    }, { expectedVersion: 1, actor: 'user', summary: 'add bot-scoped rule' });
+
+    let embedCalls = 0;
+    const countingEmbed = async (texts: readonly string[]) => {
+      embedCalls += 1;
+      return texts.map(() => [1, 0, 0]);
+    };
+
+    const greetingRes = await selectApplicableRulePointersWithSemantic(UID, '你好', { agentId: 'bot-self' }, {
+      p3Flags: p3On,
+      embedTexts: countingEmbed,
+    });
+    expect(embedCalls).toBe(0);
+    expect(greetingRes.semanticPointers).toEqual([]);
+
+    const scopedRes = await selectApplicableRulePointersWithSemantic(UID, '触发 共享桥梁', {
+      projectId: 'proj-alpha',
+      agentId: 'bot-self',
+    }, {
+      p3Flags: p3On,
+      embedTexts: countingEmbed,
+    });
+    expect(embedCalls).toBe(1);
+    expect(JSON.stringify(scopedRes)).not.toContain('其他Bot专属秘密规范');
   });
 });

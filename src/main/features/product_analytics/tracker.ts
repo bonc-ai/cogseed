@@ -11,8 +11,8 @@ import { randomUUID } from 'node:crypto';
 
 import { createLogger } from '../../logger';
 import { isAnonymousLocalId } from '../users';
-import { listInjectionReceipts, type InjectionReceipt } from '../recall/injection-receipt';
-import { listAppliedUsageReceipts, listAssetUsageReceipts, type AssetUsageReceipt } from '../recall/asset-usage-receipt';
+import { listInjectionReceipts, type InjectionReceipt } from '../cognition/injection-receipt';
+import { listAppliedUsageReceipts, listAssetUsageReceipts, type AssetUsageReceipt } from '../cognition/asset-usage-receipt';
 import { listOntologyQueryReadReceipts, type OntologyQueryReadRef } from '../cognition/ontology-shared/query-receipt';
 import { listOntologyUsageReceipts, type OntologyUsageReceipt } from '../cognition/ontology-shared/usage-receipt';
 import type { TaskTerminalEvent, TaskTerminalStatus } from '../group_chat/bus';
@@ -172,7 +172,7 @@ export async function noteRunTerminal(event: TaskTerminalEvent): Promise<void> {
     startState.terminalClaimed = true;
     const started = await startState.promise;
     if (!started) {
-      log.warn('terminal skipped because start was suppressed', { runId: runRef, status: event.status });
+      log.debug('terminal skipped because start was suppressed', { runId: runRef, status: event.status });
       return;
     }
     // 决策即授权快照：开始已经发出，这里不再重读 consent——撤权再拦一次只会把已发出的开始

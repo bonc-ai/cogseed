@@ -41,7 +41,7 @@ async function modules() {
     import('../../../../src/main/features/chats'),
     import('../../../../src/main/features/user_workspace'),
     import('../../../../src/main/features/group_chat/conv_workspace'),
-    import('../../../../src/main/features/recall/persisted-result-content'),
+    import('../../../../src/main/features/cognition/persisted-result-content'),
     import('../../../../src/main/util/project-layout'),
     import('../../../../src/main/paths'),
     import('../../../../src/main/storage'),
@@ -165,17 +165,17 @@ describe('persisted result workspace authorization', () => {
     const message = { id: 'scoped-reply', from: 'commander', turn_id: 'scoped-task', turn_end: true,
       text: 'The deliverable is available.', produced: [m.file] };
     await m.storage.appendJsonlAtomic(m.layout.conversationMessageFile(UID, m.cid), message);
-    const injections = await import('../../../../src/main/features/recall/injection-receipt');
+    const injections = await import('../../../../src/main/features/cognition/injection-receipt');
     await injections.recordInjectionReceipt(UID, { taskRunId: 'scoped-task', projectionId: 'scoped-projection',
       assetId: 'asset-synthetic', assetVersion: '1', messageId: message.id, boundary: 'real', status: 'injected' });
-    const claims = await import('../../../../src/main/features/recall/asset-usage-claim');
+    const claims = await import('../../../../src/main/features/cognition/asset-usage-claim');
     const receipts = await claims.finalizeAssetUsageClaims(UID, { cid: m.cid, taskRunId: message.turn_id, messageId: message.id,
       claims: [{ assetId: 'asset-synthetic', assetVersion: '1', outputExcerpt: BODY }] });
     expect(receipts).toEqual([expect.objectContaining({ status: 'applied', resultCoverage: { complete: true, totalFiles: 1, readableFiles: 1 },
       outputEvidence: { refId: expect.stringMatching(/^result-/), start: expect.any(Number), end: expect.any(Number) } })]);
 
     const executions = await import('../../../../src/main/features/execution-records');
-    const executionResults = await import('../../../../src/main/features/recall/execution-result-content');
+    const executionResults = await import('../../../../src/main/features/cognition/execution-result-content');
     await executions.create(UID, { executionId: 'turn-scoped-task', kind: 'core-agent', sessionId: 'synthetic-session',
       conversationId: m.cid, agentId: 'commander', boundary: 'real', permissionMode: 'read-only', bindResultMessage: true });
     await executions.complete(UID, 'turn-scoped-task', { status: 'completed', output: message.text });

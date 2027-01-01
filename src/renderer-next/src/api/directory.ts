@@ -38,8 +38,8 @@ const addToShelfContract = {
   result: z.object({ bot: personalBotListBotsContract.result.shape.bots.element }),
 } as const;
 
-export async function addBotToShelf(agentId: string) {
-  return (await invokeContract(addToShelfContract, { agentId })).bot;
+export async function addBotToShelf(agentId: string, requestId?: string) {
+  return (await invokeContract(addToShelfContract, { agentId, requestId })).bot;
 }
 
 export async function readThreadPage(assistantId: string, filter: ThreadFilter, cursor?: string, conversationId?: string) {

@@ -395,6 +395,12 @@ export const userMetacognitionMigrationMarkerFile = (uid: string) =>
 /** 旧版 JSON 本体（cognition-store.json）迁移到 Markdown-first ONTOLOGY.md 后的标记。 */
 export const userOntologyMdMigrationMarkerFile = (uid: string) =>
   path.join(userLocalRoot(uid), 'migrations', 'ontology-md-v1.json');
+/** 旧版 KSTAR 4 表复盘 / 待审批候选 / 旧 KSTAR 技能凭证一次性迁移到 BOT 单轨后的标记。 */
+export const userKstarEnvelopeCutoverMarkerFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'migrations', 'kstar-envelope-cutover-v1.json');
+/** 旧版 `evolutionMode === 'kstar'` 已发布技能版本的防篡改转正凭证。 */
+export const userKstarSkillGrandfatherFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'skills', 'kstar-legacy-grandfathered.json');
 
 // Evidence-backed reusable working patterns. This is separate from the terse
 // USER.md/MEMORY.md stores and from personal-ontology groups: cognition owns

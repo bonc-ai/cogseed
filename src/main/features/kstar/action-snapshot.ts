@@ -18,7 +18,22 @@ import {
   type KstarForecastKnowledge,
   type LegacyKstarForecastKnowledge,
 } from '../cogseed_runtime/kernel/kstar-forecast';
-import type { WorldModelForecast } from '../recall/world-model-types';
+
+export interface ActionSnapshotForecastView {
+  aHat: { plan: string[]; expectedTools: string[]; expectedActors: string[] };
+  rHat: { summary: string; acceptanceSignals: string[]; predictedFiles: string[] };
+  predictedRisks: string[];
+  knowledge?: KstarForecastKnowledge;
+  knowledgeDeclarations?: Array<{
+    snapshotId: string;
+    seq: number;
+    envelopeSequence?: number;
+    instance: KstarActionSnapshot['instance'];
+    knowledgePin: KstarActionSnapshot['knowledgePin'];
+    frozenAt: string;
+  }>;
+  forecastCreatedAt?: string;
+}
 
 export interface KstarActionSnapshot {
   schemaVersion: 1;
@@ -188,7 +203,7 @@ export async function listActionSnapshotsByTaskRef(
  *
  *  一个任务可以有多步行动，每步各自冻结预期。只取首条会让后续行动的
  *  预期写了却从不参与比对，ΔA 只能覆盖第一步；这里按 seq 顺序合并。 */
-export function forecastFromSnapshots(snapshots: readonly KstarActionSnapshot[]): WorldModelForecast | undefined {
+export function forecastFromSnapshots(snapshots: readonly KstarActionSnapshot[]): ActionSnapshotForecastView | undefined {
   const ordered = [...snapshots].sort((a, b) => a.seq - b.seq);
   const first = ordered[0];
   if (!first) return undefined;
@@ -218,7 +233,7 @@ export function forecastFromSnapshots(snapshots: readonly KstarActionSnapshot[])
 }
 
 /** 单条封装的兼容入口。 */
-export function forecastFromSnapshot(snapshot: KstarActionSnapshot): WorldModelForecast {
+export function forecastFromSnapshot(snapshot: KstarActionSnapshot): ActionSnapshotForecastView {
   return forecastFromSnapshots([snapshot])!;
 }
 

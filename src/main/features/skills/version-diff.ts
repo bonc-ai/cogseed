@@ -65,6 +65,16 @@ function lineDiff(before: string, after: string): { lines?: SkillDiffLine[]; tru
   return { lines };
 }
 
+function diffFileContent(
+  prior: SkillSnapshotFile | undefined,
+  next: SkillSnapshotFile | undefined,
+): { lines?: SkillDiffLine[]; truncated?: boolean } {
+  if (prior?.encoding === 'base64' || next?.encoding === 'base64') {
+    return { truncated: true };
+  }
+  return lineDiff(prior?.content ?? '', next?.content ?? '');
+}
+
 export function diffSkillTrees(
   beforeFiles: ReadonlyArray<SkillSnapshotFile>,
   afterFiles: ReadonlyArray<SkillSnapshotFile>,
@@ -80,10 +90,10 @@ export function diffSkillTrees(
     const next = right.get(path);
     if (!prior && next) {
       result.added += 1;
-      result.files.push({ path, status: 'added', afterHash: next.contentHash, ...lineDiff('', next.content) });
+      result.files.push({ path, status: 'added', afterHash: next.contentHash, ...diffFileContent(undefined, next) });
     } else if (prior && !next) {
       result.deleted += 1;
-      result.files.push({ path, status: 'deleted', beforeHash: prior.contentHash, ...lineDiff(prior.content, '') });
+      result.files.push({ path, status: 'deleted', beforeHash: prior.contentHash, ...diffFileContent(prior, undefined) });
     } else if (prior && next && prior.contentHash !== next.contentHash) {
       result.modified += 1;
       result.files.push({
@@ -91,7 +101,7 @@ export function diffSkillTrees(
         status: 'modified',
         beforeHash: prior.contentHash,
         afterHash: next.contentHash,
-        ...lineDiff(prior.content, next.content),
+        ...diffFileContent(prior, next),
       });
     } else {
       result.unchanged += 1;

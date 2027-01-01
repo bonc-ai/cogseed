@@ -6,7 +6,7 @@ import {
   nowIso, genUserId, genId12, safeId,
   readJson, readJsonSync, writeJson, writeJsonSync,
   writeTextAtomicSync, appendJsonl, appendJsonlAtomic,
-  invalidateLineCount, readJsonl, readJsonlPage, readJsonlWindow, __storageTestHooks,
+  findJsonlRecord, appendJsonlByIdIdempotent, invalidateLineCount, readJsonl, readJsonlIdMatches, readJsonlPage, readJsonlWindow, __storageTestHooks,
 } from '../../src/main/storage';
 
 let tmpDir: string;
@@ -278,4 +278,40 @@ describe('storage › appendJsonlAtomic', () => {
     const r = await appendJsonlAtomic(p, { i: 1 });
     expect(r.msgIndex).toBe(0);
   });
+});
+
+it('recovers older than 100,000 records, preserves tombstones and serializes concurrent long-history writes', async () => {
+  const file = path.join(tmpDir, 'history.jsonl');
+  const old = { id: 'old', text: '已删除', deleted_at: 'then' };
+  fs.writeFileSync(file, JSON.stringify(old) + '\n' + '{"id":"later"}\n'.repeat(100001));
+  expect(await findJsonlRecord<typeof old>(file, row => row.id === 'old')).toEqual(old);
+  const replay = await appendJsonlByIdIdempotent(file, { id: 'old' });
+  expect(replay).toMatchObject({ inserted: false, record: old, msgIndex: 0 });
+  const writes = await Promise.all([1, 2].map(() => appendJsonlByIdIdempotent(file, { id: 'new' })));
+  expect(writes.filter(x => x.inserted)).toHaveLength(1);
+  expect(writes.map(x => x.msgIndex)).toEqual([100002, 100002]);
+  fs.appendFileSync(file, 'not json\n');
+  await expect(findJsonlRecord(file, () => false)).rejects.toThrow('invalid JSONL');
+});
+
+it('detects ambiguous imported ids without mistaking nested references for deliveries', async () => {
+  const file = path.join(tmpDir, 'delivery.jsonl');
+  expect(await readJsonlIdMatches(file, 'old')).toEqual([]);
+  const large = { id: 'other', message: '测'.repeat(66000), reference: { id: 'old' } };
+  fs.writeFileSync(file, JSON.stringify(large) + '\n{"id":"\\u006fld","deleted_at":"then"}\r\n');
+  const deleted = { id: 'old', deleted_at: 'then' };
+  expect(await readJsonlIdMatches(file, 'old')).toEqual([deleted]);
+  expect(await appendJsonlByIdIdempotent(file, { id: 'old' })).toMatchObject({ inserted: false, msgIndex: 1 });
+  fs.appendFileSync(file, '{"id":"old"}');
+  expect(await readJsonlIdMatches(file, 'old')).toEqual([deleted, { id: 'old' }]);
+  const replay = await appendJsonlByIdIdempotent(file, { id: 'new' }, undefined, undefined, undefined,
+    row => row.id === 'other');
+  expect(replay).toMatchObject({ inserted: false, msgIndex: 0 });
+});
+
+it('preserves an imported last line without a trailing newline during idempotent append', async () => {
+  const file = path.join(tmpDir, 'import.jsonl');
+  fs.writeFileSync(file, '{"id":"last","text":"末行"}');
+  await appendJsonlByIdIdempotent(file, { id: 'next' });
+  expect(await readJsonl(file, 0)).toEqual([{ id: 'last', text: '末行' }, { id: 'next' }]);
 });

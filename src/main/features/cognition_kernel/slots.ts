@@ -221,8 +221,8 @@ export async function resolveAssetSlots(
   const bound: AssetSlotBound[] = [];
   const missing: AssetSlotMissing[] = [];
   if (!slots.length) return { bound, missing };
-  const { listAbilityAssets } = await import('../recall/asset-service');
-  const { filterRecallAssetsForAgentRead } = await import('../recall/prompt-injection');
+  const { listAbilityAssets } = await import('../cognition/asset-service');
+  const { filterRecallAssetsForAgentRead } = await import('../cognition/asset-read-filter');
   const assets = (await listAbilityAssets(uid)).filter(a => a.status === 'active');
   let eligibleIds: Set<string> | undefined;
   try {

@@ -2,7 +2,7 @@
  * real human source, full-preview decision and atomic creation authority. */
 import type { AgentTool, ToolContext } from '#core-agent';
 import { createCognition, type CognitionCreateInput } from '../../features/cognition/create-service';
-import type { CognitionEditHost } from '../../features/cognition/edit-service';
+import type { OntologyMdLoopHost } from '../../features/cognition/ontology-md/edit-service';
 import { OntologyError } from '../../features/cognition/ontology-primitives';
 import { executeOntologyMdTool, ontologyMdToolSchema } from './ontology-md-tool-input';
 
@@ -15,7 +15,7 @@ const recordFields = {
   reference: ['moduleId', 'targetModuleId', 'versionPolicy'],
 };
 
-export function createCognitionCreateTools(host: CognitionEditHost): AgentTool[] {
+export function createCognitionCreateTools(host: OntologyMdLoopHost): AgentTool[] {
   return [{
     name: 'create_cognition',
     description: '按本人明确要求创建本体（target=ontology，传 ontologyMd）或技能包（target=skill，沿用原授权）。先查已有目标，有则用 edit_cognition。宿主展示变更请求确认。新建本体时将全部偏好和规则正文一次传入 create_ontology 的 rules 数组，勿建空壳。遇 target_confirmation_required 停止换名重试，用 confirmationRequired.promptQuestion 询问名称、范围或复用目标。遇 duplicate_ontology_title 用 edit_cognition 更新 existingOntologyId。默认 apply_if_authorized，明确只预览用 propose。仅 applied 且有真实 ID 和版本才可报告已保存，规则还须确认 ruleCount>0 或对应正文已写入。拒绝、取消或仅写策略笔记须说明未成为正式规则。',

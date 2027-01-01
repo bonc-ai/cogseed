@@ -82,35 +82,6 @@ describe('轻量 RunTrace 轨迹与日常自评降级', () => {
     expect(rows[1]).toMatchObject({ kind: 'user_reaction', reaction: 'rejected' });
   });
 
-  it('skips background LLM self-review refinement on routine turns without requirement, forecast, or tool failures', async () => {
-    const createDispatch = vi.fn(async () => async () => '{}');
-    vi.doMock('../../../../src/main/features/kstar/nightly-authorization', () => ({
-      createReviewModelDispatch: createDispatch,
-    }));
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureRuntimeKstarClosure({
-      userId: UID,
-      runId: 'run-routine-1',
-      request: {
-        protocol_version: 1,
-        type: 'run',
-        request_id: 'req-routine',
-        runtime_session_id: 'mruntime-routine',
-        user_id: UID,
-        task: '帮我看下今天周报写法',
-        context: [],
-        attachments: [],
-      },
-      events: [
-        { type: 'result', request_id: 'req-routine', runtime_session_id: 'mruntime-routine', status: 'completed', text: '建议先列要点。' } as never,
-      ],
-      createdAt: '2026-12-08T07:10:00.000Z',
-    });
-    expect(result.episode.r.status).toBe('completed');
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(createDispatch).not.toHaveBeenCalled();
-  });
-
   it('summarizes RunTrace distress signals and prioritizes high-signal scan orders', async () => {
     const { summarizeRunTracesBySignal } = await import('../../../../src/main/features/kstar/run-trace-store');
     const { selectSemanticOrders, selectSemanticCreateOrders } = await import('../../../../src/main/features/cognition/scan/semantic');

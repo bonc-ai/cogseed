@@ -311,6 +311,8 @@ function injectPackageRuntimeSecrets(scriptPath) {
 
   // Find the registered package whose skill root owns this script's dir.
   const skillDir = path.resolve(path.dirname(path.dirname(scriptPath)));
+  const isWin = process.platform === 'win32';
+  const cmpSkillDir = isWin ? skillDir.toLowerCase() : skillDir;
   let owner = null;
   for (const pkg of registry.packages) {
     if (!pkg || typeof pkg.name !== 'string' || !PKG_NAME_RE.test(pkg.name)) continue;
@@ -318,7 +320,8 @@ function injectPackageRuntimeSecrets(scriptPath) {
     for (const rel of roots) {
       if (typeof rel !== 'string' || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) continue;
       const root = path.resolve(rel === '.' ? path.join(packagesRoot, pkg.name) : path.join(packagesRoot, pkg.name, rel));
-      if (skillDir !== root && !skillDir.startsWith(root + path.sep)) continue;
+      const cmpRoot = isWin ? root.toLowerCase() : root;
+      if (cmpSkillDir !== cmpRoot && !cmpSkillDir.startsWith(cmpRoot + path.sep)) continue;
       owner = pkg;
       break;
     }
@@ -815,14 +818,25 @@ function findPython(isWin) {
   return { cmd: 'python3', args: [] };
 }
 
+function resolvePcDir() {
+  const raw = process.env.COGSEED_PC_DIR;
+  if (!raw) return '';
+  const unpacked = raw.replace(/(^|[\\/])app\.asar(?=$|[\\/])/, '$1app.asar.unpacked');
+  if (unpacked !== raw && isDir(path.join(unpacked, 'node_modules'))) {
+    return unpacked;
+  }
+  return raw;
+}
+
 function registerTsxLoader() {
-  if (!process.env.COGSEED_PC_DIR) {
+  const pcDir = resolvePcDir();
+  if (!pcDir) {
     die(69, 'COGSEED_PC_DIR env not set — cannot locate tsx for .ts transpile');
   }
   // Resolve tsx from PC/node_modules explicitly (subprocess cwd may be
-  // anywhere). COGSEED_PC_DIR already points at asar.unpacked in packaged
-  // mode, so plain filesystem resolution works.
-  const tsxEntry = path.join(process.env.COGSEED_PC_DIR, 'node_modules', 'tsx', 'dist', 'cjs', 'index.cjs');
+  // anywhere). COGSEED_PC_DIR points at asar.unpacked in packaged mode (or is
+  // remapped above from app.asar), so plain filesystem resolution works.
+  const tsxEntry = path.join(pcDir, 'node_modules', 'tsx', 'dist', 'cjs', 'index.cjs');
   try {
     require(tsxEntry);
   } catch (e) {
@@ -837,8 +851,9 @@ function runViaSubprocess(scriptPath, scriptArgs, skillId) {
   // Pick command + args by extension. For Python on Windows we try `py -3`
   // first (Python launcher, ships with the official installer) and fall back
   // to `python` if missing — handled by trying spawn.
-  let cmd; let argv0Args = [];
+  let cmd; let argv0Args = []; let extraEnv = null;
   if (ext === 'py') {
+    extraEnv = { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' };
     // External package skills prefer the shared data/venv interpreter keyed
     // by package source+commit. Legacy/vendored skills can still supply a
     // nearest `.venv` walking up from the skill dir.
@@ -893,15 +908,21 @@ function runViaSubprocess(scriptPath, scriptArgs, skillId) {
   } else {
     die(75, `unsupported subprocess extension: ${ext}`);
   }
-  trySpawn(cmd, [...argv0Args, scriptPath, ...scriptArgs], skillDir, skillId, true);
+  trySpawn(cmd, [...argv0Args, scriptPath, ...scriptArgs], skillDir, skillId, true, extraEnv);
 }
 
-function trySpawn(cmd, argv, skillDir, skillId, fatalOnEnoent = false) {
+function trySpawn(cmd, argv, skillDir, skillId, fatalOnEnoent = false, extraEnv = null) {
   let child;
+  const env = { ...process.env, COGSEED_SKILL_ID: skillId, COGSEED_SKILL_DIR: skillDir };
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (!env[key]) env[key] = value;
+    }
+  }
   try {
     child = spawn(cmd, argv, {
       stdio: 'inherit',
-      env: { ...process.env, COGSEED_SKILL_ID: skillId, COGSEED_SKILL_DIR: skillDir },
+      env,
       windowsHide: true,
     });
   } catch (e) {
@@ -935,9 +956,14 @@ async function runAsModule(scriptPath, scriptArgs, skillId) {
   // same-name modules in PC/node_modules. PC/node_modules stays as fallback.
   const skillDir = path.dirname(path.dirname(scriptPath));
   const ownNodeModules = findUpwards(skillDir, 'node_modules', 3);
-  const pcNodeModules = path.join(process.env.COGSEED_PC_DIR, 'node_modules');
+  const pcNodeModules = path.join(resolvePcDir(), 'node_modules');
   const nodePathParts = [];
-  if (ownNodeModules && path.resolve(ownNodeModules) !== path.resolve(pcNodeModules)) {
+  const isWin = process.platform === 'win32';
+  const sameNodeModules = ownNodeModules
+    && (isWin
+      ? path.resolve(ownNodeModules).toLowerCase() === path.resolve(pcNodeModules).toLowerCase()
+      : path.resolve(ownNodeModules) === path.resolve(pcNodeModules));
+  if (ownNodeModules && !sameNodeModules) {
     nodePathParts.push(ownNodeModules);
   }
   nodePathParts.push(pcNodeModules);

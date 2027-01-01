@@ -1,0 +1,7 @@
+.hub-task-templates { margin-top: var(--space-3); }
+.hub-task-template-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.hub-task-template-note { color: var(--bot-muted); font-size: var(--font-size-2); margin: var(--space-2) 0; }
+.hub-task-risk { color: var(--bot-danger); font-size: var(--font-size-2); margin: 0; }
+.hub-task-unavailable { border: 1px solid var(--bot-line); border-radius: var(--radius-2); padding: var(--space-2); font-size: var(--font-size-2); }
+.hub-task-unavailable ul { margin: 0; padding-left: var(--space-4); }
+.hub-task-unavailable-consent { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }

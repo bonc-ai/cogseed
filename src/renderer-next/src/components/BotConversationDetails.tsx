@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { z } from 'zod';
 import { invokeContract } from '../api/bridge';
-import { listBotWorkspaces, workspaceHistory } from '../api/botWorkspaces';
+import { listBotSessions, listBotWorkspaces, workspaceHistory } from '../api/botWorkspaces';
 import type { useI18n } from '../i18n';
 import { BotDetailAction, BotDetailArtifacts } from './BotDetailArtifacts';
 import { SettingsConfirm } from './DesktopSettingsControls';
@@ -11,11 +11,12 @@ import './bot-conversation-details.css';
 
 type T = ReturnType<typeof useI18n>['t'];
 type SpaceScope = string | null | undefined;
-export type AssistantDetailTab = 'tasks' | 'rules' | 'routines' | 'artifacts' | 'history';
+export type AssistantDetailTab = 'abilities' | 'tasks' | 'rules' | 'routines' | 'artifacts' | 'history';
 type ReadTab = Extract<AssistantDetailTab, 'rules' | 'history'>;
 
 const tabs = [
   { value: 'tasks', fallback: '任务' },
+  { value: 'abilities', fallback: '能力' },
   { value: 'rules', fallback: '规则' },
   { value: 'routines', fallback: '例程' },
   { value: 'artifacts', fallback: '产物' },
@@ -33,51 +34,46 @@ const revokeRuleContract = {
   channel: 'personal_bot.revoke_rule', result: z.object({ revoked: z.boolean() }),
 } as const;
 
-const historyContract = {
-  channel: 'personal_bot.list_sessions',
-  result: z.object({ sessions: z.array(workspaceHistory) }),
-} as const;
-
-export type AssistantHistoryRecord = z.output<typeof historyContract.result>['sessions'][number];
+export type AssistantHistoryRecord = z.output<typeof workspaceHistory>;
 
 type ReadResult =
   | { kind: 'rules'; rules: z.output<typeof rulesContract.result>['rules'] }
-  | { kind: 'history'; sessions: z.output<typeof historyContract.result>['sessions'] };
+  | { kind: 'history'; sessions: AssistantHistoryRecord[] };
 type ReadState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
   | { status: 'ready'; result: ReadResult };
 
 async function readDetails(kind: ReadTab, assistantId: string, spaceId: SpaceScope): Promise<ReadResult> {
-  const args = { agentId: assistantId };
-  if (kind === 'rules') return { kind, ...await invokeContract(rulesContract, args) };
+  if (kind === 'rules') return { kind, ...await invokeContract(rulesContract, { agentId: assistantId }) };
+  return { kind, sessions: await readAssistantHistory(assistantId, spaceId) };
+}
 
-  const [{ sessions }, workspaces] = await Promise.all([
-    invokeContract(historyContract, {
-      ...args,
-      limit: 50,
-      ...(spaceId === undefined ? {} : { spaceId }),
-    }),
+export async function readAssistantHistory(assistantId: string, spaceId?: SpaceScope, conversationIds?: readonly string[]) {
+  async function lookup(ids?: readonly string[]) {
+    const { sessions } = await listBotSessions(assistantId, spaceId, ids ? 100 : 50, ids);
+    return sessions;
+  }
+  async function readSelected(ids: readonly string[]) {
+    const rows: AssistantHistoryRecord[] = [];
+    for (let i = 0; i < ids.length; i += 100) rows.push(...await lookup(ids.slice(i, i + 100)));
+    return rows;
+  }
+  const [sessions, workspaces] = await Promise.all([
+    conversationIds ? readSelected(conversationIds) : lookup(),
     spaceId === null ? [] : listBotWorkspaces(assistantId),
   ]);
   // The existing history endpoint returns rows bound to the assistant. Use its
   // current workspace scope separately to omit titles from former workspaces.
   const allowed = new Set(workspaces.map(space => space.space_id));
-  return { kind, sessions: sessions.filter(row =>
-    (spaceId === undefined || row.space_id === spaceId) && (row.space_id === null || allowed.has(row.space_id))) };
+  return sessions.filter(row =>
+    (spaceId === undefined || row.space_id === spaceId) && (row.space_id === null || allowed.has(row.space_id)));
 }
 
-const pinnedAsset = z.object({
-  projectionId: z.string().min(1), assetId: z.string().min(1), title: z.string(), version: z.string(),
-});
-type Pin = z.output<typeof pinnedAsset>;
+import { listConversationPins, revokeConversationPin, type PinnedAsset } from '../api/pins';
+
+type Pin = PinnedAsset;
 type PinDecision = { kind: 'unpin'; item: Pin } | { kind: 'rule'; item: Pin; purpose: string };
-const pinsContract = {
-  channel: 'recall.projections.pinnedAssets', result: z.object({ items: z.array(pinnedAsset) }),
-};
-const unpinContract = {
-  channel: 'recall.projections.revokePinned', result: z.object({ projection: z.object({ status: z.literal('revoked') }) }),
-};
 const confirmContract = {
   channel: 'personal_bot.confirm_rule', result: z.object({ rule: z.object({ ruleId: z.string().min(1) }) }),
 };
@@ -117,8 +113,8 @@ function HistoryPins({ cid, readOnly, assistantId, assistantName, t, accountGene
     let active = true;
     setFailed(false);
     setItems(undefined);
-    void invokeContract(pinsContract, { cid }).then(result => {
-      if (active && accountGeneration.current === account) setItems(result.items);
+    void listConversationPins(cid).then(nextItems => {
+      if (active && accountGeneration.current === account) setItems(nextItems);
     }, () => {
       if (active && accountGeneration.current === account) setFailed(true);
     });
@@ -134,7 +130,7 @@ function HistoryPins({ cid, readOnly, assistantId, assistantName, t, accountGene
     const { item } = decision;
     try {
       if (decision.kind === 'unpin') {
-        await invokeContract(unpinContract, { projectionId: item.projectionId });
+        await revokeConversationPin(item.projectionId);
         if (current()) setRevision(value => value + 1);
       } else {
         await invokeContract(confirmContract, {
@@ -308,13 +304,14 @@ function DetailsReadPanel({ readOnly, kind, assistantId, assistantName, spaceId,
 }
 
 export function BotConversationDetails({
-  assistantId, assistantName, spaceId, t, accountGeneration, readOnly, keepReadPanel, children, onOpenHistory, routines, active, onTabChange,
+  assistantId, assistantName, spaceId, t, accountGeneration, readOnly, keepReadPanel, children, onOpenHistory, routines, abilities, active, onTabChange,
 }: DetailScope & {
   spaceId: SpaceScope;
   // History playback needs its source row mounted for focus return.
   keepReadPanel: boolean;
   children: ReactNode;
   onOpenHistory: (record: AssistantHistoryRecord) => void;
+  abilities: ReactNode;
   routines: ReactNode;
   active: AssistantDetailTab;
   onTabChange: (tab: AssistantDetailTab) => void;
@@ -335,6 +332,7 @@ export function BotConversationDetails({
         {active === value && <p className="bot-detail-tab-description">{t(`rendererNext.detail.${value}Description`)}</p>}
         {value === 'tasks' ? children
           : active !== value ? null
+            : value === 'abilities' ? abilities
             : value === 'routines' ? routines
               : value === 'artifacts' ? <BotDetailArtifacts assistantId={assistantId} spaceId={spaceId} t={t} accountGeneration={accountGeneration} />
               : keepReadPanel && <DetailsReadPanel readOnly={readOnly} key={JSON.stringify([value, assistantId, spaceId === undefined ? [] : [spaceId], accountGeneration.current])}

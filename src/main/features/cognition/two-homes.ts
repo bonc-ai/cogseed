@@ -13,10 +13,6 @@ import { safeId } from '../../storage';
 import { listCognitionSkillsForUser, type SkillCognitionSource } from '../skills';
 import { readSkillVersionEnvelope } from '../skills/version-store';
 import { readSkillTaskUsage, type SkillTaskUsageSummary } from './skill-task-usage';
-import type { CandidatePool } from '../cognition_kernel/types';
-import type { RecallCandidateStatus, SaveRecallCandidateInput } from '../recall/candidate-service';
-import { resolveCapabilityDomain } from './capability-router';
-import { submitCognitionCandidate } from './candidate-submission';
 import { readRegisteredSkillReferences, type SkillReferenceRecord } from './skill-home';
 import { readCognitionSkillForkInfo } from './skill-fork-status';
 import { listOntologiesMd, readOntologyMd } from './ontology-md/store';
@@ -78,22 +74,6 @@ export interface TwoHomesReadResult {
   items: TwoHomesReadItem[];
   counts: { ontology: number; skill: number };
   issues?: string[];
-}
-
-export interface TwoHomesCandidateInput {
-  home: KnowledgeHomeId;
-  /** 调用方声明的能力域（技能 id / 本体模块 id）。只用于核对声明与实际
-   *  内容判定是否一致，不覆盖内容判定——归属按能力域由代码闸定。 */
-  capabilityDomain?: string;
-  candidate: SaveRecallCandidateInput;
-  pool?: CandidatePool;
-}
-
-export interface TwoHomesCandidateResult {
-  candidateId: string;
-  home: KnowledgeHomeId;
-  pool: CandidatePool;
-  status: RecallCandidateStatus;
 }
 
 function splitSkillMd(text: string): { name?: string; description?: string; body: string } {
@@ -267,37 +247,4 @@ export async function readTwoHomes(
   filtered = filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   if (query.limit && query.limit > 0) filtered = filtered.slice(0, Math.min(query.limit, 500));
   return { items: filtered, counts, ...(issues.length ? { issues } : {}) };
-}
-
-function skillLike(input: SaveRecallCandidateInput): boolean {
-  return input.suggestedType === 'template' || input.suggestedType === 'skill_method';
-}
-
-export async function submitTwoHomesCandidate(
-  userId: string,
-  input: TwoHomesCandidateInput,
-): Promise<TwoHomesCandidateResult> {
-  if (input.home === 'skill' && !skillLike(input.candidate)) {
-    throw new Error('skill 家的候选必须声明 template/skill_method 类型');
-  }
-  if (input.home === 'ontology' && skillLike(input.candidate)) {
-    throw new Error('template/skill_method 候选应进入 skill 家');
-  }
-  if (input.candidate.proposalTarget !== undefined && input.candidate.proposalTarget !== input.home) {
-    throw new Error(`candidate target ${input.candidate.proposalTarget} disagrees with declared home ${input.home}`);
-  }
-  // 两家提交口必须把家写成生产目标；否则底层会按历史候选拒绝。
-  const candidate = { ...input.candidate, proposalTarget: input.home };
-  // 声明的家必须与内容判定一致；不一致直接拒绝，不静默改道到另一个家。
-  const domain = resolveCapabilityDomain(candidate);
-  if (domain !== 'unknown' && domain !== input.home) {
-    throw new Error(`declared home ${input.home} disagrees with content domain ${domain}`);
-  }
-  const saved = await submitCognitionCandidate(userId, candidate);
-  return {
-    candidateId: saved.id,
-    home: input.home,
-    pool: input.pool ?? 'recall',
-    status: saved.status,
-  };
 }

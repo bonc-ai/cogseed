@@ -33,10 +33,10 @@ const fixtures = vi.hoisted(() => ({
 vi.mock('../../../../src/main/features/po/store', () => ({
   loadPoDocSync: () => fixtures.doc,
 }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
+vi.mock('../../../../src/main/features/cognition/asset-service', () => ({
   listAbilityAssets: async () => fixtures.assets,
 }));
-vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({
+vi.mock('../../../../src/main/features/cognition/asset-read-filter', () => ({
   filterRecallAssetsForAgentRead: async (_uid: string, assets: Array<{ status: string }>) =>
     assets.filter((a) => a.status === 'active'),
 }));

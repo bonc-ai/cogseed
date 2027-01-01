@@ -31,7 +31,7 @@ import * as fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, net, protocol, session, shell, type MenuItemConstructorOptions, type NativeImage, type WebContents } from 'electron';
+import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, net, protocol, session, shell, type MenuItemConstructorOptions, type NativeImage, type WebContents } from 'electron';
 import { resolveRuntimeIdentity } from './brand';
 import { desktopPlatform, osVersion } from './system_info';
 import {
@@ -253,25 +253,6 @@ import * as cogseedBackend from './features/cogseed_backend';
 import { cogseedRuntimeController } from './features/cogseed_backend/runtime-controller';
 import { startKstarNightlyEvolutionLoop } from './features/kstar/nightly-evolution';
 import { createNightlyRunOptions } from './features/kstar/nightly-authorization';
-// Load KSTAR closure orchestration dynamically so its absence does not block
-// main-process startup or cognition workflows.
-type KstarClosureStoppers = Array<() => void>;
-let kstarClosureStoppers: KstarClosureStoppers = [];
-async function startKstarClosureOrchestrators(): Promise<KstarClosureStoppers> {
-  try {
-    const { startAutoCloseRecovery, startGroupKstarClosure } = await import('./features/kstar/task-closure');
-    const { startRecallCaptureOrchestrator } = await import('./features/recall/capture-service');
-    // 启动对账：修复历史上"收口已提交、终局 drain 未跑"的任务悬账（幂等）。
-    void import('./features/kstar/task-aggregate')
-      .then((m) => m.reconcileKstarClosingTasks())
-      .catch((error) => log.warn('kstar ledger reconcile unavailable', { error: (error as Error).message }));
-    return [startRecallCaptureOrchestrator(), startGroupKstarClosure(), startAutoCloseRecovery()];
-  } catch (error) {
-    log.warn('kstar closure orchestrators unavailable', { error: (error as Error).message });
-    return [];
-  }
-}
-import { startGroupChatRecallTerminalProofs } from './features/group_chat/recall-terminal-proof';
 import { startTaskAutoArchiveOrchestrator } from './features/kb_task_auto_archive';
 import { subscribeTaskTerminals } from './features/group_chat/bus';
 import {
@@ -385,7 +366,7 @@ function createWindow(): BrowserWindow {
     // Windows Chromium can deny or throttle fake media capture in a fully
     // hidden background window. The STT verifier is a CI-only, short-lived
     // run, so keep that window active until it records its private marker.
-    show: !IS_PACKAGED_SMOKE || IS_PACKAGED_STT_SMOKE,
+    show: !IS_PACKAGED_SMOKE || IS_PACKAGED_STT_SMOKE || IS_PACKAGED_LAUNCH_SMOKE,
     backgroundColor: '#ffffff',
     icon: path.join(paths.SRC_ROOT, 'resources', 'icons', 'icon.png'),
     webPreferences: hardenedWebPreferences({
@@ -463,6 +444,17 @@ function createWindow(): BrowserWindow {
     win.webContents,
     pathToFileURL(rendererFile).toString(),
   );
+  if (IS_PACKAGED_SMOKE) {
+    win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+      log.error('packaged smoke renderer load failed', { code, description, url, isMainFrame });
+    });
+    win.webContents.on('render-process-gone', (_event, details) => {
+      log.error('packaged smoke renderer process gone', details);
+    });
+    win.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+      log.warn('packaged smoke renderer console', { level, message, line, sourceId });
+    });
+  }
   win.loadFile(rendererFile);
 
   // A completed main-window load is this app's "genuinely usable" signal: the
@@ -1652,7 +1644,16 @@ if (!gotLock) {
 } else {
   // Account login is stripped, but connector OAuth still returns through the OS protocol. Keep
   // this connector-only receiver outside the removed account protocol module.
-  registerConnectorProtocol({ owner: RUNTIME_IDENTITY.protocolOwner });
+  // The isolated packaged smoke has no OS callback to own. Windows shell
+  // protocol registration can block before Electron's ready event, so keep
+  // only the in-process second-instance listener in that proof environment.
+  if (IS_PACKAGED_SMOKE) {
+    // The isolated smoke has no OS callback to own. Keep shell protocol
+    // registration out of this proof environment.
+    registerConnectorProtocol({ owner: false });
+  } else {
+    registerConnectorProtocol({ owner: RUNTIME_IDENTITY.protocolOwner });
+  }
   // 后台驻留时双击桌面图标：呼出已存在的实例。`features/connectors/protocol.ts:114`
   // 已有一个 second-instance 监听，但它用 `getAllWindows()` 取窗口（可能抓到
   // wecom 分区弹窗）、没有窗口时直接返回；这里统一走 `showMainWindow()`。
@@ -1668,8 +1669,37 @@ if (!gotLock) {
     showMainWindow();
   });
   void app.whenReady().then(async () => {
-    await installSystemProxyDispatcher();
-    await runBootSelfCheck();
+    if (IS_PACKAGED_SMOKE) {
+      // Electron's system proxy resolver is optional for the isolated launch
+      // proof. Some Windows installations never resolve the first net.fetch
+      // binding, so keep that optional setup from withholding window creation.
+      const proxySetup = installSystemProxyDispatcher();
+      await Promise.race([
+        proxySetup,
+        new Promise<void>(resolve => setTimeout(resolve, 5_000)),
+      ]);
+      void proxySetup.catch(error => log.warn('packaged smoke proxy setup deferred', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    } else {
+      await installSystemProxyDispatcher();
+    }
+    // Packaged launch smoke uses a disposable, empty profile. A stale task
+    // recovery record must not hold the first renderer window hostage in that
+    // proof environment. Keep the recovery running, but bound only the smoke
+    // path so normal launches retain the strict pre-window self-check barrier.
+    if (IS_PACKAGED_SMOKE) {
+      const selfCheck = runBootSelfCheck();
+      await Promise.race([
+        selfCheck,
+        new Promise<void>(resolve => setTimeout(resolve, 10_000)),
+      ]);
+      void selfCheck.catch(error => log.warn('packaged smoke boot self-check deferred', {
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    } else {
+      await runBootSelfCheck();
+    }
 
     // 版本迁移：检测版本变化，自动清理旧数据
     try {
@@ -1705,30 +1735,23 @@ if (!gotLock) {
     registerChatAppProtocol();
     registerPluginProtocol();
     registerIpc();
-    const stopTaskNotifications = taskNotifications.startTaskNotifications({
+    const notificationDelivery = notificationPermissions.createSystemNotificationDelivery();
+    // The packaged smoke runs in a disposable profile and only validates the
+    // main/preload/renderer IPC path. Avoid registering OS notification
+    // listeners here because Windows shell integration can block startup
+    // before the smoke marker is written.
+    const stopTaskNotifications = IS_PACKAGED_SMOKE ? () => {} : taskNotifications.startTaskNotifications({
+      ...notificationDelivery,
       getActiveUserId: () => users.getActiveUserId(),
       isEnabled: () => appConfig.getTaskNotificationsEnabled(),
       hasFocusedWindow: () => BrowserWindow.getAllWindows().some((win) => (
         !win.isDestroyed() && win.isFocused()
       )),
-      isSupported: () => Notification.isSupported(),
       setBadgeCount: setTaskNotificationBadgeCount,
       onDidFocus: (listener) => {
         const onFocus = () => listener();
         app.on('browser-window-focus', onFocus);
         return () => { app.off('browser-window-focus', onFocus); };
-      },
-      createNotification: (options) => {
-        const notification = new Notification(options);
-        notification.on('show', () => notificationPermissions.markSystemNotificationDelivered());
-        notification.on('failed', (_event, error) => {
-          notificationPermissions.markSystemNotificationFailed();
-          log.warn('native task notification rejected by OS', { error: error || 'unknown' });
-        });
-        return {
-          onClick: (listener) => { notification.on('click', listener); },
-          show: () => { notification.show(); },
-        };
       },
       openConversation: openConversationFromTaskNotification,
     }, undefined, {
@@ -1745,24 +1768,14 @@ if (!gotLock) {
     quitStopHooks.push(() => { kstarNightlyHandle?.stop(); kstarNightlyHandle = null; });
     // A2A 联系人申请的系统通知（FR-11/FR-21）：只在窗口不在前台时提醒，
     // 点击后跳到通讯录（应用内角标另行维护，见 AC-01）。
-    const stopContactNotifications = contactsNotifications.startContactNotifications({
+    const stopContactNotifications = IS_PACKAGED_SMOKE ? () => {} : contactsNotifications.startContactNotifications({
       runtime: {
         getActiveUserId: () => users.getActiveUserId(),
         isEnabled: () => appConfig.getTaskNotificationsEnabled(),
         hasFocusedWindow: () => BrowserWindow.getAllWindows().some((win) => (
           !win.isDestroyed() && win.isFocused()
         )),
-        isSupported: () => Notification.isSupported(),
-        createNotification: (options) => {
-          const notification = new Notification(options);
-          notification.on('failed', (_event, error) => {
-            log.warn('native contact notification rejected by OS', { error: error || 'unknown' });
-          });
-          return {
-            onClick: (listener) => { notification.on('click', listener); },
-            show: () => { notification.show(); },
-          };
-        },
+        ...notificationDelivery,
         openContacts: () => {
           const win = BrowserWindow.getAllWindows().find((item) => !item.isDestroyed());
           if (!win) return;
@@ -1836,12 +1849,6 @@ if (!gotLock) {
         },
       });
     }
-    void startKstarClosureOrchestrators().then((stoppers) => {
-      kstarClosureStoppers = stoppers;
-    });
-    quitStopHooks.push(() => { for (const stop of kstarClosureStoppers) stop(); });
-    const stopGroupChatRecallTerminalProofs = startGroupChatRecallTerminalProofs();
-    quitStopHooks.push(stopGroupChatRecallTerminalProofs);
     // Promoted (background) CLI runs outlive their turn on purpose, so nothing in
     // the dispatch path can reach them any more — and Node would refuse to exit
     // while their children live. Stop their process trees here; each one's
@@ -2092,14 +2099,6 @@ if (!gotLock) {
     });
 
     // Candidate record maintenance: content format + legacy defer retirement.
-    // Per-record progress lives in candidate-migrations; read paths no longer
-    // trigger migrations, and a partial run resumes on the next boot.
-    registerDeferred('recall:candidate-record-migrations', async (signal) => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { runCandidateRecordMigrations } = await import('./features/recall/candidate-service');
-      await runCandidateRecordMigrations(uid, signal);
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // Recover pending cognition journals and remove legacy version streams
     // whose asset is tombstoned or absent. Purge and append share a lock;
     // startup recovery is idempotent and tolerates individual failures.
@@ -2111,7 +2110,7 @@ if (!gotLock) {
       const journal = await applyCognitionDeltas(uid, []);
       if (!journal.ok || journal.pendingHistory) log.warn('cognition journal recovery incomplete', { error: journal.error || 'history projection pending' });
       await recoverCognitionProjection(uid);
-      const { recoverAbilityAssetVersionJournals } = await import('./features/recall/asset-service');
+      const { recoverAbilityAssetVersionJournals } = await import('./features/cognition/asset-service');
       await recoverAbilityAssetVersionJournals(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // 将旧版结构化本体（cognition-store.json）在启动后一次性迁移至 ONTOLOGY.md，
@@ -2122,10 +2121,17 @@ if (!gotLock) {
       const { ensureOntologyMdMigrated } = await import('./features/cognition/ontology-md/migrate');
       await ensureOntologyMdMigrated(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // 将旧版 KSTAR 4 表复盘、待审批候选与旧 KSTAR 技能准入凭证一次性迁移到 BOT 单轨。
+    registerDeferred('kstar:legacy-envelope-cutover', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { ensureKstarLegacyCutoverMigrated } = await import('./features/kstar/kstar-legacy-cutover-migrate');
+      await ensureKstarLegacyCutoverMigrated(uid);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('recall:purge-version-stream-sweep', async () => {
       const uid = users.getActiveUserId();
       if (!uid) return;
-      const { sweepPurgedAbilityAssetVersionStreams } = await import('./features/recall/asset-service');
+      const { sweepPurgedAbilityAssetVersionStreams } = await import('./features/cognition/asset-service');
       await sweepPurgedAbilityAssetVersionStreams(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // SKILL 家指针对账：自建技能包确保有本体指针（含何时用一句），幂等。
@@ -2156,12 +2162,6 @@ if (!gotLock) {
     );
 
     // Keep session scans serial and outside the measured startup window.
-    registerDeferred('kstar:episode-membership-and-noinput-reconcile', async (signal) => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { reconcileNoInputEvolutionCards } = await import('./features/kstar/task-closure');
-      await reconcileNoInputEvolutionCards(uid, { signal });
-    }, 'serial', BOOT_POST_STARTUP_DELAY_MS, idleDisk);
     registerDeferred('chats:index-repair', async (signal) => {
       await chatsFeature.repairConversationIndex(users.getActiveUserId(), signal);
     }, 'serial', BOOT_POST_STARTUP_DELAY_MS, idleDisk);
@@ -2186,21 +2186,6 @@ if (!gotLock) {
       const { legacyAssetShellMarkerPath } = await import('./features/cognition/legacy-asset-shell-retirement');
       legacyAssetShellMarkerPath(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    registerDeferred('recall:validation-recovery', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { recoverValidationApplications } = await import('./features/recall/validation-service');
-      await recoverValidationApplications(uid);
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    // 只做一次：把已退役的独立巡检开关并入夜间发现。
-    // 旧格式消息引用补坐标：只从记录自身声明的会话按内容标识找回消息，
-    // 写回 locator 与内容版本；修好后不再命中，空跑只读。
-    registerDeferred('recall:source-coordinate-repair', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { repairRecallSourceCoordinates } = await import('./features/recall/source-coordinate-repair');
-      await repairRecallSourceCoordinates(uid);
-    }, 'serial', BOOT_BACKGROUND_DEFER_MS, idleDisk);
 
 
 

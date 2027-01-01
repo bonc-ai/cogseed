@@ -37,6 +37,7 @@ const markerSchema = z.object({
   state: z.string().optional(),
   exchange_id: z.string().optional(),
   outgoing: z.boolean().optional(),
+  nudged: z.boolean().optional(),
 }).passthrough().nullable();
 
 const historyMessage = z.object({
@@ -47,6 +48,11 @@ const historyMessage = z.object({
   created_at: z.string().optional(),
   run_id: z.string().optional(),
   deleted_at: z.string().optional(),
+  a2a: z.object({
+    visibility: z.string().optional(),
+    recipient_user: z.string().optional(),
+    recipient_name: z.string().optional(),
+  }).passthrough().optional(),
 }).passthrough();
 
 const historyContract = {
@@ -67,6 +73,37 @@ const historyContract = {
 const markerContract = {
   channel: 'a2a.conversationMarker',
   result: z.object({ marker: markerSchema }).passthrough(),
+} as const;
+
+const consultation = z.object({
+  id: z.string(),
+  conversationId: z.string(),
+  peerUserId: z.string(),
+  peerName: z.string().optional(),
+  question: z.string(),
+  proposedReply: z.string(),
+  creationError: z.string().optional(),
+  state: z.enum(['pending', 'approved', 'revised', 'declined', 'expired']),
+  createdAt: z.string(),
+  answeredAt: z.string().optional(),
+  finalReply: z.string().optional(),
+  delivery: z.object({
+    state: z.enum(['prepared', 'sending', 'sent', 'failed', 'uncertain']),
+    error: z.string().optional(),
+  }).passthrough().optional(),
+}).passthrough();
+
+export type A2AConsultation = z.output<typeof consultation>;
+export type A2AConsultationDecision = 'approve' | 'revise' | 'decline';
+
+const consultationsContract = {
+  channel: 'a2a.consultations.list',
+  result: z.object({ consultations: z.array(consultation) }).passthrough(),
+} as const;
+
+const consultationAnswerContract = {
+  channel: 'a2a.consultations.answer',
+  result: z.object({ consultation }).passthrough(),
 } as const;
 
 export type ContactConversation = z.output<typeof conversation>;
@@ -95,4 +132,17 @@ export async function readContactConversation(conversationId: string) {
 
 export async function readContactConversationMarker(conversationId: string) {
   return (await invokeContract(markerContract, { conversationId })).marker;
+}
+
+
+export async function listConsultations(conversationId: string): Promise<A2AConsultation[]> {
+  return (await invokeContract(consultationsContract, { conversationId })).consultations;
+}
+
+export async function answerConsultation(id: string, decision: A2AConsultationDecision, text?: string) {
+  const result = await invokeContract(consultationAnswerContract, {
+    id, decision, ...(text != null ? { text } : {}),
+  });
+  if (result.consultation.id !== id) throw new Error('Unexpected consultation receipt');
+  return result.consultation;
 }

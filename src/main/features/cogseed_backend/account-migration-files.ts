@@ -25,11 +25,14 @@ import { inventoryAccountData, type AccountInventoryEntry } from './account-migr
 import { validatePendingResultDeliveryRecord } from './result-delivery-store';
 import { matchesObservationStream, readMigrationObservations, type MigrationObservationStream } from './account-migration-observations';
 import { validateExecutionInstance } from '../kstar/execution-contract';
-import { validateKstarEpisodeRecord } from '../kstar/episode-store';
-import { validateKstarReviewRecord } from '../kstar/review-service';
-import { validateKstarRequirementHistory } from '../kstar/requirement-store';
-import { parseAbilityAssetRecord, parseAbilityAssetVersion } from '../recall/asset-service';
-import { validateRecallRecord } from '../recall/store';
+import { validateBotKstarEnvelope } from '../kstar/envelope-store';
+import {
+  validateKstarEpisodeRecord,
+  validateKstarRequirementHistory,
+  validateKstarReviewRecord,
+} from './legacy-kstar-archive-validators';
+import { parseAbilityAssetRecord, parseAbilityAssetVersion } from '../cognition/asset-service';
+import { validateRecallRecord } from '../cognition/store';
 import { mergeAssetHistory, readAssetHistory } from '../cognition/asset-migration-integrity';
 import { MAX_PERSONAL_BOT_RULES } from '../personal_bot_rules';
 import { isInstallManifest } from '../marketplace_installs';
@@ -79,6 +82,7 @@ const RUNTIME_EVENTS_REL = /^cloud\/cogseed\/task-events\/[A-Za-z0-9_-]+\.jsonl$
 const RUNTIME_CLAIM_REL = /^cloud\/cogseed\/requests\/[A-Za-z0-9_-]+\.json$/;
 const KSTAR_OBSERVATION_REL = /^cloud\/kstar\/observations\/([A-Za-z0-9_-]+)\.jsonl$/;
 const KSTAR_EPISODE_REL = /^cloud\/kstar\/episodes\/([A-Za-z0-9_-]+)\.json$/;
+const KSTAR_ENVELOPE_REL = /^cloud\/kstar\/envelopes\/([A-Za-z0-9_-]+)\.json$/;
 const KSTAR_REVIEW_REL = /^cloud\/kstar\/reviews\/([A-Za-z0-9_-]+)\.json$/;
 const PENDING_RESULT_REL = /^local\/cogseed\/pending-result-deliveries\/(cogseed-exec-[A-Za-z0-9_-]+)\.json$/;
 const SPACE_CHAT_INDEX_REL = /^cloud\/spaces\/[^/]+\/chats\/_index\.json$/;
@@ -741,6 +745,8 @@ function assertJournalEntry(scope: AccountMigrationScope, entry: AccountMigratio
                       && entry.targetRelPath === entry.sourceRelPath && safeId(entry.scopeKey)
                   : entry.objectKind === 'kstar_episode'
                     ? KSTAR_EPISODE_REL.test(entry.sourceRelPath) && entry.targetRelPath === entry.sourceRelPath
+                  : entry.objectKind === 'kstar_envelope'
+                    ? KSTAR_ENVELOPE_REL.test(entry.sourceRelPath) && entry.targetRelPath === entry.sourceRelPath
                   : entry.objectKind === 'kstar_review'
                     ? KSTAR_REVIEW_REL.test(entry.sourceRelPath) && entry.targetRelPath === entry.sourceRelPath
                   : entry.objectKind === 'project_conversation_file'
@@ -1618,7 +1624,7 @@ export async function previewAccountMigrationFiles(options: AccountMigrationPrev
             status: failure === 'kstar-observation-conflict' ? 'conflict' : failure ? 'failed' : 'pending',
             ...(failure ? { reason: failure, retryable: false } : {}),
           });
-        } else if (!KSTAR_EPISODE_REL.test(entry.relPath) && !KSTAR_REVIEW_REL.test(entry.relPath)) pendingDomains.add('kstar');
+        } else if (!KSTAR_EPISODE_REL.test(entry.relPath) && !KSTAR_REVIEW_REL.test(entry.relPath) && !KSTAR_ENVELOPE_REL.test(entry.relPath)) pendingDomains.add('kstar');
         continue;
       }
       if (entry.domain === 'personal_bot') {
@@ -1999,6 +2005,25 @@ export async function previewAccountMigrationFiles(options: AccountMigrationPrev
       entries.push({
         sourceRelPath: entry.relPath, targetRelPath: entry.relPath, objectKind: 'kstar_review',
         sourceIdHint: reviewId, scopeKey: episodeId, sourceSha256: entry.sha256!,
+        status: failure ? 'failed' : 'pending',
+        ...(failure ? { reason: failure, retryable: false } : {}),
+      });
+    }
+    for (const entry of inventory.entries) {
+      const envelopeId = KSTAR_ENVELOPE_REL.exec(entry.relPath)?.[1];
+      if (entry.domain !== 'kstar' || !envelopeId) continue;
+      let failure: string | undefined;
+      try {
+        const bytes = await readVerifiedMigrationBytes(kstarRoot, entry.relPath);
+        if (hash(bytes) !== entry.sha256) throw new Error('source changed after inventory');
+        const record = JSON.parse(bytes.toString('utf8'));
+        if (record?.ownerId !== scope.userId) failure = 'owner-mismatch';
+        else validateBotKstarEnvelope(scope.userId, envelopeId, record);
+      } catch { failure = 'kstar-envelope-damaged'; }
+      if (failure) warnings.push({ code: 'identity-mismatch', sourceRelPath: entry.relPath, detail: failure });
+      entries.push({
+        sourceRelPath: entry.relPath, targetRelPath: entry.relPath, objectKind: 'kstar_envelope',
+        sourceIdHint: envelopeId, scopeKey: envelopeId, sourceSha256: entry.sha256!,
         status: failure ? 'failed' : 'pending',
         ...(failure ? { reason: failure, retryable: false } : {}),
       });
@@ -2387,6 +2412,8 @@ async function verifyKstarEntry(scope: AccountMigrationScope, root: string, entr
     const record = JSON.parse(bytes.toString('utf8'));
     if (entry.objectKind === 'kstar_episode') {
       validateKstarEpisodeRecord(scope.userId, entry.sourceIdHint, record);
+    } else if (entry.objectKind === 'kstar_envelope') {
+      validateBotKstarEnvelope(scope.userId, entry.sourceIdHint, record);
     } else {
       if (!safeId(entry.scopeKey) || entry.sourceIdHint !== `ksr-${entry.scopeKey}`) return 'target-kstar-episode-mismatch';
       const episodeBytes = await readVerifiedMigrationBytes(root, `cloud/kstar/episodes/${entry.scopeKey}.json`);
@@ -2460,7 +2487,7 @@ async function verifyEntry(
     observation = await verifiedObservationSource(sourceRoot, scope.userId, entry, source);
   }
   try {
-    const isKstar = entry.objectKind === 'kstar_episode' || entry.objectKind === 'kstar_review';
+    const isKstar = entry.objectKind === 'kstar_episode' || entry.objectKind === 'kstar_review' || entry.objectKind === 'kstar_envelope';
     const bytes = isKstar || observation ? await readVerifiedMigrationBytes(root, entry.targetRelPath) : await fsp.readFile(target);
     const digest = hash(bytes);
     if (digest !== (observation ? entry.targetSha256 : entry.sourceSha256)) {
@@ -2562,7 +2589,7 @@ function runtimeEntryId(entry: AccountMigrationEntry): string {
 }
 
 function entryRank(entry: AccountMigrationEntry): number {
-  if (entry.objectKind === 'kstar_episode') return 0;
+  if (entry.objectKind === 'kstar_episode' || entry.objectKind === 'kstar_envelope') return 0;
   if (entry.objectKind === 'kstar_review') return 1;
   if (entry.objectKind === 'runtime_session' || entry.objectKind === 'space_meta'
     || entry.objectKind === 'project_meta' || entry.objectKind === 'cognition_store'
@@ -2726,7 +2753,7 @@ export async function importAccountMigrationFiles(options: ImportAccountMigratio
       if (isStreamed && !await safeRegularPath(sourceRoot, source)) {
         throw new AccountMigrationError('E_MIGRATION_SOURCE_CHANGED');
       }
-      const isKstar = entry.objectKind === 'kstar_episode' || entry.objectKind === 'kstar_review';
+      const isKstar = entry.objectKind === 'kstar_episode' || entry.objectKind === 'kstar_review' || entry.objectKind === 'kstar_envelope';
       let bytes: Buffer | null = null;
       let digest = entry.sourceSha256;
       if (!isStreamed) {

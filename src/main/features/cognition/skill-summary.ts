@@ -1,5 +1,5 @@
 import { listSkillVersions, nextVersion } from '../skills/version-store';
-import { listSkillBindings } from '../recall/skill-binding-service';
+import { listSkillBindings } from './skill-binding-service';
 import { rollbackSkillToVersion } from '../skills/rollback-service';
 import { diffSkillTrees } from '../skills/version-diff';
 import type { SkillTreeDiff } from '../skills/version-diff';

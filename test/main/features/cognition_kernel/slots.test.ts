@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('../../../../src/main/features/recall/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
+vi.mock('../../../../src/main/features/cognition/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
 vi.mock('../../../../src/main/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
 
 const userId = 'slots-user';
@@ -150,7 +150,7 @@ describe('checkTaskFields 三轴体检与回执', () => {
     expect(stored[0].bound.find(ref => ref.axis === 'asset')).toMatchObject({ source: 'recall_asset', sourceId: 'skill-weekly-template' });
 
     // Previously saved filled events remain readable without a production writer.
-    const { appendRecallJsonlRecord } = await import('../../../../src/main/features/recall/store');
+    const { appendRecallJsonlRecord } = await import('../../../../src/main/features/cognition/store');
     await appendRecallJsonlRecord(userId, 'cognition-bound-receipts', 'events', {
       ...receipt!, id: 'cbound-history77', status: 'filled', missing: [],
       bound: [receipt!.bound.find(ref => ref.axis === 'ontology')!], boundCount: 1, totalCount: 1,

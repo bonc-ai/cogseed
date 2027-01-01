@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
@@ -566,6 +568,44 @@ describe('CogSeed IPC service', () => {
     expect(archiveTask).toHaveBeenCalledWith('ipc-user', task.taskId);
   });
 
+  it('archives inactive tasks once per ID and only notifies the dashboard for changes', async ({ onTestFinished }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-batch-'));
+    vi.stubEnv('COGSEED_WORKSPACE_ROOT', dir);
+    vi.resetModules();
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const { createCogSeedTask, updateCogSeedTask, readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { subscribeCogSeedDashboardChanges } = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const service = (await import('../../../../src/main/features/cogseed_backend/ipc-service')).createCogSeedIpcService();
+    const user = 'ipc-batch-user';
+    const ids: string[] = [];
+    for (const status of ['waiting_user', 'recoverable', 'cancelled', 'running', 'completed', 'failed', 'background', 'created', 'queued'] as const) {
+      const { task } = await createCogSeedTask(user, { requestId: 'req-batch-' + status, task: 'Archive batch' });
+      await updateCogSeedTask(user, task.taskId, current => ({
+        ...current, status,
+        resultDeliveryState: status === 'completed' ? 'pending-recovery' : status === 'failed' ? 'pending' : undefined,
+      }));
+      ids.push(task.taskId);
+    }
+    const changed = vi.fn();
+    onTestFinished(subscribeCogSeedDashboardChanges(user, changed));
+    const batch = (taskIds: unknown) => service.action(user, { action: 'archive-batch', taskIds });
+    for (const invalid of [ids[0], [], [ids[0], 42], [ids[0], '../invalid'], Array(501).fill(ids[0])]) {
+      await expect(batch(invalid)).rejects.toThrow();
+    }
+    expect(changed).not.toHaveBeenCalled();
+    const archivedIds = ids.slice(0, 3);
+    await expect(batch([...ids, ids[0], 'cogseed-task-missing'])).resolves.toEqual({
+      archivedCount: 3, skippedCount: 7, archivedIds,
+    });
+    await expect(batch(ids)).resolves.toEqual({ archivedCount: 0, skippedCount: ids.length, archivedIds: [] });
+    expect(changed.mock.calls.map(([change]) => change.taskId)).toEqual(archivedIds);
+    for (const id of ids) expect(Boolean((await readCogSeedTask(user, id))?.archivedAt)).toBe(archivedIds.includes(id));
+  });
+
   it('purges archived records through a user-scoped store operation', async () => {
     const purgeArchivedTasks = vi.fn(async () => ({
       purgedTaskIds: ['cogseed-task-archived'],
@@ -574,12 +614,17 @@ describe('CogSeed IPC service', () => {
     }));
     const service = createCogSeedIpcService({ purgeArchivedTasks });
 
-    await expect(service.purgeArchived('ipc-user')).resolves.toEqual({
+    for (const invalid of [{}, { taskIds: [] }, { taskIds: null }, { taskIds: ['../bad'] }, { taskIds: Array(501).fill('cogseed-task-id') }]) {
+      await expect(service.purgeArchived('ipc-user', invalid)).rejects.toThrow();
+    }
+    expect(purgeArchivedTasks).not.toHaveBeenCalled();
+    const taskIds = ['cogseed-task-archived', 'cogseed-task-result-pending'];
+    await expect(service.purgeArchived('ipc-user', { taskIds })).resolves.toEqual({
       purgedTaskIds: ['cogseed-task-archived'],
       retainedTaskIds: ['cogseed-task-result-pending'],
       failedTaskIds: [],
     });
-    expect(purgeArchivedTasks).toHaveBeenCalledWith('ipc-user');
+    expect(purgeArchivedTasks).toHaveBeenCalledWith('ipc-user', taskIds);
   });
 
   it('resolves Agent execution on the main side and creates linked reassignment tasks', async () => {

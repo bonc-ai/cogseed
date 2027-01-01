@@ -811,14 +811,19 @@ function readCliSession(sessionId) {
     return data;
   } catch { return null; }
 }
-function writeCliSession(sessionId, cliSessionIdValue) {
+function writeCliSession(sessionId, cliSessionIdValue, managedNameHash) {
   if (!cliSessionIdValue) return;
   try {
     fs.mkdirSync(sessionDir(sessionId), { recursive: true });
-    fs.writeFileSync(cliSessionFile(sessionId), JSON.stringify({
+    const file = cliSessionFile(sessionId);
+    const temp = file + '.' + process.pid + '.tmp';
+    fs.writeFileSync(temp, JSON.stringify({
       cli: AGENT_ID, sessionId: cliSessionIdValue, updatedAt: new Date().toISOString(),
-    }));
+      ...(managedNameHash ? { managedNameHash } : {}),
+    }), { mode: 0o600 });
+    fs.renameSync(temp, file);
   } catch (err) {
+    if (AGENT_ID === 'codex') throw new Error('p3394_codex_binding_write_failed');
     console.error('[p3394-gateway] cli-session write failed:', err && err.message);
   }
 }
@@ -1397,6 +1402,8 @@ class CodexAppServerRuntime {
     this.buf = '';
     this.pending = new Map();
     this.threads = new Map();
+    this.threadScopes = new Map();
+    this.busySessions = new Set();
     this.activeTurns = new Map(); // task_id（无则 message_id）→ { threadId }
     this.seq = 0;
     // E-03：spawn 时的配置代次（config.toml/auth.json mtime）——下一轮发现
@@ -1503,9 +1510,9 @@ class CodexAppServerRuntime {
     if (stale) await killProcessTree(stale, 'SIGTERM');
     if (this.child === stale) this.child = null;
     this.buf = '';
-    // 新进程不认识旧 thread：清内存绑定，下一轮按盘上 cli-session.json 走
-    // thread/resume（被拒再退回 thread/start），会话连续性不受影响。
+    // The new process must resume the durable thread before it may accept a turn.
     this.threads.clear();
+    this.threadScopes.clear();
     this.modelIds = null;
     this.pending.clear();
   }
@@ -1575,6 +1582,8 @@ class CodexAppServerRuntime {
     child.stderr.on('data', (chunk) => { if (String(chunk).includes('ERROR')) console.error('[p3394-gateway] codex app-server: ' + String(chunk).trim().slice(-500)); });
     child.on('close', () => {
       if (this.child !== child) return;
+      this.threads.clear();
+      this.threadScopes.clear();
       this._failPending(new Error('p3394_codex_app_server_exited'));
       this.child = null;
     });
@@ -1630,7 +1639,34 @@ class CodexAppServerRuntime {
   }
   get name() { return 'codex'; }
   async openSession() { /* codex 的 thread 在 deliver 里惰性创建 */ }
-  async deliver(sessionId, messageId, text, opts, onDelta, onProgress) {
+  // The outbound hub normally serializes a session. Also guard simultaneous
+  // first messages here so two requests cannot both allocate a native thread.
+  async deliver(sessionId, ...args) {
+    if (this.busySessions.has(sessionId)) throw new Error('p3394_session_conflict');
+    this.busySessions.add(sessionId);
+    try { return await this._deliver(sessionId, ...args); }
+    finally { this.busySessions.delete(sessionId); }
+  }
+  // Titles are optional metadata. A rename must never restart a turn,
+  // replace a thread binding or overwrite an explicit Codex user title.
+  async _syncThreadName(sessionId, threadId, name) {
+    if (typeof name !== 'string' || !name.trim()) return;
+    const binding = readCliSession(sessionId);
+    if (binding?.sessionId !== threadId) return;
+    const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+    const next = digest(name);
+    if (binding.managedNameHash === next) return;
+    try {
+      const { thread } = await this._request('thread/read', { threadId, includeTurns: false }, 3000);
+      if (thread?.id !== threadId || thread.name === undefined) return;
+      if (thread.name && digest(thread.name) !== binding.managedNameHash) return;
+      await this._request('thread/name/set', { threadId, name }, 3000);
+      writeCliSession(sessionId, threadId, next);
+    } catch {
+      console.warn('[p3394-gateway] Codex thread naming unavailable');
+    }
+  }
+  async _deliver(sessionId, messageId, text, opts, onDelta, onProgress) {
     const note = (opts && opts.artifactNote) || '';
     const hint = (opts && opts.peerCallHint) || '';
     const cwd = (opts && opts.cwd) || null;
@@ -1638,34 +1674,45 @@ class CodexAppServerRuntime {
     // 本轮实际模型：单轮下发优先，否则 codex 自己 config.toml 的默认值。
     const requestedModel = (prefs.model && String(prefs.model).trim()) || '';
     await this.start();
+    const scoped = opts?.codexWorkspace === true;
+    const profile = scoped ? 'cogseed-' + crypto.createHash('sha256').update(sessionId).update(cwd).digest('hex').slice(0, 24) : '';
+    const access = scoped ? {
+      cwd, approvalPolicy: 'never', permissions: profile,
+      config: {
+        permissions: { [profile]: { filesystem: { ':minimal': 'read', [cwd]: 'write' }, network: { enabled: false } } },
+        web_search: 'disabled', mcp_servers: {}, project_doc_max_bytes: 0,
+      },
+    } : { cwd, approvalPolicy: 'never', sandbox: 'workspace-write' };
+    const verifyProfile = (response) => {
+      if (!scoped) return;
+      const policy = response?.sandbox;
+      if (response?.activePermissionProfile?.id !== profile || response.activePermissionProfile.extends
+        || response.cwd !== cwd || response.approvalPolicy !== 'never' || policy?.type !== 'workspaceWrite'
+        || policy.networkAccess !== false || !policy.excludeTmpdirEnvVar || !policy.excludeSlashTmp
+        || !Array.isArray(policy.writableRoots) || policy.writableRoots.some(root => root !== cwd)) {
+        throw new Error('p3394_codex_workspace_profile_unavailable');
+      }
+    };
     let threadId = this.threads.get(sessionId);
+    if (threadId && this.threadScopes.get(sessionId) !== profile) {
+      throw new Error('p3394_codex_workspace_changed');
+    }
     if (!threadId) {
-      // G-27 持久化补齐（2026-09-11）：thread 映射此前只在内存——网关重启后
-      // 同一 P3394 会话静默 thread/start 换新原生会话，用户侧表现为"切走再
-      // 切回，智能体新建会话并重发内容"（实测同会话双 rollout）。对齐 sscli
-      // 路径的 cli-session.json：重启后先读盘 thread/resume 恢复原 thread；
-      // resume 被拒（rollout 已删/被孤儿 app-server 占用 writer）才清绑定按
-      // 全新会话处理，下一轮写回新 id。
       const persisted = readCliSession(sessionId);
-      if (persisted && persisted.sessionId) {
-        try {
-          await this._request('thread/resume', { threadId: persisted.sessionId });
-          threadId = persisted.sessionId;
-          this.threads.set(sessionId, threadId);
-        } catch (resumeError) {
-          console.warn('[p3394-gateway] codex thread/resume rejected, starting fresh: '
-            + (resumeError && resumeError.message ? resumeError.message : String(resumeError)));
-          clearCliSession(sessionId);
-        }
+      if (!persisted && fs.existsSync(cliSessionFile(sessionId))) throw new Error('p3394_codex_binding_invalid');
+      if (persisted) {
+        // Losing a writer lease, an unavailable model or a failed permission
+        // check never grants permission to silently fork the conversation.
+        const resumed = await this._request('thread/resume', { threadId: persisted.sessionId, ...access });
+        if (resumed?.thread?.id !== persisted.sessionId) throw new Error('p3394_codex_resume_mismatch');
+        verifyProfile(resumed);
+        threadId = persisted.sessionId;
+        this.threads.set(sessionId, threadId);
+        this.threadScopes.set(sessionId, profile);
       }
     }
     if (!threadId) {
-      // CogSeed 扩展（统一执行入口）：单轮模型 → thread/start 的 model 参数
-      // （与 CogSeed 直连 backend 同一传法）；单轮强度 → config 的
-      // model_reasoning_effort（CogSeed 统一档位 low/high 与 codex 值集 1:1）。
-      // config 是 app-server 的 per-thread 覆盖——若当前版本不认该字段导致
-      // thread/start 被拒，去掉 config 重试一次（强度静默降级、模型保留，
-      // 不让整轮失败）。
+      // Only one thread/start is permitted even on a timeout.
       // E-01 快检：模型名先对**本机权威清单**（models_cache.json，纯文件读）核
       // 一次；命中不了再问 app-server 的枚举清单（慢，只在判负时付）。两处都
       // 没有才拒绝——真机上错名要等模型层 114 秒才回一段原始报文，这里毫秒级
@@ -1675,41 +1722,30 @@ class CodexAppServerRuntime {
       if (localProblem && codexModelProblem(effectiveModel, await this._knownModelIds())) {
         throw new Error(localProblem.message + (requestedModel ? '' : ' [from CODEX_HOME config.toml]'));
       }
+      const effort = prefs.reasoningEffort;
       const startParams = {
-        cwd,
-        approvalPolicy: 'never',
-        sandbox: 'workspace-write',
-        ephemeral: false,
-        model: prefs.model || null,
-        modelProvider: null,
+        ...access, ephemeral: false, model: prefs.model || null, modelProvider: null,
+        ...(effort === 'low' || effort === 'high'
+          ? { config: { ...access.config, model_reasoning_effort: effort } } : {}),
       };
-      const effortLevel = (prefs.reasoningEffort === 'low' || prefs.reasoningEffort === 'high')
-        ? prefs.reasoningEffort
-        : null;
       let result;
       try {
-        result = await this._request('thread/start', effortLevel
-          ? { ...startParams, config: { model_reasoning_effort: effortLevel } }
-          : startParams);
-      } catch (configError) {
-        if (!effortLevel) throw await this._modelDiagnosedError(configError, requestedModel, { assumeModelFault: true });
-        console.warn('[p3394-gateway] codex thread/start rejected effort config; retrying without it: '
-          + (configError && configError.message ? configError.message : String(configError)));
-        try {
-          result = await this._request('thread/start', startParams);
-        } catch (retryError) {
-          // 去掉强度后的重试仍失败：多半不是强度问题而是模型名（E-01）——
-          // 换成带可用模型的错误，别把原始 JSON-RPC 文本丢给用户。
-          throw await this._modelDiagnosedError(retryError, requestedModel, { assumeModelFault: true });
-        }
+        result = await this._request('thread/start', startParams);
+      } catch (error) {
+        throw await this._modelDiagnosedError(error, requestedModel, { assumeModelFault: true });
       }
-      threadId = result && result.thread && result.thread.id;
+      threadId = result?.thread?.id;
       if (!threadId) throw new Error('p3394_codex_thread_start_failed');
-      this.threads.set(sessionId, threadId);
+      // Preserve the id even when an old CLI ignored the requested profile.
+      // No model turn is sent until the effective permissions are verified.
       writeCliSession(sessionId, threadId);
+      verifyProfile(result);
+      this.threads.set(sessionId, threadId);
+      this.threadScopes.set(sessionId, profile);
     }
-    // 可取消键与其余 runtime 一致：task_id 优先（cancel 控制帧按 task_id
-    // 匹配），无 task_id 回退 message_id。
+    await this._syncThreadName(sessionId, threadId, opts?.codexThreadName);
+    // Cancel by task_id when present (matches the host control envelope).
+    // Fall back to message_id for standalone callers.
     const cancelKey = (opts && opts.taskId) || messageId;
     const promise = new Promise((resolve, reject) => {
       // 包装 resolve/reject 以便 turn 结束时同步摘除 activeTurns 登记。
@@ -3063,6 +3099,26 @@ function patchBackgroundJob(jobId, patch) {
   return next;
 }
 
+function isTransientWindowsLedgerError(error) {
+  return process.platform === 'win32'
+    && error && typeof error === 'object'
+    && ['EPERM', 'EACCES', 'EBUSY', 'ENOENT'].includes(error.code);
+}
+
+async function patchBackgroundJobWithRetry(jobId, patch) {
+  let lastError;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return patchBackgroundJob(jobId, patch);
+    } catch (error) {
+      lastError = error;
+      if (!isTransientWindowsLedgerError(error) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 function clearBackgroundJobDeadline(jobId) {
   const timer = backgroundJobTimers.get(jobId);
   if (!timer) return;
@@ -3198,7 +3254,8 @@ function deliverBackgroundFinished(job, result, afterPhase1) {
   const text = payload.summary || (payload.error && payload.error.message) || ('[p3394_background] ' + payload.outcome + ' ' + payload.job_id);
   const send = () => postBackgroundEnvelope(updated, payload, text).then((ok) => {
     if (!ok) return;
-    try { patchBackgroundJob(job.job_id, { state: 'delivered', delivered_at: new Date().toISOString() }); } catch { /* replay will retry */ }
+    void patchBackgroundJobWithRetry(job.job_id, { state: 'delivered', delivered_at: new Date().toISOString() })
+      .catch((error) => console.error('[p3394-gateway] background delivered-state write failed: ' + (error && error.message ? error.message : String(error))));
   });
   // Only network ordering waits for phase1. Disk terminal already exists even
   // if shutdown closes the runtimes while that HTTP acknowledgement is held.
@@ -3597,6 +3654,20 @@ async function handleCancel(envelope) {
   if (admitted.cancelled) return;
   admitted.cancelled = true;
   if (admitted.stop) admitted.stop();
+  // A promoted background run already has a durable phase-1 admission. Finish
+  // its cancellation before waiting for the platform-specific process tree
+  // kill. Windows can take several seconds to reap a child, while the remote
+  // peer must receive the terminal phase-2 outcome immediately.
+  if (admitted.background && admitted.background.promoted) {
+    admitted.background.finish({
+      outcome: 'failed',
+      error: { code: 'p3394_background_cancelled', message: 'Cancelled' },
+    });
+    // Keep the admission-side cancellation path idempotent even when a test
+    // or embedding shim supplies a minimal background controller without the
+    // production controller's own `settled` field.
+    admitted.background.settled = true;
+  }
   if (admitted.phase === 'preparing') {
     postReply(envelope, '[已取消：尚未执行]');
     return;
@@ -3692,6 +3763,14 @@ async function handleEnvelope(envelope) {
     // 兜底），会话连续性由各后端自管（oneshot 走网关 transcript，sscli/codex
     // 常驻进程内建历史）。
     const runtime = runtimeFor();
+    // working_dir was authenticated by resolveEnvelopeWorkingDir above.
+    const codexThreadName = runtime === codexAppServerRuntime && envelope.extensions?.working_dir
+      ? envelope.extensions.codex_thread_name : undefined;
+    const codexWorkspace = envelope.extensions?.codex_workspace === true;
+    if (codexWorkspace && (runtime !== codexAppServerRuntime || process.platform !== 'darwin'
+      || !envelope.extensions.working_dir || runtimeDir !== fs.realpathSync(envelope.extensions.working_dir))) {
+      throw new Error('p3394_codex_workspace_unavailable');
+    }
     const goal = envelope.payload && envelope.payload.metadata && typeof envelope.payload.metadata.goal === 'string'
       ? envelope.payload.metadata.goal
       : '';
@@ -3715,17 +3794,18 @@ async function handleEnvelope(envelope) {
     // background：决策 2 的提升信号控制器——oneshot runner 在 CLI 输出里识别到
     // 提升信号后立即回 accepted 并停止等待；其余 runtime 不认识该回调则维持原行为。
     background = createBackgroundController(envelope, () => stream.stop(), admitted);
+    if (admitted) admitted.background = background;
     if (admitted) admitted.phase = 'running';
     // A runtime may resolve successfully even after cancellation. Do not
     // publish its artifacts, mark the turn seen, or cache its result.
     const cancelled = () => {
       if (!admitted?.cancelled) return false;
-      if (background.promoted) background.finish({
+      if (background.promoted && !background.settled) background.finish({
         outcome: 'failed', error: { code: 'p3394_background_cancelled', message: 'Cancelled' },
       });
       return true;
     };
-    const rawReply = await runtime.deliver(sessionId, envelope.message_id, text, { cwd: runtimeDir, taskId: envelope.task_id, artifactNote, peerCallHint: peerHintThisTurn, execPrefs: executionPrefsFor(envelope), background }, (delta) => stream.push(delta), (line) => stream.pushProgress(line));
+    const rawReply = await runtime.deliver(sessionId, envelope.message_id, text, { cwd: runtimeDir, codexWorkspace, codexThreadName, taskId: envelope.task_id, artifactNote, peerCallHint: peerHintThisTurn, execPrefs: executionPrefsFor(envelope), background }, (delta) => stream.push(delta), (line) => stream.pushProgress(line));
     if (cancelled()) return;
     await stream.finish();
     if (cancelled()) return;

@@ -59,7 +59,7 @@ afterEach(async () => {
 
 async function assemble(taskId: string, conversationId = cid, changes = {}) {
   const { buildRuntimeAssetContextAssembly } = await import('../../../../src/main/features/cogseed_backend/runtime-asset-context');
-  const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+  const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
   const result = await buildRuntimeAssetContextAssembly(user, conversationId, taskId, 'exec-' + taskId,
     { ...context, ...changes });
   await result.recordDelivery?.();
@@ -84,7 +84,7 @@ describe('personal rules in real Runtime asset context', () => {
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const { startCogSeedInteractiveFollowup } = await import('../../../../src/main/features/cogseed_backend/interactive-turn');
     const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+    const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
     const { readReceipt } = await import('../../../../src/main/features/p3394/context-reuse-receipt');
     const inputs = new Map<string, string>();
     const runtime = {
@@ -144,7 +144,7 @@ describe('personal rules in real Runtime asset context', () => {
     const store = await import('../../../../src/main/features/cognition/ontology-md/store');
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+    const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
     const { listOntologyQueryReadReceipts } = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     const grant = source === 'personal' ? await rules.confirmPersonalBotRule(user, confirmation) : undefined;
     const other = await rules.confirmPersonalBotRule(user, { ...confirmation, agentId: 'beta', conversationId: 'thread-beta' });
@@ -312,23 +312,37 @@ describe('personal rules in real Runtime asset context', () => {
 
   it('keeps pins independent, deduplicates standing guidance, and stops after both revocations', async () => {
     const rules = await import('../../../../src/main/features/personal_bot_rules');
-    const projections = await import('../../../../src/main/features/recall/context-projection');
+    const pinnedContext = await import('../../../../src/main/features/cognition/pinned-context');
     const layout = await import('../../../../src/main/util/project-layout');
     const storage = await import('../../../../src/main/storage');
-    const pin = await projections.previewContextProjection(user, { taskRunId: 'user-attach-a', purpose: 'user_pinned',
-      authorization: 'user_confirmed', conversationId: cid, agentId: 'alpha', explicitAssetIds: [confirmation.assetId], confirm: true });
+    const preparedPin = await pinnedContext.prepareComposerPins(user, {
+      cid,
+      agentId: 'alpha',
+      runId: 'user-attach-a',
+      messageId: 'message-a',
+      requestId: 'req-attach-a',
+      assetIds: [confirmation.assetId],
+    });
+    await preparedPin.stage(() => true);
+    const pinId = preparedPin.receipt.projectionId;
     const file = layout.conversationMessageFile(user, cid);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    await storage.appendJsonlAtomic(file, { id: 'message-a', recall_projection_card: { projectionId: pin.id } });
-    expect(await projections.listUserPinnedAssets(user, cid)).toMatchObject([{ title: 'Release', version: '2' }]);
+    await storage.appendJsonlAtomic(file, {
+      id: 'message-a',
+      from: 'user',
+      action_request_id: 'req-attach-a',
+      run_id: 'user-attach-a',
+      projection_receipt: preparedPin.receipt,
+    });
+    expect(await pinnedContext.listConversationPinnedAssets(user, cid)).toMatchObject([{ title: 'Release', version: '2' }]);
     expect((await assemble('pin-only')).text).toContain(body);
     const rule = await rules.confirmPersonalBotRule(user, confirmation);
     const both = await assemble('both');
-    expect(both.receipts).toMatchObject([{ projectionId: pin.id, assetId: rule.assetId }]);
+    expect(both.receipts).toMatchObject([{ projectionId: pinId, assetId: rule.assetId }]);
     const { buildRuntimeOntologyContext } = await import('../../../../src/main/features/cogseed_backend/runtime-asset-context');
     const automatic = await buildRuntimeOntologyContext(user, 'both', { ...context, injectedAssetIds: both.assetIds });
     expect([both.text, ...automatic.map(item => item.type === 'text' ? item.content : '')].join('\n').split(body)).toHaveLength(2);
-    await projections.revokeUserPinnedProjection(user, pin.id);
+    await pinnedContext.revokePinnedContext(user, pinId);
     expect((await assemble('rule-only')).receipts).toMatchObject([{ projectionId: 'personal-bot-rules' }]);
     const previousTurn = await beforeTurn('daily');
     expect(previousTurn.standingBlock).toContain(body);

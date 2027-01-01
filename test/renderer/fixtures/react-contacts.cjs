@@ -211,7 +211,7 @@ ipcMain.handle('cogseed.invoke', async (event, { channel, payload }) => {
   } };
   if (channel === 'config.setUiLanguage') {
     calls.settings = [...(calls.settings || []), payload?.uiLanguage];
-    return payload?.uiLanguage === 'ja'
+    return payload?.uiLanguage === 'ja' && calls.settings.filter(lang => lang === 'ja').length === 1
       ? { ok: false, error: 'synthetic settings failure' }
       : { ok: true, uiLanguage: payload?.uiLanguage };
   }
@@ -260,15 +260,18 @@ app.whenReady().then(async () => {
     await window.loadFile(rendererEntry);
     await waitFor('desktop rail', () => run(`Boolean(${query('#bot-account-menu-trigger')})`));
     await click('#bot-account-menu-trigger');
-    pass('workspace, contacts and cognition are direct peers of the knowledge base', await run(`(() => {
+    pass('workspace, contacts, cognition and knowledge base live in the account menu', await run(`(() => {
       const entries = ['workspace', 'contacts', 'recall', 'kb']
         .map(module => document.querySelector('.bot-account-panel:not([hidden]) [data-chip-action="' + module + '"]'));
-      return entries.every(entry => entry?.getClientRects().length && entry.parentElement === entries[0].parentElement);
+      return entries.every(entry => entry?.getClientRects().length) && !document.querySelector('[data-bot-nav]');
     })()`));
     await click('.bot-account-panel [data-chip-action="settings"]');
+    await waitFor('settings module loaded', () => run(`Boolean(${query('[data-bot-language]')})`));
     pass('settings contains only settings controls', await run(`Boolean(${query('[data-bot-language]')})
       && !${query('main [data-rail-module]')}`));
-    pass('opening settings returns focus to the account trigger', await run(`document.activeElement === ${query('#bot-account-menu-trigger')}`));
+    await waitFor('settings owns focus after the account menu disappears', () => run(
+      `document.activeElement === ${query('main[data-bot-module="settings"]')}`));
+    pass('focus leaves the hidden account trigger', await run(`!${query('#bot-account-menu-trigger')}.getClientRects().length`));
     const changeLocale = value => run(`(() => {
       const select = ${query('[data-bot-language]')};
       select.value = ${JSON.stringify(value)};
@@ -279,17 +282,23 @@ app.whenReady().then(async () => {
     await changeLocale('ja');
     await waitFor('rejected setting shows a failure', () => run(`Boolean(${query('[data-bot-language-error]')})`));
     pass('failed language save retains the previous value', await run(`${query('[data-bot-language]')}?.value === 'en'`));
+    await changeLocale('ja');
+    await waitFor('language retry updates dynamic tab labels', () => run(`
+      ${query('#bot-settings-title')}?.textContent === '設定'
+      && ${query('[data-bot-settings-tab="general"]')}?.textContent.includes('一般')
+      && !${query('[data-bot-language-error]')}`));
     await changeLocale('pt');
     await waitFor('language outside the boot bundle is translated', () => run(`${query('#bot-settings-title')}?.textContent === 'Configurações'`));
     await changeLocale('zh');
     await waitFor('Chinese restored', () => run(`${query('#bot-settings-title')}?.textContent === '设置'`));
-    pass('settings invokes the original language writer', calls.settings.join(',') === 'en,ja,pt,zh');
+    pass('settings invokes the original language writer', calls.settings.join(',') === 'en,ja,ja,pt,zh');
     await openBotModule(run, 'contacts');
     await waitFor('contacts page', () => run(`Boolean(${query('[data-contacts-page]')})`));
     await waitFor('contacts loaded', () => run(`${query('[data-contact-id="cs_contact_a"]')} !== null`));
     pass('rail opens desktop contacts page', await run(`Boolean(${query('[data-contacts-page]')})`));
-    pass('contacts keeps the shared BOT sidebar on desktop', await run(
-      `getComputedStyle(${query('.assistant-sidebar')}).display === 'flex'`,
+    pass('contacts owns the active settings destination with no duplicate assistant sidebar', await run(
+      `getComputedStyle(${query('.assistant-sidebar')}).display === 'none'
+        && Boolean(${query('.settings-group-nav [data-settings-destination="contacts"][aria-current="page"]')}?.getClientRects().length)`,
     ));
 
     await setInput('[data-contacts-search]', 'Unmatched fixture contact');

@@ -4,11 +4,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 vi.mock('../../../../src/main/logger', () => ({ createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
-vi.mock('../../../../src/main/features/cognition/candidate-submission', () => ({
-  submitCognitionCandidate: vi.fn(async (_userId: string, input: Record<string, unknown>) => ({
-    id: 'cand-two-homes', status: 'pending_review', ...input,
-  })),
-}));
 
 let root: string;
 let previous: string | undefined;
@@ -94,7 +89,7 @@ describe('cognition/two-homes — 两家读 + 候选写', () => {
     await seed();
     const { captureSkillTree } = await import('../../../../src/main/features/skills/snapshot-service');
     const { appendFullSkillVersion } = await import('../../../../src/main/features/skills/version-store');
-    const { recordRecallUsage } = await import('../../../../src/main/features/recall/usage-service');
+    const { recordRecallUsage } = await import('../../../../src/main/features/cognition/usage-service');
     const skillDir = path.join(root, uid, 'cloud', 'skills', 'rmb-uppercase');
     const tree = await captureSkillTree(skillDir);
     await appendFullSkillVersion(uid, 'rmb-uppercase', {
@@ -162,27 +157,6 @@ describe('cognition/two-homes — 两家读 + 候选写', () => {
     expect(rules.items.map((item) => item.title).sort()).toEqual(['报价规则', '解释偏好']);
     const queried = await readTwoHomes(uid, { query: '大写' });
     expect(queried.items.map((item) => item.id)).toEqual(['rmb-uppercase']);
-  });
-
-  it('候选写按家校验类型并委托统一候选入口', async () => {
-    await seed();
-    const { submitTwoHomesCandidate } = await import('../../../../src/main/features/cognition/two-homes');
-    const submission = await import('../../../../src/main/features/cognition/candidate-submission');
-    const result = await submitTwoHomesCandidate(uid, {
-      home: 'skill',
-      candidate: { suggestedType: 'template', summary: '周报模板', judgment: '按三段写', suggestedScope: 'general', suggestedAction: 'create', risk: 'low' } as never,
-    });
-    expect(result).toMatchObject({ home: 'skill', pool: 'recall', status: 'pending_review' });
-    expect(submission.submitCognitionCandidate).toHaveBeenCalledOnce();
-
-    await expect(submitTwoHomesCandidate(uid, {
-      home: 'skill',
-      candidate: { suggestedType: 'rule' } as never,
-    })).rejects.toThrow('template/skill_method');
-    await expect(submitTwoHomesCandidate(uid, {
-      home: 'ontology',
-      candidate: { suggestedType: 'template' } as never,
-    })).rejects.toThrow('template/skill_method');
   });
 
   it('readTwoHomes reads ONTOLOGY.md rules, entities, and concepts when ONTOLOGY.md is active', async () => {

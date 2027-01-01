@@ -148,8 +148,8 @@ describe('task runtime scope boundary', () => {
     //     `recall/injection-receipt` is a shared feature module here, imported
     //     the same way by product_analytics and group_chat.
     const sanctionedSpecifiers: Record<string, RegExp[]> = {
-      'account-migration-files.ts': [/^\.\.\/recall\/asset-service$/, /^\.\.\/recall\/store$/],
-      'ipc-service.ts': [/^\.\.\/recall\/injection-receipt$/],
+      'account-migration-files.ts': [/^\.\.\/cognition\/asset-service$/, /^\.\.\/cognition\/store$/],
+      'ipc-service.ts': [/^\.\.\/cognition\/injection-receipt$/],
     };
     const backendDir = path.join(srcDir, 'cogseed_backend');
     const offenders: string[] = [];

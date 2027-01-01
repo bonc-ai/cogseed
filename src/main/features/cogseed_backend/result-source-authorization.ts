@@ -164,7 +164,7 @@ async function authorizeHistoryReceipt(userId: string, request: RuntimeKernelReq
   const { name, input } = row.tool!;
   const hostScope = { userId, requestId: request.requestId, runtimeSessionId: request.runtimeSessionId,
     readOnlyRoots: request.readOnlyRoots, writableRoots: request.writableRoots, workingDir: request.workingDir };
-  const { currentRuntimeOntologyMdResult, deriveRuntimeTaskScope } = await import('./cognition-query-host-adapter');
+  const { deriveRuntimeTaskScope, verifyRuntimeOntologyMdReceipt } = await import('./cognition-query-host-adapter');
   const derived = await deriveRuntimeTaskScope(hostScope);
   if ('error' in derived || derived.agentId !== request.agentId) return false;
   assertCapabilityScope(userId, capabilityScope);
@@ -243,7 +243,7 @@ async function authorizeHistoryReceipt(userId: string, request: RuntimeKernelReq
         return !shouldPreferOntologyMdForStanding(userId);
       }
       const { readReceipt: _receipt, ...recorded } = parsed;
-      return isDeepStrictEqual(recorded, await currentRuntimeOntologyMdResult(input, derived));
+      return verifyRuntimeOntologyMdReceipt(input, derived, recorded);
     }
     case 'ontology_graph_read':
       return row.request_id === request.requestId;

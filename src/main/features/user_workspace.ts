@@ -161,46 +161,55 @@ function _isWorkspaceSelectionBlocked(dirPath: string): ReturnType<typeof macosT
   return blocked;
 }
 
-/** Effective path for a given scope: project's selection (if any) → default's
- *  selection (if any) → DEFAULT_USER_WORKSPACE. Privacy-protected legacy
- *  selections are never probed and never returned as execution roots. */
-function _effectivePath(cfg: WorkspaceConfig, projectId?: string): string {
-  if (projectId) {
-    const entry = cfg.projects[projectId];
-    if (entry?.selectedPath) {
-      const blocked = _isWorkspaceSelectionBlocked(entry.selectedPath);
-      if (blocked) {
-        log.warn('project workspace path is privacy-protected — falling back without stat', {
-          projectId, path: logPathRef(entry.selectedPath), reason: blocked.reason,
-        });
-      } else {
-        try {
-          if (fs.statSync(entry.selectedPath).isDirectory()) return entry.selectedPath;
-        } catch {
-          log.warn('project workspace path missing — falling back to default', {
-            projectId, path: logPathRef(entry.selectedPath),
-          });
-        }
-      }
-    }
-  }
-  if (cfg.default.selectedPath) {
-    const blocked = _isWorkspaceSelectionBlocked(cfg.default.selectedPath);
+// Remember just the last missing selection per account and scope. Directory
+// existence is still checked on each execution so a remounted drive recovers.
+const missingSelections = new Map<string, string>();
+const protectedSelections = new Map<string, string>();
+function selectionKey(userId: string, projectId?: string): string {
+  return JSON.stringify([userId, projectId || null]);
+}
+
+function _workspaceStatus(userId: string, cfg: WorkspaceConfig, projectId?: string, display = false) {
+  let configuredPathMissing = false;
+  for (const scope of projectId ? [projectId, undefined] : [undefined]) {
+    const key = selectionKey(userId, scope);
+    const dir = _readEntry(cfg, scope).selectedPath;
+    if (protectedSelections.get(key) !== dir) protectedSelections.delete(key);
+    if (missingSelections.get(key) !== dir) missingSelections.delete(key);
+    if (!dir) continue;
+    const blocked = _isWorkspaceSelectionBlocked(dir);
     if (blocked) {
-      log.warn('default workspace path is privacy-protected — using DEFAULT_USER_WORKSPACE without stat', {
-        path: logPathRef(cfg.default.selectedPath), reason: blocked.reason,
-      });
+      if (!display && !protectedSelections.has(key)) {
+        protectedSelections.set(key, dir);
+        log.warn(scope
+          ? 'project workspace path is privacy-protected — falling back without stat'
+          : 'default workspace path is privacy-protected — using DEFAULT_USER_WORKSPACE without stat',
+        { projectId: scope, path: logPathRef(dir), reason: blocked.reason });
+      }
+      continue;
+    }
+    // Painting the chip cannot trigger macOS privacy prompts. Reuse the
+    // latest execution observation for user-selected Desktop/Documents/etc.
+    protectedSelections.delete(key);
+    if (display && process.platform === 'darwin') {
+      if (!missingSelections.has(key)) return { effectivePath: dir, configuredPathMissing };
     } else {
       try {
-        if (fs.statSync(cfg.default.selectedPath).isDirectory()) return cfg.default.selectedPath;
-      } catch {
-        log.warn('default workspace path missing — using DEFAULT_USER_WORKSPACE', {
-          path: logPathRef(cfg.default.selectedPath),
-        });
-      }
+        if (fs.statSync(dir).isDirectory()) {
+          missingSelections.delete(key);
+          return { effectivePath: dir, configuredPathMissing };
+        }
+      } catch { /* Missing or inaccessible directory falls through. */ }
     }
+    if (!missingSelections.has(key)) {
+      missingSelections.set(key, dir);
+      log.warn(scope ? 'project workspace path missing — falling back to default'
+        : 'default workspace path missing — using DEFAULT_USER_WORKSPACE',
+      { ...(scope ? { projectId: scope } : {}), path: logPathRef(dir) });
+    }
+    configuredPathMissing = true;
   }
-  return DEFAULT_USER_WORKSPACE;
+  return { effectivePath: DEFAULT_USER_WORKSPACE, configuredPathMissing };
 }
 
 function _configuredDisplayPath(cfg: WorkspaceConfig, projectId?: string): string {
@@ -223,7 +232,7 @@ function _isManagedWorkspaceRoot(dirPath: string): boolean {
 
 /** Same effective selection as execution, without provisioning the default root. */
 export function getWorkspacePathReadOnly(userId: string, projectId?: string): string {
-  return _effectivePath(readConfig(userId), projectId);
+  return _workspaceStatus(userId, readConfig(userId), projectId).effectivePath;
 }
 
 /**
@@ -235,7 +244,7 @@ export function getWorkspacePathReadOnly(userId: string, projectId?: string): st
  */
 export function getWorkspacePath(userId: string, projectId?: string): string {
   const cfg = readConfig(userId);
-  const resolved = _effectivePath(cfg, projectId);
+  const resolved = _workspaceStatus(userId, cfg, projectId).effectivePath;
   // A1: the default workspace is where runs get their writable root, so it must
   // exist before anything asks for it — a run pointed at a missing directory has
   // no writable root and only search tools (P2-1). Safe to create: the path is
@@ -320,6 +329,8 @@ export function setWorkspacePath(
     recentPaths: recents.slice(0, MAX_RECENT),
   });
   writeConfig(userId, next);
+  missingSelections.delete(selectionKey(userId, projectId));
+  protectedSelections.delete(selectionKey(userId, projectId));
   log.info('workspace path updated', { userId, projectId: projectId || '(default)', path: logPathRef(resolved) });
   _sweepFileCacheForWorkspace(userId, resolved);
   return { ok: true, path: resolved };
@@ -345,8 +356,10 @@ export function resetWorkspacePath(userId: string, projectId?: string): { ok: tr
     recentPaths: recents.slice(0, MAX_RECENT),
   });
   writeConfig(userId, next);
+  missingSelections.delete(selectionKey(userId, projectId));
+  protectedSelections.delete(selectionKey(userId, projectId));
 
-  const effective = _effectivePath(next, projectId);
+  const effective = _workspaceStatus(userId, next, projectId).effectivePath;
   log.info('workspace path reset', { userId, projectId: projectId || '(default)', effective: logPathRef(effective) });
   _sweepFileCacheForWorkspace(userId, effective);
   return { ok: true, path: effective };
@@ -371,6 +384,8 @@ function _sweepFileCacheForWorkspace(userId: string, workspacePath: string): voi
  */
 export function getWorkspaceInfo(userId: string, projectId?: string): {
   currentPath: string;
+  effectivePath: string;
+  configuredPathMissing: boolean;
   defaultPath: string;
   isDefault: boolean;
   recentPaths: string[];
@@ -392,6 +407,7 @@ export function getWorkspaceInfo(userId: string, projectId?: string): {
     .slice(0, MAX_RECENT);
   return {
     currentPath,
+    ..._workspaceStatus(userId, cfg, projectId, true),
     defaultPath: DEFAULT_USER_WORKSPACE,
     isDefault,
     recentPaths,

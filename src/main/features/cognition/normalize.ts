@@ -1,4 +1,4 @@
-import { parseAbilityAssetReference } from '../recall/asset-reference';
+import { parseAbilityAssetReference } from './asset-reference';
 import type { CognitionAssetType, CognitionCandidateAction, CognitionRelationRef } from './types';
 
 export function titleFromText(text: string | undefined | null, fallback: string): string {

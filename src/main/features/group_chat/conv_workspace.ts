@@ -45,7 +45,7 @@ const ILLEGAL_CHARS_RE = /[\\/:*?"<>|]/g;
 
 /** Share the execution resolver's explicit-selection contract with read-only
  * consumers. A stale, implicit or system/temp-root binding grants no access. */
-function existingExplicitWorkspace(state: { coding_project_dir?: string; coding_project_dir_explicit?: boolean }): string | undefined {
+export function existingExplicitWorkspace(state: { coding_project_dir?: string; coding_project_dir_explicit?: boolean }): string | undefined {
   const dir = state.coding_project_dir;
   if (state.coding_project_dir_explicit !== true || !dir || !path.isAbsolute(dir)) return undefined;
   try {
@@ -65,6 +65,13 @@ export async function getConversationWorkspaceReadRoots(uid: string, cid: string
   // UI enrichment. Existing callers retain their original lookup/union.
   const conversation = current ?? await getConversation(uid, cid);
   if (!conversation) return [];
+  if (conversation.personal_bot_agent_id && !conversation.space_id) {
+    const { getPersonalAssistantDirectory } = await import('../agents');
+    if (getPersonalAssistantDirectory(uid, conversation.personal_bot_agent_id)) {
+      const scoped = await resolveReceptionWorkspaceReadOnly(uid, cid, conversation);
+      return scoped ? [scoped.root] : [];
+    }
+  }
   if (conversation.personal_bot_agent_id) {
     try {
       const scoped = await resolveReceptionWorkspaceReadOnly(uid, cid, conversation);
@@ -258,6 +265,15 @@ export async function resolveReceptionWorkspaceReadOnly(
       ...(options.includeLogicalRoot ? { logicalRoot: explicit } : {}),
     } : null;
   }
+  if (conversation.personal_bot_agent_id && !conversation.space_id) {
+    const { getPersonalAssistantDirectory } = await import('../agents');
+    const directory = getPersonalAssistantDirectory(uid, conversation.personal_bot_agent_id);
+    if (directory) {
+      const root = existingExplicitWorkspace({ coding_project_dir: directory, coding_project_dir_explicit: true });
+      return root ? { root: canonicalizePath(root), source: 'explicit',
+        ...(options.includeLogicalRoot ? { logicalRoot: root } : {}) } : null;
+    }
+  }
   if (personalSpaceProjectDir) return {
     root: personalSpaceProjectDir, source: 'space',
     ...(options.includeLogicalRoot ? { logicalRoot: personalSpaceLogicalDir } : {}),
@@ -307,35 +323,29 @@ async function _resolveSpaceProjectDir(uid: string, spaceId: string): Promise<st
  * The slug directory is created by producing tools, not by slug selection;
  * an existing legacy directory may be migrated to its current space here. */
 export async function getConversationWorkspacePath(uid: string, cid: string): Promise<string> {
-  // Resolve the conv's project/space membership ONCE so workspace resolution
-  // picks up the scoped selection. 空间会话（space_id 有值）的工作目录
-  // 进各自空间目录（spaces/<sid>/workspace/），未绑空间会话保持 userWorkSpace 根。
-  let projectId: string | undefined;
-  let spaceId: string | undefined;
-  let isPersonalBot = false;
-  let conversation: Conversation | undefined;
+  let conversation: Conversation | null;
   try {
-    const conv = await getConversation(uid, cid);
-    if (conv) {
-      conversation = conv;
-      isPersonalBot = !!conv.personal_bot_agent_id;
-      const pid = (conv as any).project_id;
-      if (typeof pid === 'string' && pid) projectId = pid;
-      const sid = (conv as any).space_id;
-      if (typeof sid === 'string' && sid) spaceId = sid;
-    } else {
-      // Legacy convs (created before this feature shipped) keep using the root
-      // workspace verbatim — we detect them by absence of a conversation record:
-      // if the conv index has nothing for cid, the bus is operating on a phantom
-      // and we don't want to spawn a directory off it. In practice every active
-      // bus path runs after `chats.createConversation`, so this branch is rare.
-      log.warn(`no conv record for cid=${cid} — falling back to root workspace`);
-      return getWorkspacePath(uid);
-    }
+    conversation = await getConversation(uid, cid);
   } catch (err) {
     log.warn(`getConversation failed cid=${cid}: ${(err as Error).message} — falling back to root`);
     return getWorkspacePath(uid);
   }
+  return workspaceForConversation(uid, cid, conversation);
+}
+
+/** Capture membership and cwd together. An unreadable conversation cannot
+ * grant a fallback execution directory. Missing legacy records still can. */
+export async function resolveTurnWorkspace(uid: string, cid: string) {
+  const conversation = await getConversation(uid, cid);
+  const workingDir = await workspaceForConversation(uid, cid, conversation);
+  return { conversation, workingDir };
+}
+
+async function workspaceForConversation(uid: string, cid: string, conversation: Conversation | null): Promise<string> {
+  if (!conversation) return getWorkspacePath(uid);
+  const isPersonalBot = !!conversation.personal_bot_agent_id;
+  const projectId = typeof conversation.project_id === 'string' && conversation.project_id || undefined;
+  const spaceId = typeof conversation.space_id === 'string' && conversation.space_id || undefined;
 
   // Resolve fixed personal space authority before touching any legacy
   // fallback root, slug persistence or workspace migration. Reuse the same
@@ -373,6 +383,15 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
     }
     if (state.coding_project_dir && path.isAbsolute(state.coding_project_dir)) {
       log.warn(`coding_project_dir missing or system/tmp cid=${cid} dir=${state.coding_project_dir} — using default workspace for execution`);
+    }
+  }
+  if (isPersonalBot && !spaceId && conversation.personal_bot_agent_id) {
+    const { getPersonalAssistantDirectory } = await import('../agents');
+    const directory = getPersonalAssistantDirectory(uid, conversation.personal_bot_agent_id);
+    if (directory) {
+      const root = existingExplicitWorkspace({ coding_project_dir: directory, coding_project_dir_explicit: true });
+      if (!root) throw new Error('E_PERSONAL_BOT_WORKSPACE_UNAVAILABLE: choose the working folder again');
+      return canonicalizePath(root);
     }
   }
 

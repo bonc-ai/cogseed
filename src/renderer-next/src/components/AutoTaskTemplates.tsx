@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Button, Checkbox, Field } from './SharedFormControls';
 import { createAutoRoutine, missedRunPolicy, type AutoTask, type RoutinePolicy } from '../api/auto';
 import type { Bot } from '../api/directory';
@@ -17,8 +17,8 @@ export const autoTaskTemplates = [
 
 export type AutoTaskTemplate = typeof autoTaskTemplates[number];
 
-export function AutoTaskRecommendations({ t, disabled, onSelect }: {
-  t: T; disabled: boolean; onSelect: (template: AutoTaskTemplate) => void;
+export function AutoTaskRecommendations({ t, disabled, onSelect, children }: {
+  t: T; disabled: boolean; onSelect: (template: AutoTaskTemplate) => void; children?: ReactNode;
 }) {
   return (
     <section className="auto-recommendations" aria-labelledby="auto-recommendations-title">
@@ -39,6 +39,7 @@ export function AutoTaskRecommendations({ t, disabled, onSelect }: {
           </li>
         ))}
       </ul>
+      {children}
     </section>
   );
 }

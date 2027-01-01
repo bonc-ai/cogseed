@@ -212,12 +212,22 @@ export async function hubGetConsents(userId: string): Promise<Record<string, boo
 
 /** 授权/撤回一个 scope；返回 false 表示服务端没接受（调用方应把开关回滚）。 */
 export async function hubSetConsent(userId: string, scope: string, granted: boolean): Promise<boolean> {
-  const detailed = await requestDetailed(
+  const detailed = await hubSetConsentDetailed(userId, scope, granted);
+  return detailed.ok;
+}
+
+/** Detailed variant for the settings UI: callers can explain whether the
+ * consent write failed because the account is signed out, the Hub is
+ * unreachable, the session expired, or the service rejected the change. */
+export async function hubSetConsentDetailed(
+  userId: string, scope: string, granted: boolean,
+): Promise<{ ok: true } | { ok: false; code: string }> {
+  const result = await requestDetailed<unknown>(
     userId,
     `/api/v1/consent/${encodeURIComponent(scope)}`,
     { method: granted ? 'PUT' : 'DELETE' },
   );
-  return detailed.ok;
+  return result.ok ? { ok: true } : result;
 }
 
 /** 发申请；带错误码，界面据此区分「不可被搜」与「网络问题」。 */

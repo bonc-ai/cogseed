@@ -23,13 +23,14 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { userSpacesDir, spaceMetaFile, spaceContentDir, SPACE_DIR_MARKER, invalidateSpaceDirCache, sanitizeSpaceDirName, userAgentsDir, userMarketplaceAgentsDir, userSkillsDir, WS_ROOT } from '../paths';
+import { userCreatorLocalDir, userSpacesDir, spaceMetaFile, spaceContentDir, SPACE_DIR_MARKER, invalidateSpaceDirCache, sanitizeSpaceDirName, userAgentsDir, userMarketplaceAgentsDir, userSkillsDir, WS_ROOT } from '../paths';
 import { isSystemTmpDir } from '../util/path-sandbox';
 import { nowIso, readJson, writeJson, safeId } from '../storage';
 import { fileEditLock } from '../util/locks';
 import { withAssistantLifecycleAdmissions } from './assistant_lifecycle/admission';
 import type { AssistantSpaceReference } from './assistant_lifecycle/types';
 import { createLogger } from '../logger';
+import { logErrorSummary, maskId } from '../util/log-redact';
 import { getRendererTable } from '../i18n';
 import { limitNameDisplayText } from '../util/name-limit';
 import {
@@ -38,7 +39,7 @@ import {
   resolveRoleTemplateId,
   type RoleTemplateCatalogEntry,
 } from './personal_ontology_contract';
-import type { RecallAbilityAssetRecord } from './recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './cognition/asset-types';
 import type { RefResolution, TemplateProjectDirRequirement, TemplateRef } from './template_types';
 
 const log = createLogger('spaces');
@@ -47,6 +48,8 @@ const log = createLogger('spaces');
 
 export interface Space {
   space_id: string;
+  /** Local spaces may reuse account assistants when explicitly enabled. */
+  assistant_access?: 'workspace' | 'account';
   name: string;
   /** 系统预置名称对应的稳定 i18n key；用户重命名后清除。 */
   system_name_key?: string;
@@ -65,6 +68,8 @@ export interface Space {
   extra_skills: string[];
   /** 空间级扩充智能体。 */
   extra_agents: string[];
+  /** Identifies a direct grant across removal and re-add. Legacy grants have no id. */
+  agent_grant_ids?: Record<string, string>;
   /** 空间类型（缺省 complex_project；四类之一）。 */
   space_type?: SpaceType;
   /** 持续目标/工作领域（一个空间一个）。 */
@@ -141,7 +146,7 @@ export interface SpaceResources {
   invalid_refs: { skills: string[]; agents: string[] };
 }
 
-export type SpaceError = 'name_empty' | 'name_dup' | 'not_found' | 'too_long' | 'invalid_space_type' | 'invalid_join_mode' | 'invalid_member_permission' | SpaceProjectDirError;
+export type SpaceError = 'name_empty' | 'name_dup' | 'not_found' | 'too_long' | 'invalid_space_type' | 'invalid_join_mode' | 'invalid_member_permission' | 'workspace_recycle_failed' | SpaceProjectDirError;
 
 // ── 空间扩展─────────────────────
 
@@ -327,6 +332,11 @@ function _normaliseSpace(raw: any): Space | null {
     secondary_template_ids: secondary,
     extra_skills: filt(raw.extra_skills),
     extra_agents: filt(raw.extra_agents),
+    ...(raw.agent_grant_ids && typeof raw.agent_grant_ids === 'object' && !Array.isArray(raw.agent_grant_ids)
+      ? { agent_grant_ids: Object.fromEntries(Object.entries(raw.agent_grant_ids)
+        .filter(([id, grant]) => safeId(id) && typeof grant === 'string' && !!grant)) as Record<string, string> }
+      : {}),
+    assistant_access: raw.assistant_access === 'account' ? 'account' : 'workspace',
     space_type: isSpaceType(raw.space_type) ? raw.space_type : 'complex_project',
     sustained_outcome: typeof raw.sustained_outcome === 'string' && raw.sustained_outcome ? raw.sustained_outcome : undefined,
     instructions: typeof raw.instructions === 'string' && raw.instructions ? raw.instructions : undefined,
@@ -442,6 +452,21 @@ function syncSpaceDirName(uid: string, spaceId: string, name: string): void {
   }
 }
 
+/** Rotate only the added member's context. Renames, skill edits and repeated
+ * adds must not reset ongoing work for any existing collaborator. */
+function replaceExtraAgents(space: Space, next: string[], removed: readonly string[] = []): void {
+  const previous = new Set(space.extra_agents);
+  // A single confirmed edit can revoke and re-admit the same id.
+  for (const id of removed) previous.delete(id);
+  const current = new Set(next);
+  const grants = new Map(Object.entries(space.agent_grant_ids ?? {}));
+  for (const id of grants.keys()) if (!current.has(id)) grants.delete(id);
+  for (const id of current) if (!previous.has(id)) grants.set(id, crypto.randomUUID());
+  space.extra_agents = next;
+  if (grants.size) space.agent_grant_ids = Object.fromEntries(grants);
+  else delete space.agent_grant_ids;
+}
+
 function _readSpace(uid: string, spaceId: string): Promise<Space | null> {
   const f = spaceMetaFile(uid, spaceId);
   if (!fs.existsSync(f)) return Promise.resolve(null);
@@ -471,9 +496,14 @@ function _notifyDirty(): void {
   } catch { /* features/sync stripped */ }
 }
 
+/** Reserved namespace for isolated spaces created by explicit group creation. */
+export function isGroupSpaceId(spaceId: string): boolean {
+  return /^sp_group_[a-f0-9]{24}$/.test(spaceId);
+}
+
 const SPACE_ID_RE = /^[A-Za-z0-9_-]+$/;
 
-function genSpaceId(): string {
+export function genSpaceId(): string {
   return 'sp_' + crypto.randomBytes(6).toString('hex');
 }
 
@@ -653,20 +683,21 @@ async function spaceBindingAgentIds(uid: string, space: Partial<Space>): Promise
  * the authoritative read inside the owner lock recalculates additions. */
 async function withSpaceBindingMutation<T>(
   uid: string, spaceId: string, propose: (space: Space) => Partial<Space>, operation: () => Promise<T>,
+  reauthorize: readonly string[] = [],
 ): Promise<T> {
   const retry = Symbol('space binding changed');
   for (;;) {
     const before = await _readSpace(uid, spaceId);
     const previousIds = before ? await spaceBindingAgentIds(uid, before) : [];
     const proposedIds = before ? await spaceBindingAgentIds(uid, propose(before)) : [];
-    const admitted = proposedIds.filter(id => !previousIds.includes(id));
+    const admitted = proposedIds.filter(id => !previousIds.includes(id) || reauthorize.includes(id));
     const result = await withAssistantLifecycleAdmissions(uid, admitted, () =>
       fileEditLock(userSpacesDir(uid)).runExclusive(async () => {
         const current = await _readSpace(uid, spaceId);
         if (current) {
           const oldIds = await spaceBindingAgentIds(uid, current);
           const newIds = await spaceBindingAgentIds(uid, propose(current));
-          if (newIds.some(id => !oldIds.includes(id) && !admitted.includes(id))) return retry;
+          if (newIds.some(id => (!oldIds.includes(id) || reauthorize.includes(id)) && !admitted.includes(id))) return retry;
         }
         return operation();
       }));
@@ -850,6 +881,17 @@ export async function getSpace(uid: string, spaceId: string): Promise<Space | nu
 
 export async function spaceExists(uid: string, spaceId: string): Promise<boolean> {
   return (await getSpace(uid, spaceId)) !== null;
+}
+
+function spaceDeletedMarkerFile(uid: string, spaceId: string): string {
+  return path.join(userCreatorLocalDir(uid), 'deleted-spaces', spaceId + '.json');
+}
+
+// Match the machine-local lifetime of the confirmed creation request. A
+// storage error cannot be treated as proof that deletion never happened.
+export function isSpaceDeleted(uid: string, spaceId: string): boolean {
+  if (!safeId(spaceId)) throw new Error('invalid workspace id');
+  return !!fs.statSync(spaceDeletedMarkerFile(uid, spaceId), { throwIfNoEntry: false });
 }
 
 /** Resolve the exact displayed name within the requesting user's spaces. */
@@ -1308,7 +1350,8 @@ export async function updateSpace(uid: string, spaceId: string, opts: Parameters
     ...(opts.base_agent !== undefined ? { base_agent: opts.base_agent || undefined, base_agents: opts.base_agent ? [opts.base_agent] : [] } : {}),
     ...(opts.base_agents !== undefined ? { base_agents: opts.base_agents || [], base_agent: opts.base_agents?.[0] } : {}),
     ...(opts.agentChanges ? { extra_agents: applyResourceChanges(cur.extra_agents, opts.agentChanges) } : {}),
-  }), () => updateSpaceAdmitted(uid, spaceId, opts, assertCurrent));
+  }), () => updateSpaceAdmitted(uid, spaceId, opts, assertCurrent),
+  opts.agentChanges?.add?.filter(id => opts.agentChanges?.remove?.includes(id)));
 }
 
 interface ResourceChanges { add?: string[]; remove?: string[] }
@@ -1339,6 +1382,7 @@ async function updateSpaceAdmitted(
     join_mode?: 'direct' | 'apply' | 'invite';
     member_permission?: 'view_export' | 'view_only' | 'hidden';
     projectDir?: string | null;
+    assistant_access?: 'workspace' | 'account';
     agentChanges?: ResourceChanges;
     skillChanges?: ResourceChanges;
   },
@@ -1385,7 +1429,7 @@ async function updateSpaceAdmitted(
     if (checked.ok === false) return { ok: false, error: checked.error };
     cur.project_dir = checked.path;
   }
-  if (opts.agentChanges) cur.extra_agents = applyResourceChanges(cur.extra_agents, opts.agentChanges);
+  if (opts.agentChanges) replaceExtraAgents(cur, applyResourceChanges(cur.extra_agents, opts.agentChanges), opts.agentChanges.remove);
   if (opts.skillChanges) cur.extra_skills = applyResourceChanges(cur.extra_skills, opts.skillChanges);
   if (opts.base_agent !== undefined) {
     cur.base_agent = opts.base_agent === null || !opts.base_agent ? undefined : opts.base_agent;
@@ -1412,6 +1456,13 @@ async function updateSpaceAdmitted(
   }
   // 分享/权限字段（图 1 权限设置弹窗：设为私密 / 成员权限 / 加入方式）
   if (opts.shared !== undefined) cur.shared = opts.shared === true;
+  if (opts.assistant_access !== undefined) {
+    if (opts.assistant_access !== 'workspace' && opts.assistant_access !== 'account') {
+      return { ok: false, error: 'invalid_space_type' };
+    }
+    cur.assistant_access = opts.assistant_access;
+  }
+  if (cur.shared && cur.assistant_access === 'account') cur.assistant_access = 'workspace';
   if (opts.join_mode !== undefined) {
     if (opts.join_mode === 'direct' || opts.join_mode === 'apply' || opts.join_mode === 'invite') cur.join_mode = opts.join_mode;
     else return { ok: false, error: 'invalid_join_mode' };
@@ -1504,6 +1555,24 @@ export async function deleteSpace(
 ): Promise<{ ok: true } | { ok: false; error: SpaceError }> {
   const cur = await _readSpace(uid, spaceId);
   if (!cur) return { ok: false, error: 'not_found' };
+  let recycleBatch: unknown;
+  try {
+    const { createAppRecycleBatchForWorkspace } = await import('./recycle_bin');
+    recycleBatch = await createAppRecycleBatchForWorkspace(uid, spaceId, cur.name);
+  } catch (err) {
+    log.warn('workspace recycle archive failed', {
+      user_id: maskId(uid),
+      space_id: spaceId,
+      error: logErrorSummary(err),
+    });
+  }
+  if (!recycleBatch) return { ok: false, error: 'workspace_recycle_failed' };
+  // Pending workspace requests only use preallocated personal space ids.
+  // Persist the deletion before unlinking, so a lost completion receipt
+  // cannot re-grant access on this machine after restart.
+  if (/^sp_[a-f0-9]{12}$/.test(spaceId)) {
+    await writeJson(spaceDeletedMarkerFile(uid, spaceId), { version: 1, deleted_at: nowIso() });
+  }
   // 1. 解绑该空间下所有会话（尽力而为；任一失败只告警不阻断删除）
   const convCids: string[] = [];
   let retainPersonalBotContent = true;
@@ -1592,7 +1661,8 @@ async function addSpaceResourceAdmitted(
   const resources = kind === 'agent' ? cur.extra_agents : cur.extra_skills;
   const alreadyPresent = resources.includes(id);
   if (!alreadyPresent || !options) {
-    if (!alreadyPresent) resources.push(id);
+    if (!alreadyPresent && kind === 'agent') replaceExtraAgents(cur, [...cur.extra_agents, id]);
+    else if (!alreadyPresent) resources.push(id);
     cur.updated_at = nowIso();
     await _writeSpace(uid, cur, options && (() => {
       options.assertCurrent?.();
@@ -1615,7 +1685,7 @@ async function removeSpaceResourceAdmitted(
   const cur = await _readSpace(uid, spaceId);
   if (!cur) return { ok: false, error: 'not_found' };
   if (kind === 'skill') cur.extra_skills = cur.extra_skills.filter((s) => s !== id);
-  else cur.extra_agents = cur.extra_agents.filter((a) => a !== id);
+  else replaceExtraAgents(cur, cur.extra_agents.filter((a) => a !== id));
   cur.updated_at = nowIso();
   await _writeSpace(uid, cur);
   return { ok: true, resources: { extra_skills: cur.extra_skills, extra_agents: cur.extra_agents } };
@@ -1641,11 +1711,11 @@ async function pruneInvalidSpaceResourcesAdmitted(
     removed.push(s);
     return false;
   });
-  cur.extra_agents = cur.extra_agents.filter((a) => {
+  replaceExtraAgents(cur, cur.extra_agents.filter((a) => {
     if (validAgents.has(a)) return true;
     removed.push(a);
     return false;
-  });
+  }));
   if (removed.length) {
     cur.updated_at = nowIso();
     await _writeSpace(uid, cur);
@@ -1736,7 +1806,8 @@ export async function inspectSpaceScope(
       rows = await listAgentAvailabilitySpecsForUser(userId, options.strict ? {
         // Base CLI mapping needs all runtime identities; direct/template-only
         // admission reads only the original IDs referenced by this space.
-        agentIds: space.base_agents.length ? undefined : new Set(configured?.invalid_refs.agents),
+        agentIds: space.base_agents.length || (space.assistant_access === 'account' && !space.shared)
+          ? undefined : new Set(configured?.invalid_refs.agents),
         proof,
       } : undefined);
       if (options.strict) {
@@ -1752,7 +1823,8 @@ export async function inspectSpaceScope(
       .map((type) => baseAgentToAgentId(rows.map((row) => row.agent), type))
       .filter((id): id is string => !!id);
     const validAgents = new Set(rows.map(row => row.agent.agent_id));
-    if (options.strict && !resolveSpaceResources(space, { agents: validAgents }, { baseAgentAgentIds }).effective_agents.length) {
+    const reuseAccountAgents = space.assistant_access === 'account' && !space.shared;
+    if (options.strict && !reuseAccountAgents && !resolveSpaceResources(space, { agents: validAgents }, { baseAgentAgentIds }).effective_agents.length) {
       proof?.assertCurrent();
       return { state: 'restricted', agents: new Set(), skills: new Set() };
     }
@@ -1799,7 +1871,7 @@ export async function inspectSpaceScope(
     }
     return {
       state: 'restricted',
-      agents: new Set(effective.effective_agents),
+      agents: reuseAccountAgents ? validAgents : new Set(effective.effective_agents),
       skills: new Set(effective.effective_skills),
     };
   } catch {
@@ -1826,6 +1898,11 @@ export async function resolveSpaceScope(
   proof?.file(spaceMetaFile(uid,spaceId));
   const space = await _readSpace(uid, spaceId);
   if (!space) return null; // 空间缺失/损坏 → 降级全局可见
+  if (space.assistant_access === 'account' && !space.shared) {
+    const inspected = await inspectSpaceScope(uid, spaceId, { strict: true, proof, operation: 'execute' });
+    if (inspected.state !== 'restricted') throw new Error('space scope unavailable');
+    return { agents: [...inspected.agents], skills: [...inspected.skills] };
+  }
   const res = await resolveSpaceResourcesForUser(uid, space, proof);
   if (res.effective_skills.length === 0 && res.effective_agents.length === 0) {
     return null; // S1：空配置/全失效 → 全局可见
@@ -1845,7 +1922,7 @@ export async function resolveSpaceScope(
 export async function formatRoleProfileForSystemPrompt(
   uid: string,
   spaceId: string | null | undefined,
-  readContext: import('./recall/prompt-injection').RecallAgentReadContext = {},
+  readContext: import('./cognition/asset-read-filter').RecallAgentReadContext = {},
 ): Promise<string> {
   if (!spaceId) return '';
   const space = await _readSpace(uid, spaceId).catch(() => null);

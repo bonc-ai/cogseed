@@ -9,7 +9,7 @@ beforeEach(async () => { vi.resetModules(); root = await fs.mkdtemp(path.join(os
 afterEach(async () => { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); });
 async function completed(produced?: string[]) {
   const records = await import('../../../../src/main/features/execution-records');
-  const content = await import('../../../../src/main/features/recall/execution-result-content');
+  const content = await import('../../../../src/main/features/cognition/execution-result-content');
   const layout = await import('../../../../src/main/util/project-layout');
   const storage = await import('../../../../src/main/storage');
   await records.create('user-a', { executionId: 'turn-task-a', kind: 'core-agent', sessionId: 'one-shot-a', conversationId: 'conv-a', agentId: 'commander', boundary: 'real', permissionMode: 'read-only', bindResultMessage: true });
@@ -22,7 +22,7 @@ async function completed(produced?: string[]) {
 describe('trusted execution result bindings', () => {
   it('persists an anonymous host result and recovers a manifest committed before its record binding', async () => {
     const records = await import('../../../../src/main/features/execution-records');
-    const content = await import('../../../../src/main/features/recall/execution-result-content');
+    const content = await import('../../../../src/main/features/cognition/execution-result-content');
     const storage = await import('../../../../src/main/storage');
     const file = path.join(root, 'worker.md'); await fs.writeFile(file, '真实匿名成果的尾部限制。');
     await records.create('user-a', { executionId: 'turn-worker-a', kind: 'core-agent', sessionId: 'anon-a', conversationId: 'conv-a', agentId: 'worker-a', boundary: 'real', permissionMode: 'read-only', bindResultOutput: true });
@@ -40,9 +40,40 @@ describe('trusted execution result bindings', () => {
     await fs.writeFile(file, '后续改动不能冒充原成果。');
     await expect(content.readExecutionResultContent('user-a', record)).rejects.toThrow('changed');
   });
+  it.each([
+    { terminal_status: 'cancelled' }, { terminal_status: 'failed' }, { terminal_status: 'waiting_input' },
+    { failure_code: 'model_stream_error' }, { form: { form_id: 'form-a', submitted: false } },
+  ])('excludes incomplete replies from evidence and pending recovery %j', async flags => {
+    const records = await import('../../../../src/main/features/execution-records');
+    const content = await import('../../../../src/main/features/cognition/execution-result-content');
+    const { readPersistedConversationResult } = await import('../../../../src/main/features/cognition/persisted-result-content');
+    const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+    const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+    await records.create('user-a', { executionId: 'turn-race', kind: 'core-agent', sessionId: 'session-a',
+      conversationId: 'conv-a', agentId: 'commander', boundary: 'real', permissionMode: 'read-only', bindResultMessage: true });
+    await records.complete('user-a', 'turn-race', { status: 'completed', output: 'Provider completed.' });
+    const reply = { id: 'partial', from: 'commander', text: 'Partial reply.', turn_id: 'race', turn_end: true, ...flags };
+    await appendJsonlAtomic(conversationMessageFile('user-a', 'conv-a'), reply);
+    expect.soft(await readPersistedConversationResult('user-a', { cid: 'conv-a', taskRunId: 'race', messageId: 'partial' })).toBeUndefined();
+    await expect.soft(content.readExecutionResultContent('user-a', await records.read('user-a', 'turn-race')))
+      .rejects.toThrow('not bound');
+    await expect.soft(content.bindExecutionResultMessage('user-a', 'turn-race', 'conv-a', reply))
+      .rejects.toThrow('identity mismatch');
+    expect((await records.read('user-a', 'turn-race')).resultMessage).toBe('pending');
+  });
+
+  it('does not revive a bound reply after a later cancellation supersedes it', async () => {
+    const { content, records, message } = await completed();
+    const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+    const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+    await appendJsonlAtomic(conversationMessageFile('user-a', 'conv-a'), { ...message, terminal_status: 'cancelled' });
+    await expect(content.readExecutionResultContent('user-a', await records.read('user-a', 'turn-task-a')))
+      .rejects.toThrow('unavailable');
+  });
+
   it('recovers a persisted official reply after interruption without rerunning its execution', async () => {
     const records = await import('../../../../src/main/features/execution-records');
-    const { readExecutionResultContent } = await import('../../../../src/main/features/recall/execution-result-content');
+    const { readExecutionResultContent } = await import('../../../../src/main/features/cognition/execution-result-content');
     const storage = await import('../../../../src/main/storage');
     const layout = await import('../../../../src/main/util/project-layout');
     await records.create('user-a', { executionId: 'turn-interrupted', kind: 'core-agent', sessionId: 'session-a', conversationId: 'conv-a', agentId: 'commander', boundary: 'real', permissionMode: 'read-only', bindResultMessage: true });
@@ -67,7 +98,7 @@ describe('trusted execution result bindings', () => {
   });
   it('retains the original pure-text contract for old records without inventing file associations', async () => {
     const records = await import('../../../../src/main/features/execution-records');
-    const { readExecutionResultContent } = await import('../../../../src/main/features/recall/execution-result-content');
+    const { readExecutionResultContent } = await import('../../../../src/main/features/cognition/execution-result-content');
     await records.create('user-a', { executionId: 'legacy-a', kind: 'core-agent', sessionId: 'old-a', boundary: 'real', permissionMode: 'read-only' });
     const record = await records.complete('user-a', 'legacy-a', { status: 'completed', output: 'Existing text result.' });
     expect(await readExecutionResultContent('user-a', record)).toEqual({ text: 'Existing text result.', refs: [], coverage: { complete: true, totalFiles: 0, readableFiles: 0 } });

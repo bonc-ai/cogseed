@@ -1,14 +1,45 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   buildDeepSeekModel,
   buildDoubaoModel,
   buildMoonshotModel,
   buildOpenAICompatibleModel,
+  createDeepSeekProvider,
   createMoonshotProvider,
   createOpenAICompatibleProvider,
 } from '../../../../src/main/model/core-agent/external-providers';
 
 describe('external-providers › buildDeepSeekModel', () => {
+  it('sends the chosen model and explicit thinking settings on the streaming wire', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      bodies.push(await request.json());
+      const chunk = { id: 'offline', object: 'chat.completion.chunk', created: 1, model: 'offline',
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    try {
+      for (const model of ['deepseek-v4-flash', 'deepseek-v4-pro']) {
+        const provider = await createDeepSeekProvider({ apiKey: 'offline-only', modelId: model });
+        for (const reasoning of ['off', 'high'] as const) {
+          const events = [];
+          for await (const event of provider.stream({ model, messages: [], reasoning })) events.push(event.type);
+          expect(events).toContain('message_end');
+          const body = bodies.at(-1);
+          expect(body).toMatchObject({ model, thinking: { type: reasoning === 'off' ? 'disabled' : 'enabled' } });
+          if (reasoning === 'off') expect(body).not.toHaveProperty('reasoning_effort');
+          else expect(body?.reasoning_effort).toBe(reasoning);
+        }
+      }
+      expect(bodies).toHaveLength(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('declares image input for vision variants so pi-ai keeps image blocks (2026-09-13 OCR 降级修复)', () => {
     // 实机事故：deepseek-v4-flash-vision-exp 被硬编码 input:['text']，
     // pi-ai openai-completions 的 `model.input.includes("image")` 门把图片
@@ -40,10 +71,12 @@ describe('external-providers › buildMoonshotModel', () => {
     expect(buildMoonshotModel('kimi-k2.7-code').contextWindow).toBe(262144);
     expect(buildMoonshotModel('kimi-k2.6').contextWindow).toBe(262144);
     expect(buildMoonshotModel('kimi-k2.5').contextWindow).toBe(262144);
-    // Future Moonshot models fall back to the conservative 128k lower bound.
+    // Future Moonshot models fall back to the conservative 128k lower bound and 16k output tokens.
     // Legacy preview ids also use the fallback and remain usable until Moonshot retires them.
     expect(buildMoonshotModel('brand-new-model').contextWindow).toBe(131072);
+    expect(buildMoonshotModel('brand-new-model').maxTokens).toBe(16384);
     expect(buildMoonshotModel('kimi-k2-0905-preview').contextWindow).toBe(131072);
+    expect(buildMoonshotModel('kimi-k2-0905-preview').maxTokens).toBe(16384);
   });
 
   it('prefers curated labels and falls back to the id', () => {
@@ -65,10 +98,14 @@ describe('external-providers › buildMoonshotModel', () => {
 });
 
 describe('external-providers › buildDoubaoModel', () => {
-  it('uses the current Seed 2.0 Lite limits', () => {
+  it('uses the current Seed 2.0 Lite limits and 16k output fallback for Ark endpoint ids', () => {
     expect(buildDoubaoModel('doubao-seed-2-0-lite-260428')).toMatchObject({
       contextWindow: 262144,
       maxTokens: 32768,
+    });
+    expect(buildDoubaoModel('ep-custom-endpoint')).toMatchObject({
+      contextWindow: 131072,
+      maxTokens: 16384,
     });
   });
 });

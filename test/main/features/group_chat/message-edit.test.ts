@@ -138,8 +138,8 @@ describe('group_chat user message replacement', () => {
     await chats.createConversation(UID, { conversationId: CID, title: 'Synthetic source rollback', kind: 'normal' });
     const row = { id: 'source-message', ts: '2026-08-06T11:00:00.000Z', from: 'user', to: ['commander'], text: 'Keep the synthetic source intact.' };
     const { groupChat } = await writeConversationRows([row]);
-    const { cognitionMessageSourceRef } = await import('../../../../src/main/features/recall/source-locator');
-    const { createAssetSourceAvailability } = await import('../../../../src/main/features/recall/asset-source-availability');
+    const { cognitionMessageSourceRef } = await import('../../../../src/main/features/cognition/source-locator');
+    const { createAssetSourceAvailability } = await import('../../../../src/main/features/cognition/asset-read-filter');
     const source = { id: 'source-backed-asset', candidateId: '', sourceSessionIds: [CID], evidenceRefs: [cognitionMessageSourceRef(CID, row)] };
     const available = () => createAssetSourceAvailability(UID)(source);
     expect(await available()).toBe(true);

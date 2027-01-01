@@ -198,7 +198,7 @@ export const invokeHandlers = {
     const instance = connectors.getInstance(ctx.userId, payload.id);
     const removed = await connectors.removeInstance(ctx.userId, payload.id);
     if (!removed || !instance) return { removed };
-    const { recordRemovedConnector } = await import('../features/recall/source-removal');
+    const { recordRemovedConnector } = await import('../features/cognition/source-removal');
     const sourceRemoval = await recordRemovedConnector(ctx.userId, instance);
     return { removed, sourceRemoval };
   },

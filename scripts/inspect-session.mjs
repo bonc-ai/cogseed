@@ -62,7 +62,6 @@ function resolveDataRoot(explicit) {
   return firstExisting([
     path.join(os.homedir(), '.cogseed', 'data'),
     path.join(os.homedir(), '.cogseed-enterprise', 'data'),
-    path.join(os.homedir(), '.mate-agent', 'data'),
     path.join(os.homedir(), 'Library', 'Application Support', 'cogseed', 'data'),
   ]);
 }
@@ -73,7 +72,11 @@ function resolveUid(dataRoot, explicit) {
   const entries = fs.readdirSync(dataRoot, { withFileTypes: true })
     .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
     .map((e) => e.name);
-  return entries.length === 1 ? entries[0] : (entries[0] ?? null);
+  if (entries.length > 1) {
+    console.error('检测到多个账户，请通过 --uid 或 COGSEED_UID 指定要检查的账户。');
+    process.exit(2);
+  }
+  return entries[0] ?? null;
 }
 
 function readJsonl(file, limit = Infinity) {

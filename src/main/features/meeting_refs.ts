@@ -37,7 +37,7 @@ import {
   assetRuntimeBlockRule,
   evaluateAssetRuntimeEligibility,
 } from './cognition/runtime-eligibility';
-import type { RecallAbilityAssetRecord } from './recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './cognition/asset-types';
 
 const log = createLogger('meeting-refs');
 

@@ -3,6 +3,7 @@ import { z } from 'zod';
 const inputId = z.string().trim().min(1).max(160);
 
 export const workspaceCreationSchema = z.object({
+  requestId: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(48),
   assistantId: inputId.optional(),
   space_type: z.enum(['complex_project', 'professional_work', 'recurring_routine', 'temporary_task']).optional(),

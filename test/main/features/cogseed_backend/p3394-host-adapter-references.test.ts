@@ -38,6 +38,21 @@ describe('buildP3394OutboundEnvelope › metadata.references (T1)', () => {
     mocks.resolveP3394Peer.mockResolvedValue(null);
   });
 
+  it('carries a managed Codex title outside the prompt without changing the stable session', () => {
+    const opts = { scopeKey: 'assistant-space', workingDir: SCRATCH_BASE, codexThreadName: 'Owner · Work' };
+    const send = (peer: string, name = opts.codexThreadName) =>
+      buildP3394OutboundEnvelope(peer, 'write a file', 'gateway-turn', { ...opts, codexThreadName: name });
+    expect(send('codex').extensions?.codex_thread_name).toBeUndefined();
+    mocks.getP3394BridgeInfo.mockReturnValue({ endpoint: 'http://127.0.0.1:8000', token: 'fixture' });
+    expect(send('hermes').extensions?.codex_thread_name).toBeUndefined();
+    const original = send('codex');
+    expect(original.extensions?.codex_thread_name).toBe(opts.codexThreadName);
+    expect(JSON.stringify(original.payload)).not.toContain(opts.codexThreadName);
+    const renamed = send('codex', 'Owner · Research');
+    expect(renamed.extensions?.codex_thread_name).toBe('Owner · Research');
+    expect(renamed.session_id).toBe(original.session_id);
+  });
+
   it('carries quote snapshots in payload.metadata.references', () => {
     const env = buildP3394OutboundEnvelope('hermes', 'review this', 'src-key', {
       scopeKey: 'conv-ref-1',

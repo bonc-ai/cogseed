@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import log from 'electron-log/main';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -20,6 +21,19 @@ vi.mock('../../../src/main/model/client', () => ({
     return { ok: true, text: 'ok', error: '', aborted: false };
   }),
 }));
+
+// electron-log outlives the per-case HOME and caches its first file path.
+// Keep the real transport in a suite-owned directory until every case ends.
+let logDir: string;
+const originalLogPath = log.transports.file.resolvePathFn;
+beforeAll(() => {
+  logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-skills-logs-'));
+  log.transports.file.resolvePathFn = () => path.join(logDir, 'main.log');
+});
+afterAll(() => {
+  log.transports.file.resolvePathFn = originalLogPath;
+  if (logDir) fs.rmSync(logDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
 
 let tmpDir: string;
 let prevWs: string | undefined;

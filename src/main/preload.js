@@ -69,7 +69,8 @@ function importLocalFiles(scope, files, opts) {
     } catch (_) { /* synthetic/non-local File; caller can use the small-file fallback */ }
   }
   return ipcRenderer.invoke('cogseed.importLocalFiles', {
-    scope: scope === 'project' ? 'project' : 'contexts',
+    scope: scope === 'space' ? 'space' : scope === 'project' ? 'project' : 'contexts',
+    spaceId: opts && opts.spaceId ? String(opts.spaceId) : '',
     projectId: opts && opts.projectId ? String(opts.projectId) : '',
     targetDir: opts && opts.targetDir ? String(opts.targetDir) : '',
     entries,
@@ -122,7 +123,7 @@ function logRecord(record) {
 // Push-event subscription — for main-initiated broadcasts where the renderer doesn't drive
 // the lifecycle (unlike `stream` which the renderer starts). Channel names are restricted to
 // a known prefix list so the renderer can't tap into arbitrary internal IPC traffic.
-const PUSH_EVENT_CHANNELS = new Set();
+const PUSH_EVENT_CHANNELS = new Set(['window:hidden']);
 // 新增推送通道必须同时登记在这里，否则渲染层订阅时**静默失败**（只打一条 warn）：
 // 实测 `transcript_glossary.confirmation_required` 漏登记，卡片订阅直接抛
 // "push channel not allowed"，用户永远看不到那张待确认卡片，而主进程侧工具

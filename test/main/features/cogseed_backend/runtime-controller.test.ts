@@ -1,4 +1,3 @@
-import { createNightlyCandidateFixture } from '../../../helpers/nightly-formation-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -43,7 +42,9 @@ afterEach(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function eventually(assertion: () => Promise<void> | void, timeoutMs = 5_000): Promise<void> {
+// Windows full-suite startup and serialized filesystem fixtures can delay a
+// terminal projection beyond the five-second POSIX default.
+async function eventually(assertion: () => Promise<void> | void, timeoutMs = process.platform === 'win32' ? 15_000 : 5_000): Promise<void> {
   let lastError: unknown;
   const deadline = Date.now() + timeoutMs;
   do {
@@ -825,9 +826,11 @@ describe('CogSeed Runtime controller', () => {
           status: 'completed',
           resultDeliveryState: 'pending-recovery',
         });
+        // Windows can expose the durable pending-recovery write for one event
+        // loop turn before the injected delivered-write failure is reached.
+        expect(injected).toBe(true);
       });
 
-      expect(injected).toBe(true);
       await expect(controller.retryCogSeedResultDelivery(USER, task.taskId)).resolves.toMatchObject({
         resultDeliveryState: 'delivered',
       });
@@ -1364,6 +1367,34 @@ describe('CogSeed Runtime controller', () => {
     expect(cancelResult.status).toBe('cancelled');
     expect(runtime.inputs).toEqual([]);
     await expect(controller.runtimeStatus()).resolves.toMatchObject({ activeTaskCount: 0 });
+  });
+
+  it.each(['completed', 'cancelled', 'unbound'] as const)('preserves background ownership across stream end, scan and settlement: %s', async outcome => {
+    const requestId = 'req-background-' + outcome;
+    const job_id = 'job-' + outcome;
+    const runtime = runtimeFrom([{ type: 'result', request_id: requestId, runtime_session_id: 'mruntime-bg',
+      status: 'background', metadata: outcome === 'unbound' ? {} : { background: { job_id } } }]);
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { readCogSeedTaskEvents } = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const { settleBackgroundJob } = await import('../../../../src/main/features/background-job-settler');
+    const controller = trackController(createCogSeedRuntimeController({ runtime }));
+    const { taskId } = await controller.startCogSeedTask(USER, { requestId, task: 'Wait for a remote deliverable.' });
+    await controller.waitForTaskTurn(USER, taskId);
+    if (outcome === 'unbound') {
+      expect(await readCogSeedTask(USER, taskId)).toMatchObject({ status: 'recoverable', errorCode: 'runtime_stream_ended' });
+      return;
+    }
+    await controller.scanRuntimeHealth(USER);
+    await controller.recoverOrphanedTasks(USER);
+    expect(await readCogSeedTask(USER, taskId)).toMatchObject({ status: 'background', backgroundJobId: job_id });
+    if (outcome === 'cancelled') await controller.cancelCogSeedTask(USER, taskId);
+    await settleBackgroundJob({ uid: USER, job_id, outcome: 'completed', summary: 'Ready' });
+    await settleBackgroundJob({ uid: USER, job_id, outcome: 'failed' });
+    expect((await readCogSeedTask(USER, taskId))?.status).toBe(outcome);
+    const types = (await readCogSeedTaskEvents(USER, taskId, 0, 50)).map(event => event.type);
+    expect(types.filter(type => ['task.background', 'task.recoverable', 'task.cancelled', 'task.completed', 'task.failed'].includes(type)))
+      .toEqual(['task.background', 'task.' + outcome]);
   });
 
   it('marks a task recoverable when the Runtime stream exits without a terminal event', async () => {
@@ -2800,23 +2831,29 @@ describe('CogSeed Runtime controller', () => {
   it.each([true, false])('injects confirmed recall assets into the runtime context when a conversation is bound (M-1 / Decision 2), canonical authority=%s', async (hasAuthority) => {
     // Bind the compatibility citation to real canonical authority; absence must
     // omit the asset rather than resurrect the legacy body.
-    const [candidates, refs, projection, storage, layout] = await Promise.all([
-      import('../../../../src/main/features/recall/candidate-service'),
-      import('../../../../src/main/features/recall/workspace-refs'),
-      import('../../../../src/main/features/recall/context-projection'),
+    const [pinnedContext, assetRead, storage, layout] = await Promise.all([
+      import('../../../../src/main/features/cognition/pinned-context'),
+      import('../../../../src/main/features/cognition/cognition-asset-read'),
       import('../../../../src/main/storage'),
       import('../../../../src/main/util/project-layout'),
     ]);
     const knowledgeId = hasAuthority
       ? await createCanonicalRuleRefs('Runtime boundary decision log', 'Canonical rule: keep runtime boundaries explicit before changing them.')
       : 'md-rule:personal:missing-rule';
-    if (hasAuthority) {
-      await refs.addWorkspaceAssetReference(USER, { assetId: knowledgeId, workspaceId: 'workspace-m1', scope: 'review' });
-    }
-    const preview = await projection.previewContextProjection(USER, {
-      taskRunId: 'task-m1', workspaceId: 'workspace-m1', purpose: 'review',
+    const liveVersion = hasAuthority
+      ? assetRead.cognitionAssetActiveVersion(await assetRead.readCognitionAssetRecord(USER, knowledgeId))
+      : '1';
+    const confirmed = await pinnedContext.pinAssetsForConversation(USER, {
+      conversationId: 'cid-m1',
+      taskRunId: 'task-m1',
+      workspaceId: 'workspace-m1',
+      items: [{
+        assetId: knowledgeId,
+        home: 'ontology',
+        title: 'Runtime boundary decision log',
+        version: liveVersion,
+      }],
     });
-    const confirmed = await projection.confirmContextProjection(USER, preview.id);
     const messageFile = layout.conversationMessageFile(USER, 'cid-m1');
     fs.mkdirSync(path.dirname(messageFile), { recursive: true });
     await storage.appendJsonlAtomic(messageFile, {
@@ -2875,8 +2912,8 @@ describe('CogSeed Runtime controller', () => {
     const ruleBody = 'Always include the acceptance criteria in the implementation report.';
     const assetId = await createCanonicalSkillRef('dispatched-rule', 'Implementation report acceptance criteria', ruleBody);
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
-    const { runtimeResultAnchor } = await import('../../../../src/main/features/recall/runtime-result-content');
+    const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
+    const { runtimeResultAnchor } = await import('../../../../src/main/features/cognition/runtime-result-content');
     const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
     const { listKnowledgeVersions } = await import('../../../../src/main/features/cognition/knowledge-service');
     const { setSkillEnabledForUser } = await import('../../../../src/main/features/skills');
@@ -3275,6 +3312,37 @@ describe('DS04 execution lifecycle deferred runtime start', () => {
 
 
 describe('DS04 controller final task-read race', () => {
+  it('releases the admitted run when task readback fails before any consumer starts', async () => {
+    await createConversation('cid-launch-readback');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const runtime = runtimeFrom([]);
+    const read = vi.spyOn(tasks, 'readCogSeedTask');
+    const projected: string[] = [];
+    const controller = trackController(createCogSeedRuntimeController({
+      runtime, runtimeHealthWatchdog: false,
+      projectTaskEvent: async ({ event }) => {
+        projected.push(event.type);
+        if (event.type === 'task.started') read.mockRejectedValueOnce(new Error('task read unavailable'));
+      },
+    }));
+    try {
+      await expect(controller.startCogSeedTask(USER, {
+        requestId: 'req-launch-readback', task: 'Check startup recovery.',
+        conversationId: 'cid-launch-readback', agentId: 'agent-launch-readback',
+      })).rejects.toThrow('task read unavailable');
+      expect(runtime.inputs).toHaveLength(0);
+      expect(await controller.runtimeStatus()).toMatchObject({ activeTaskCount: 0, activeTaskIds: [] });
+      expect(controller.hasActiveWork()).toBe(false);
+      expect(await tasks.readCogSeedTaskByRequestId(USER, 'req-launch-readback')).toMatchObject({
+        status: 'recoverable', errorCode: 'runtime_launch_failed',
+      });
+      expect(projected).toEqual(['task.started', 'task.recoverable']);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it.each(['account-switch-back', 'source-revoked'] as const)(
     'rejects %s during the last task read before transport factory and iterator kickoff', async reason => {
       const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
@@ -3353,4 +3421,27 @@ describe('DS04 controller final task-read race', () => {
       }
     },
   );
+});
+
+it('preserves a verification wait on disk and admits only a host browser continuation on the original task', async () => {
+  const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+  const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+  const runtime = runtimeFrom([
+    { type: 'error', status: 'failed', request_id: 'req-browse', runtime_session_id: '', metadata: { code: 'browser_verification_required' } },
+    { type: 'result', status: 'completed', request_id: 'req-returned', runtime_session_id: '', text: 'Verified.' },
+  ]);
+  const controller = createCogSeedRuntimeController({ runtime });
+  const task = await controller.startCogSeedTask(USER, { requestId: 'req-browse', task: 'Check a public webpage.' });
+  await eventually(async () => expect(await tasks.readCogSeedTask(USER, task.taskId)).toMatchObject({
+    status: 'waiting_user', errorCode: 'browser_verification_required',
+  }));
+  await expect(controller.resumeCogSeedTask(USER, task.taskId, { requestId: 'req-chat', continuation: 'Continue' }))
+    .rejects.toThrow(/browser handoff/);
+  await controller.resumeCogSeedTask(USER, task.taskId, {
+    requestId: 'req-returned', browserWaitRequestId: task.requestId, continuation: 'Read a fresh snapshot.',
+  });
+  await eventually(async () => expect(await tasks.readCogSeedTask(USER, task.taskId)).toMatchObject({
+    status: 'completed', runtimeSessionId: task.runtimeSessionId,
+  }));
+  expect(runtime.inputs).toHaveLength(2);
 });

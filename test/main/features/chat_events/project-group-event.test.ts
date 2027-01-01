@@ -34,6 +34,41 @@ describe('GroupEventChatProjector', () => {
     },
   );
 
+  it('never lets an unknown terminal or stale progress close another named turn', () => {
+    const projector = new GroupEventChatProjector();
+    const send = (id: string) => projector.project(processEvent('agent', id, { type: 'delta', text: id }));
+    const close = (id?: string) => projector.project({
+      type: 'message', cid: 'c-1', turn_end: true, turn_id: id, msg: { from: 'agent' },
+    } as never);
+    send('old');
+    close('old');
+    send('current');
+    expect(close('unseen')).toEqual([]);
+    expect(send('unseen')).toEqual([]);
+    expect(send('old')).toEqual([]);
+    expect(close()).toMatchObject([{ turnId: 'current', status: 'completed' }]);
+  });
+
+  it('keeps one identity when an anonymous stream gains an id, then lets a new stream start', () => {
+    const projector = new GroupEventChatProjector();
+    const send = (id?: string) => projector.project(processEvent('agent', id, { type: 'delta', text: 'hello' }));
+    const first = send()[0].turnId;
+    expect(send('named')).toMatchObject([{ type: 'chat.item', turnId: first }]);
+    expect(projector.project({
+      type: 'message', cid: 'c-1', turn_end: true, msg: { from: 'agent', turn_id: 'named' },
+    } as never)).toMatchObject([{ turnId: first, status: 'completed' }]);
+    expect(send()[0].turnId).not.toBe(first);
+  });
+
+  it('keeps an explicit wait despite incidental failure metadata', () => {
+    const projector = new GroupEventChatProjector();
+    projector.project(processEvent('agent', 'T1', { type: 'delta', text: 'question' }));
+    expect(projector.project({
+      type: 'message', cid: 'c-1', turn_end: true, turn_id: 'T1',
+      msg: { from: 'agent', terminal_status: 'waiting_input', failure_kind: 'runtime' },
+    } as never)).toMatchObject([{ turnId: 'T1', status: 'waiting_input' }]);
+  });
+
   it('process 投影 chat.* 且多 actor 互不串扰', () => {
     const projector = new GroupEventChatProjector();
     const a = projector.project(processEvent('commander', 'T1', { type: 'delta', text: '调度中' }));

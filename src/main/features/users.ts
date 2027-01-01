@@ -46,6 +46,7 @@ import { migrateKbToLocalContexts } from '../util/migrate-kb-to-local';
 import { migrateProjectLayoutV4 } from '../util/migrate-project-layout-v4';
 import { migrateProjectLayoutV5 } from '../util/migrate-project-layout-v5';
 import { migrateSpaceDirNames } from '../util/migrate-space-dir';
+import { migrateEduSeedLegacyConfig } from '../util/migrate-eduseed-legacy-config';
 import { finishBootMigrationRun, runBootMigration } from '../util/migration-report';
 import { scheduleBootBackground } from '../util/boot_init';
 import { rekeyUserLocalSecretsAfterLocalIdChange } from '../util/rekey-user-local-secrets';
@@ -354,6 +355,10 @@ export function activateUser(uid: string): void {
   // 放在 v5 之后——v5 搬移可能新建 `<sid>` 目录，随后统一改名。
   runBootMigration(uid, 'space-dir-names', () => migrateSpaceDirNames(uid));
 
+  // EduSeed 旧版手工 API Key / 可编辑平台地址已下线：清理本地残留，只保留
+  // OAuth 授权、教育 BOT 与历史。幂等，已执行过的用户直接跳过。
+  runBootMigration(uid, 'eduseed-legacy-config', () => migrateEduSeedLegacyConfig(uid));
+
   // Convert old sync ghosts (index row exists, jsonl already gone) into
   // record-level tombstones so the new merge logic can propagate the delete.
   // Runs after project-layout migration so project-scoped rows are checked
@@ -362,17 +367,6 @@ export function activateUser(uid: string): void {
 
   // 统一上报：一条摘要 + <uid>/local/migrations-report.json
   finishBootMigrationRun(uid);
-
-  // 复盘自动结案的存量迁移是异步的（review store 走锁），交给启动后台队列；
-  // 自带 marker，重复激活为 no-op。单测的临时工作区不应被后台迁移抢占。
-  if (process.env.NODE_ENV !== 'test') {
-    scheduleBootBackground('migrate:kstar-review-autonomy', async () => {
-      const { migrateKstarReviewAutonomy } = await import('../util/migrate-kstar-review-autonomy');
-      await migrateKstarReviewAutonomy(uid);
-      const { migrateKstarProceduralRetry } = await import('../util/migrate-kstar-procedural-retry');
-      await migrateKstarProceduralRetry(uid);
-    });
-  }
 
   // Pin core-agent's auth/state dir to this uid's local/config/.
   // `resolveAuthDir()` re-reads this env var on every call (see
@@ -388,6 +382,14 @@ export function activateUser(uid: string): void {
   try {
     const cognitionStore = require('./cognition_kernel/store');
     if (typeof cognitionStore?.clearCognitionStoreReadCache === 'function') cognitionStore.clearCognitionStoreReadCache();
+  } catch { /* not loaded yet */ }
+  try {
+    const kstarCutover = require('./kstar/kstar-legacy-cutover-migrate');
+    if (typeof kstarCutover?.resetKstarLegacyCutoverMigrationCache === 'function') kstarCutover.resetKstarLegacyCutoverMigrationCache();
+  } catch { /* not loaded yet */ }
+  try {
+    const pinnedContext = require('./cognition/pinned-context');
+    if (typeof pinnedContext?.resetPinnedContextMigrationCache === 'function') pinnedContext.resetPinnedContextMigrationCache();
   } catch { /* not loaded yet */ }
   try {
     const runner = require.cache[require.resolve('../model/core-agent/runner')];
@@ -423,11 +425,23 @@ export function activateUser(uid: string): void {
   log.info('active user changed', { userId: maskId(uid) });
   if (process.env.NODE_ENV !== 'test') {
     const generation = activeUserGeneration;
-    scheduleBootBackground('recall:recover-queued-turns', async signal => {
+    scheduleBootBackground('assistants:recover-confirmed-creations', async signal => {
       if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
-      const recall = await import('./recall/capture-service');
+      const creator = await import('./personal_bot_creation');
       if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
-      await recall.recoverRecallCaptures(uid);
+      await creator.recoverPendingPersonalAssistantCreations(uid, signal);
+    }, 0, { resourceClass: 'disk', preferIdle: true });
+    scheduleBootBackground('groups:recover-confirmed-creations', async signal => {
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      const groups = await import('./group_chat/create-group');
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      await groups.recoverPendingGroups(uid, signal);
+    }, 0, { resourceClass: 'disk', preferIdle: true });
+    scheduleBootBackground('workspaces:recover-confirmed-creations', async signal => {
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      const workspaces = await import('./personal_bot_workspace');
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      await workspaces.recoverPendingWorkspaces(uid, signal);
     }, 0, { resourceClass: 'disk', preferIdle: true });
   }
 }

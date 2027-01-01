@@ -1,6 +1,8 @@
 /** Read-only work cards for the original personal conversation sources. */
+import { cogseedBrowserManager, type BrowserView } from './cogseed_backend/browser-manager';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { safeId } from '../storage';
 import { userPersonalBotDelegationFile, userPersonalBotRoutineRunsFile } from '../paths';
 import { createReadInputProof, ReadInputChangedError } from '../util/read-input-proof';
@@ -18,6 +20,7 @@ import {
 } from './cogseed_backend/paths';
 import { readCogSeedTaskProjectionRows } from './cogseed_backend/task-store';
 import type { CogSeedTaskExecutionKind, CogSeedTaskRecord, CogSeedTaskStatus } from './cogseed_backend/types';
+import { displayTitle } from '../util/display-title';
 import type { SharedTaskContext, WorkflowRun } from './collaboration_control/types';
 import {
   collaborationPaths, readSharedTaskContext as readGroupChatWorkflowContext,
@@ -59,8 +62,10 @@ export interface PersonalBotThreadTaskDelegation {
 }
 
 export interface PersonalBotThreadTaskItem {
+  browser?: BrowserView;
   id: string;
   title: string;
+  displayTitle?: string;
   status: CogSeedTaskStatus | 'unknown' | 'awaiting_reconciliation';
   reviewStatus?: 'waiting_confirmation' | 'acknowledged';
   presentedState: TaskPresentedExecutionState | 'unknown' | 'awaiting_reconciliation';
@@ -75,6 +80,8 @@ export interface PersonalBotThreadTaskItem {
   projectId?: string;
   createdAt: string;
   updatedAt: string;
+  executionStartedAt?: string;
+  durationMs?: number;
   waitingFor?: TaskWaitingFor;
   resultDeliveryState: TaskDeliveryState;
   collaborators?: PersonalBotThreadTaskCollaborator[];
@@ -93,14 +100,19 @@ export async function readPersonalBotThreadTasks(
   userId: string, request: PersonalBotThreadTasksRequest,
 ): Promise<{ items: PersonalBotThreadTaskItem[] }> {
   const account = captureSessionAccountGuard(userId);
-  try {
-    return await readPersonalBotThreadTaskSnapshot(userId, request, account);
-  } catch (error) {
-    if (!(error instanceof ReadInputChangedError)) throw error;
-    // One fresh snapshot can absorb the final writes of a group turn. Keep
-    // the original account generation and recheck all source permissions.
-    account();
-    return readPersonalBotThreadTaskSnapshot(userId, request, account);
+  // A single turn writes the actor, parent, transcript and final receipt in
+  // succession. Yield between fresh snapshots instead of racing the next write.
+  // Bound the extra delay below one dashboard refresh interval (180 ms).
+  const backoffMs = [10, 35, 90];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readPersonalBotThreadTaskSnapshot(userId, request, account);
+    } catch (error) {
+      if (!(error instanceof ReadInputChangedError) || attempt >= backoffMs.length) throw error;
+      account();
+      await delay(backoffMs[attempt]);
+      account();
+    }
   }
 }
 
@@ -265,14 +277,20 @@ async function readPersonalBotThreadTaskSnapshot(
     }
     const showConversationRun = request.includeConversationRuns === true && group
       && !task.parentTaskId && !task.groupChatTurnId && run?.input_snapshot.personal_bot_owner_id === assistantId;
+    const browser = !uncertain && (status === 'running' || status === 'waiting_user') ? cogseedBrowserManager.view(task) : undefined;
+    const taskDisplayTitle = displayTitle(task.task) ?? displayTitle(run?.input_snapshot?.submitted_text);
     candidates.push({ showConversationRun, ...(group && runKey ? { groupRun: runKey } : {}), item: {
-      id: task.taskId, title: conversation.title || 'CogSeed task', cid, spaceId,
+      ...(browser ? { browser } : {}),
+      id: task.taskId, title: conversation.title || 'CogSeed task', ...(taskDisplayTitle ? { displayTitle: taskDisplayTitle } : {}), cid, spaceId,
       ...(projectId ? { projectId } : {}), ...(runId ? { runId } : {}), ...(parentTaskId ? { parentTaskId } : {}),
       ...(task.groupChatSourceMessageId ? { sourceMessageId: task.groupChatSourceMessageId } : {}),
       ...(task.executionKind ? { executionKind: task.executionKind } : {}),
       ...(routineRun ? { routineRun } : {}),
       ...(status === 'completed' && task.reviewStatus ? { reviewStatus: task.reviewStatus } : {}),
       status: uncertain ? 'awaiting_reconciliation' : status, createdAt: task.createdAt, updatedAt: task.updatedAt,
+      ...(task.executionStartedAt ? { executionStartedAt: task.executionStartedAt } : {}),
+      ...(task.executionStartedAt && task.terminalAt
+        ? { durationMs: Math.max(0, Date.parse(task.terminalAt) - Date.parse(task.executionStartedAt)) } : {}),
       presentedState: uncertain ? 'awaiting_reconciliation' : presentation ? presentation.presentedState : 'unknown',
       ...(presentation?.blockedBy ? { blockedBy: presentation.blockedBy } : {}),
       ...(waitingFor ? { waitingFor } : {}),

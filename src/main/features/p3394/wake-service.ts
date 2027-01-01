@@ -108,7 +108,8 @@ function samePendingIntent(
   request: AgentWakeRequest,
   input: EvaluateWakeInput,
 ): boolean {
-  const sourceBoundUser = (input.source === 'user_mention' && input.sourceActorId === 'user')
+  const sourceBoundUser = input.source === 'hand_off_to' || request.source === 'hand_off_to'
+    || (input.source === 'user_mention' && input.sourceActorId === 'user')
     || (request.source === 'user_mention' && request.source_actor_id === 'user');
   return request.status === "pending" && sameIntent(request, input)
     && (!sourceBoundUser || request.source_message_id === input.sourceMessageId);

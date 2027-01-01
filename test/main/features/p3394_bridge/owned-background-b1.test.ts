@@ -298,8 +298,34 @@ describe('B1 actual HTTP ACK and owned durable identity',()=>{
     const hub=hubFor(),io=await inbound(hub);await accept(hub,io.post);fs.appendFileSync(outbox.outboxFilePath(),JSON.stringify({kind:'envelope',message_id:'unrelated',peer:'evil',hostBinding:{},envelope:{...request(),message_id:'unrelated'}})+'\n');expect(await io.post(frame())).toBe(200);expect(sink).toHaveBeenCalledTimes(1);expect(legacy).not.toHaveBeenCalled();
   });
   it('truly unbound legacy async delivery still retries and sync generic executor remains synchronous',async()=>{
-    const hub=hubFor({backgroundRetryDelayMs:()=>1}),io=await inbound(hub);await accept(hub,io.post,false);legacy.mockRejectedValueOnce(new Error('temporary'));expect(await io.post(frame())).toBe(200);await hub.flushBackgroundDeliveries();expect(legacy).toHaveBeenCalledTimes(1);expect(sink).not.toHaveBeenCalled();await vi.waitFor(()=>expect(legacy).toHaveBeenCalledTimes(2),{interval:5});await hub.flushBackgroundDeliveries();expect(jobs.getBackgroundJob(uid,'bg-peer-task1')!.state).toBe('delivered');
-    const duplicate=io.executor.execute(frame('accepted'));expect(duplicate).not.toBeInstanceOf(Promise);expect(duplicate.ok).toBe(true);
+    const hub = hubFor({ backgroundRetryDelayMs: () => 1 }), io = await inbound(hub);
+    await accept(hub, io.post, false);
+    // Hold the first write until the real HTTP ACK arrives. Otherwise the retry
+    // can finish while the client is still reading the ACK.
+    const first = deferred();
+    legacy.mockImplementationOnce(async () => {
+      await first.promise;
+      throw new Error('temporary');
+    });
+    try {
+      expect(await io.post(frame())).toBe(200);
+      expect(legacy).toHaveBeenCalledTimes(1);
+      expect(sink).not.toHaveBeenCalled();
+    } finally {
+      first.resolve();
+    }
+    await hub.flushBackgroundDeliveries();
+    expect(legacy).toHaveBeenCalledTimes(1);
+    expect(jobs.getBackgroundJob(uid, 'bg-peer-task1')).toMatchObject({
+      state: 'finished', attempts: 1, last_error: 'temporary',
+    });
+    await vi.waitFor(() => expect(legacy).toHaveBeenCalledTimes(2), { interval: 5 });
+    await hub.flushBackgroundDeliveries();
+    expect(jobs.getBackgroundJob(uid, 'bg-peer-task1')!.state).toBe('delivered');
+    expect(sink).not.toHaveBeenCalled();
+    const duplicate = io.executor.execute(frame('accepted'));
+    expect(duplicate).not.toBeInstanceOf(Promise);
+    expect(duplicate.ok).toBe(true);
   });
   it('declared local proof with missing binding cannot become legacy even without outbox',async()=>{
     const hub=hubFor(),io=await inbound(hub);await accept(hub,io.post);const file=jobs.backgroundJobsFile(uid),raw=JSON.parse(fs.readFileSync(file,'utf8'));delete raw.jobs[0].hostBinding;fs.writeFileSync(file,JSON.stringify(raw));fs.unlinkSync(outbox.outboxFilePath());const before=bytes();expect(await io.post(frame())).toBeGreaterThanOrEqual(400);expect(bytes()).toEqual(before);expect(legacy).not.toHaveBeenCalled();

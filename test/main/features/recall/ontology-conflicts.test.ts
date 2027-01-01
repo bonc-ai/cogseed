@@ -26,7 +26,7 @@ for (let i = 0; i < 8; i += 1) {
   VECTORS[`城西${i}`] = [0.99, 0.02 + 0.001 * i];
 }
 let embeddingAvailable = true;
-vi.mock('../../../../src/main/features/recall/similarity', () => ({
+vi.mock('../../../../src/main/features/cognition/similarity', () => ({
   embedForDedup: async (_uid: string, text: string): Promise<number[] | null> => {
     if (!embeddingAvailable) return null;
     return VECTORS[text] ?? [0.5, 0.5];
@@ -59,7 +59,7 @@ afterEach(() => {
 });
 
 async function loadModule() {
-  return import('../../../../src/main/features/recall/ontology-conflicts');
+  return import('../../../../src/main/features/cognition/ontology-conflicts');
 }
 
 async function conflictsMd(): Promise<string> {
@@ -67,7 +67,7 @@ async function conflictsMd(): Promise<string> {
   return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
 }
 
-const JUDGE_CONFLICT: NonNullable<Parameters<typeof import('../../../../src/main/features/recall/ontology-conflicts').checkNewValueAgainst>[5]>['judgeFn']
+const JUDGE_CONFLICT: NonNullable<Parameters<typeof import('../../../../src/main/features/cognition/ontology-conflicts').checkNewValueAgainst>[5]>['judgeFn']
   = async () => 'conflict';
 const JUDGE_NO: typeof JUDGE_CONFLICT = async () => 'no_conflict';
 const JUDGE_DOWN: typeof JUDGE_CONFLICT = async () => 'unavailable';

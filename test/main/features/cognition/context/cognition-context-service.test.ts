@@ -9,13 +9,13 @@ vi.mock('../../../../../src/main/features/cognition/ontology-md/task-query', () 
   runOntologyTaskQuery: vi.fn(),
 }));
 
-vi.mock('../../../../../src/main/features/recall/asset-service', () => ({
+vi.mock('../../../../../src/main/features/cognition/asset-service', () => ({
   listAbilityAssets: vi.fn(),
 }));
 
 import { askMaterials } from '../../../../../src/main/model/core-agent/ask-materials';
 import { runOntologyTaskQuery } from '../../../../../src/main/features/cognition/ontology-md/task-query';
-import { listAbilityAssets } from '../../../../../src/main/features/recall/asset-service';
+import { listAbilityAssets } from '../../../../../src/main/features/cognition/asset-service';
 import {
   buildCognitionKBContext,
   buildCognitionCitations,

@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { randomUUID } from 'node:crypto';
 import {
-  EDUSEED_PACKAGE, eduSeedRead, eduSeedReadResult, eduSeedWrite, eduSeedWriteResult,
+  EDUSEED_PACKAGE, eduSeedRead, eduSeedReadResult, eduSeedWrite,
   type EduSeedRead, type EduSeedStatus, type EduSeedWrite,
 } from '../../shared/eduseed-bot-contract';
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
@@ -10,8 +9,6 @@ import { hubSessionGeneration } from './hub_account/tokens';
 import { eduSeedError, readEduSeedContext } from './eduseed_bot_lifecycle';
 import { eduSeedWriteNeedsApproval, findEduSeedWritePolicy, issueEduSeedWriteApproval, readEduSeedCommandPolicy, removeEduSeedWriteApproval } from './eduseed_write_gate';
 
-const PREVIEW_LIFETIME_MS = 5 * 60 * 1000;
-const MAX_PENDING_WRITES = 64;
 type Action = EduSeedRead['action'] | EduSeedWrite['action'];
 
 export function readEduSeedBot(userId: string): EduSeedStatus {
@@ -48,25 +45,7 @@ function admitAction(userId: string, botId: string, action: Action) {
 }
 
 type Admission = ReturnType<typeof admitAction>;
-type Confirmation = { userId: string; authorized: Admission; action: EduSeedWrite; until: number; account: () => void };
-const confirmations = new Map<string, Confirmation>();
-
-export function prepareEduSeedWrite(userId: string, input: unknown, botId: string) {
-  const account = captureSessionAccountGuard(userId);
-  account();
-  const action = eduSeedWrite.parse(input);
-  const authorized = admitAction(userId, botId, action.action);
-  const now = Date.now();
-  for (const [id, item] of confirmations) if (item.until <= now) confirmations.delete(id);
-  if (confirmations.size >= MAX_PENDING_WRITES)
-    throw eduSeedError('CONFIRMATION_BUSY', 'Too many pending course operations.');
-  const token = randomUUID();
-  confirmations.set(token, { userId, action, authorized, until: now + PREVIEW_LIFETIME_MS, account });
-  const { action: name, ...parameters } = action;
-  return { token, action: name, input: parameters };
-}
-
-async function invokeCourseAction(userId: string, action: EduSeedRead | EduSeedWrite, authorized: Admission, account: () => void, writeConfirmed = false) {
+async function invokeCourseAction(userId: string, action: EduSeedRead | EduSeedWrite, authorized: Admission, account: () => void) {
   const { action: command, ...args } = action;
   const check = () => {
     account();
@@ -79,14 +58,12 @@ async function invokeCourseAction(userId: string, action: EduSeedRead | EduSeedW
     ? { evaluatorType: 'teacher', submissionId: action.submissionId, submissionRecordId: action.submissionRecordId,
         action: action.decision, score: action.score, feedback: action.feedback }
     : args;
-  // 0.7.11 写门：面板的“预览→确认”本身就是用户确认，这里签发一次性批准文件；
-  // 运行时会校验并消费。写命令缺少策略时 fail-closed，不允许无门执行。
+  // 0.7.11 写门：BOT 面板只走只读命令；写操作由模型的 edu_write 工具经
+  // action_approval 确认后签发一次性批准文件，这里仅在命令属于写策略时同样签发。
   const policy = readEduSeedCommandPolicy(userId);
   const writeEntry = findEduSeedWritePolicy(policy, command);
-  if (!writeEntry && writeConfirmed) throw eduSeedError('WRITE_POLICY_MISSING', '当前 EduSeed 插件版本不支持写操作确认，请更新插件。');
-  if (writeEntry && !writeConfirmed) throw eduSeedError('CONFIRMATION_REQUIRED', 'Write operations require confirmation.');
   if (writeEntry && !eduSeedWriteNeedsApproval(writeEntry, writeArgs)) {
-    // when=apply 的命令（目前面板不使用）在 preview 模式不需要批准文件。
+    // when=apply 的预览不是写操作，不需要批准文件。
   }
   const approval = writeEntry ? issueEduSeedWriteApproval(userId, { command, args: writeArgs, ttlMs: 5 * 60_000 }) : undefined;
   let reply;
@@ -123,19 +100,4 @@ export async function runEduSeedBot(userId: string, input: unknown, botId: strin
   if (Array.isArray(reply.challenges)) Object.assign(result, { challenges: reply.challenges.slice(0, 250) });
   if (Array.isArray(reply.submissions)) Object.assign(result, { submissions: reply.submissions.slice(0, 250) });
   return eduSeedReadResult.parse(result);
-}
-
-export async function confirmEduSeedWrite(userId: string, token: string, botId: string) {
-  const item = confirmations.get(token);
-  if (!item || item.userId !== userId || item.authorized.botId !== botId)
-    throw eduSeedError('CONFIRMATION_REQUIRED', 'Prepare the operation again.');
-  confirmations.delete(token);
-  if (item.until <= Date.now()) throw eduSeedError('CONFIRMATION_REQUIRED', 'The confirmation expired.');
-  const reply = await invokeCourseAction(userId, item.action, item.authorized, item.account, true);
-  return eduSeedWriteResult.parse({
-    ...reply, action: item.action.action,
-    ...(typeof reply.submission_id === 'string' && !reply.submissionId ? { submissionId: reply.submission_id } : {}),
-    ...(typeof reply.challenge_id === 'string' && !reply.challengeId ? { challengeId: reply.challenge_id } : {}),
-    ...(typeof reply.task_id === 'string' && !reply.taskId ? { taskId: reply.task_id } : {}),
-  });
 }

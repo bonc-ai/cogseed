@@ -1105,7 +1105,12 @@ export class P3394OutboundHub {
 
   private scheduleBackgroundRetry(job: P3394BackgroundJobRecord, result: P3394BackgroundFinished, attempts: number): void {
     this.clearBackgroundRetryTimer(job.job_id);
-    const delay = Math.max(0, this.backgroundRetryDelayMs(attempts));
+    // Keep a short retry from racing the caller's completion continuation.
+    // On Windows, a 0–1 ms timer can fire while `flushBackgroundDeliveries`
+    // is yielding to the event loop, making the first retry appear as a
+    // duplicate delivery. A small floor preserves prompt retries while giving
+    // the durable first-attempt state one turn to settle.
+    const delay = Math.max(10, this.backgroundRetryDelayMs(attempts));
     const timer = setTimeout(() => {
       this.backgroundRetryTimers.delete(job.job_id);
       const uid = this.backgroundUid();
@@ -1221,8 +1226,21 @@ export class P3394OutboundHub {
   isPeerBusy(agentId: string): boolean {
     if ([...this.pending.values()].some(waiter => waiter.agentId === agentId)) return true;
     const uid = this.backgroundUid();
-    if (uid && outboxListRecords().some(record => record.hostBinding?.uid === uid && record.peer === agentId
-      && ['uncertain', 'sent', 'cancelled'].includes(record.status) && record.error !== 'p3394_aborted_before_send')) return true;
+    if (uid) {
+      const records = outboxListRecords();
+      // A delivered cancel means the peer gateway accepted the control frame and
+      // aborts that turn; keeping the original `cancelled` record busy forever
+      // would permanently wedge the workspace (no later turn could ever start).
+      // Only a delivered cancel frees it: a failed/in-flight cancel stays
+      // conservative, and a pre-send abort never touched the wire.
+      const cancelDelivered = new Set(records
+        .filter(record => record.cancelFor && (record.status === 'completed' || record.status === 'sent'))
+        .map(record => record.cancelFor));
+      if (records.some(record => record.hostBinding?.uid === uid && record.peer === agentId
+        && record.error !== 'p3394_aborted_before_send'
+        && (['uncertain', 'sent'].includes(record.status)
+          || (record.status === 'cancelled' && !cancelDelivered.has(record.message_id))))) return true;
+    }
     return !!uid && listUndeliveredBackgroundJobs(uid).some(job => job.peer === agentId && job.state === 'pending');
   }
 

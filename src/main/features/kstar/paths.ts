@@ -50,6 +50,11 @@ export function kstarConversationTaskStatePath(userId: string, conversationId: s
   return kstarRecordPath(userId, 'task-states', conversationId);
 }
 
+export function kstarEnvelopePath(userId: string, envelopeId: string): string {
+  if (!safeId(envelopeId)) throw new Error('invalid kstar envelope id');
+  return kstarRecordPath(userId, 'envelopes', envelopeId);
+}
+
 /** Append-only per-instance observation stream. A JSONL log, not a record: the
  * derived episode/review summaries never replace the raw observation order. */
 export function kstarObservationLogPath(userId: string, instanceId: string): string {
@@ -58,4 +63,10 @@ export function kstarObservationLogPath(userId: string, instanceId: string): str
     'observations',
     `${safeSegment(instanceId, 'instance id')}.jsonl`,
   );
+}
+
+/** 组聊任务环的行动前快照会话 id：一个 run 一个文件，避免跨 run 混读
+ *  （按会话存会把多次 run 的快照混在一起，序号与比对都会串）。 */
+export function groupRunSessionId(runId: string): string {
+  return `grun-${runId}`;
 }

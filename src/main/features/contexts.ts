@@ -41,6 +41,7 @@ import { officePreviewKindForExt } from '../util/office-preview';
 import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
+  copyLocalEntryAtomic,
   copyLocalFileAtomic,
   copyVersionedLocalFile,
   inspectLocalImportSource,
@@ -226,6 +227,20 @@ export function resolveContextEntryAbsPath(relpath: string): string {
   return resolvePath(relpath, { mustExist: true });
 }
 
+/** User-scoped variant used by cross-library workflows. */
+export function resolveContextEntryAbsPathForUser(uid: string, relpath: string): string {
+  return resolvePathForRoot(contextsRootForUser(uid), relpath, { mustExist: true });
+}
+
+/** List a validated Library directory's copyable children. Hidden entries are
+ * intentionally excluded: they are reserved for indexes, caches and metadata. */
+export function listContextChildAbsPathsForUser(uid: string, relpath: string): string[] {
+  const root = resolvePathForRoot(contextsRootForUser(uid), relpath, { mustExist: true });
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter(entry => !entry.name.startsWith('.') && (entry.isFile() || entry.isDirectory()))
+    .map(entry => path.join(root, entry.name));
+}
+
 function extOf(name: string): string {
   return path.extname(name).toLowerCase();
 }
@@ -318,7 +333,10 @@ async function walkContextsTree(uid: string): Promise<ContextNode[]> {
       const relPath = rel ? `${rel}/${e.name}` : e.name;
       const full = path.join(d, e.name);
       if (e.isDirectory()) {
-        out.push({ name: e.name, path: relPath, type: 'dir', children: await walk(full, relPath) });
+        const stat = await fsp.lstat(full).catch(() => undefined);
+        if (stat && !stat.isDirectory()) continue;
+        out.push({ name: e.name, path: relPath, type: 'dir',
+          ...(stat ? { mtime: stat.mtimeMs / 1000 } : {}), children: await walk(full, relPath) });
       } else if (e.isFile()) {
         // Show every supported KB file kind in the tree — text + binary both
         // get vectorized, both deserve to be visible.
@@ -955,21 +973,18 @@ export async function archiveContextFileForUser(
   });
 }
 
-/** Copy a trusted internal source entry into the global Library without the
- * upload-time content-dedup gate. An explicit Copy action is allowed to create
- * duplicate bytes under a new user-chosen path. */
-export function copyContextEntryFromPath(
+/** Copy a trusted internal source entry into a user-owned global Library.
+ * The explicit uid keeps the check and publish in the source account even if
+ * the application-level active account changes during the async copy. */
+export async function copyContextEntryFromPathForUser(
+  uid: string,
   sourceAbs: string,
   targetRel: string,
-): Result<{ path: string; fileCount: number; bytes: number }> {
+): Promise<Result<{ path: string; fileCount: number; bytes: number }>> {
+  const root = contextsRootForUser(uid);
   let targetAbs: string;
-  try { targetAbs = resolvePath(targetRel); }
+  try { targetAbs = resolvePathForRoot(root, targetRel); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
-  const targetParent = path.dirname(targetAbs);
-  try {
-    if (!fs.statSync(targetParent).isDirectory()) return { ok: false, error: 'not_found' };
-  } catch { return { ok: false, error: 'not_found' }; }
 
   let sourceStat: fs.Stats;
   try { sourceStat = fs.lstatSync(sourceAbs); }
@@ -982,6 +997,50 @@ export function copyContextEntryFromPath(
   }
   const checked = validateContextCopySource(sourceAbs);
   if (checked.ok === false) return { ok: false, error: checked.error };
+  const targetParent = path.dirname(targetAbs);
+  try {
+    if (!fs.statSync(targetParent).isDirectory()) return { ok: false, error: 'not_found' };
+  } catch { return { ok: false, error: 'not_found' }; }
+
+  try {
+    const published = await copyLocalEntryAtomic(sourceAbs, targetAbs, {
+      root,
+      lockKey: `contexts:${uid}`,
+      recursive: sourceStat.isDirectory(),
+    });
+    if (!published.published) return { ok: false, error: 'target_exists' };
+    if (uid === getActiveUserId()) invalidateIndex();
+    for (const rel of _collectRelsUnder(targetAbs, targetRel)) indexCopiedContext(uid, rel);
+    return { ok: true, path: targetRel, fileCount: checked.fileCount, bytes: checked.bytes };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message || 'copy_failed' };
+  }
+}
+
+/** Backward-compatible synchronous active-user wrapper for existing callers.
+ * New transfer/import callers must use the explicit-uid atomic variant above. */
+export function copyContextEntryFromPath(
+  sourceAbs: string,
+  targetRel: string,
+): Result<{ path: string; fileCount: number; bytes: number }> {
+  const uid = getActiveUserId();
+  const root = contextsRootForUser(uid);
+  let targetAbs: string;
+  try { targetAbs = resolvePathForRoot(root, targetRel); }
+  catch (err) { return { ok: false, error: (err as Error).message }; }
+  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
+  const targetParent = path.dirname(targetAbs);
+  try {
+    if (!fs.statSync(targetParent).isDirectory()) return { ok: false, error: 'not_found' };
+  } catch { return { ok: false, error: 'not_found' }; }
+  let sourceStat: fs.Stats;
+  try { sourceStat = fs.lstatSync(sourceAbs); }
+  catch { return { ok: false, error: 'not_found' }; }
+  if (sourceStat.isSymbolicLink() || (!sourceStat.isFile() && !sourceStat.isDirectory())) {
+    return { ok: false, error: 'unsupported_destination' };
+  }
+  const checked = validateContextCopySource(sourceAbs);
+  if (checked.ok === false) return { ok: false, error: checked.error };
   try {
     fs.cpSync(sourceAbs, targetAbs, {
       recursive: sourceStat.isDirectory(),
@@ -990,15 +1049,18 @@ export function copyContextEntryFromPath(
       dereference: false,
     });
   } catch (err) {
-    try { fs.rmSync(targetAbs, { recursive: true, force: true }); } catch { /* best-effort rollback */ }
+    try { fs.rmSync(targetAbs, { recursive: true, force: true }); } catch { /* rollback staging copy */ }
     return { ok: false, error: (err as Error).message };
   }
-
-  invalidateIndex();
-  const uid = getActiveUserId();
+  if (uid === getActiveUserId()) invalidateIndex();
   for (const rel of _collectRelsUnder(targetAbs, targetRel)) indexCopiedContext(uid, rel);
   return { ok: true, path: targetRel, fileCount: checked.fileCount, bytes: checked.bytes };
 }
+
+// ── Body helpers ────────────────────────────────────────────────────────
+// No frontmatter. Files are plain markdown/text; `_INDEX.md` + first heading
+// is enough for human browsing, `kb_search` covers model routing. Anything
+// legacy organizer emitted as frontmatter is stripped on read.
 
 type LibraryMetadata = { description?: string; cover?: string };
 
@@ -1056,19 +1118,28 @@ export function setContextLibMeta(userId: string, name: string, patch: LibraryMe
   }
 }
 
-export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src: string; dst: string }> {
-  let src: string; let dst: string;
-  try { src = resolvePath(srcRel, { mustExist: true }); dst = resolvePath(dstRel); }
-  catch (err) { return { ok: false, error: (err as Error).message }; }
-  // 大小写不敏感文件系统（macOS 默认）上 fs.existsSync(dst) 会命中 src 自身：
-  // 仅大小写变体（test → Test）是同一条目（同 inode），应放行；真正的同名（不同 inode）才报已存在。
+/** Rename within one explicit user's global Library. */
+function renameContextEntryForUid(
+  uid: string,
+  srcRel: string,
+  dstRel: string,
+): Result<{ src: string; dst: string }> {
+  const root = contextsRootForUser(uid);
+  let src: string;
+  let dst: string;
+  try {
+    src = resolvePathForRoot(root, srcRel, { mustExist: true });
+    dst = resolvePathForRoot(root, dstRel);
+  } catch (err) { return { ok: false, error: (err as Error).message }; }
+  // On case-insensitive filesystems an inode check distinguishes a case-only
+  // rename from a real collision.
   if (fs.existsSync(dst)) {
     let sameEntry = false;
     try {
       const s = fs.statSync(src);
       const d = fs.statSync(dst);
       sameEntry = typeof s.ino === 'number' && s.ino !== 0 && s.ino === d.ino;
-    } catch { /* stat 失败视为不同条目 */ }
+    } catch { /* stat failure means potentially different entries */ }
     if (!sameEntry) return { ok: false, error: 'destination already exists' };
   }
   const srcIsFile = fs.statSync(src).isFile();
@@ -1076,8 +1147,6 @@ export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src
   if (srcIsFile && !isAllowedName(path.basename(dst))) {
     return { ok: false, error: 'destination has unsupported extension' };
   }
-  const uid = getActiveUserId();
-  const root = contextsRootForUser(uid);
   const oldKey = path.relative(root, src);
   const newKey = path.relative(root, dst);
   let metadata: Record<string, LibraryMetadata> | undefined;
@@ -1102,13 +1171,13 @@ export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src
       try { fs.renameSync(dst, src); }
       catch (rollbackError) {
         log.error('library rename rollback failed', logErrorSummary(rollbackError));
-        invalidateIndex();
+        if (uid === getActiveUserId()) invalidateIndex();
         return { ok: false, error: 'could not restore library after metadata write failed' };
       }
       return { ok: false, error: (error as Error).message };
     }
   }
-  invalidateIndex();
+  if (uid === getActiveUserId()) invalidateIndex();
   for (const r of oldRels) {
     search.dropContext(uid, r);
     kbIndexer.enqueue(uid, r, 'delete');
@@ -1122,10 +1191,17 @@ export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src
   return { ok: true, src: srcRel, dst: dstRel };
 }
 
-// ── Body helpers ────────────────────────────────────────────────────────
-// No frontmatter. Files are plain markdown/text; `_INDEX.md` + first heading
-// is enough for human browsing, `kb_search` covers model routing. Anything
-// legacy organizer emitted as frontmatter is stripped on read.
+export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src: string; dst: string }> {
+  return renameContextEntryForUid(getActiveUserId(), srcRel, dstRel);
+}
+
+export function renameContextEntryForUser(
+  uid: string,
+  srcRel: string,
+  dstRel: string,
+): Result<{ src: string; dst: string }> {
+  return renameContextEntryForUid(uid, srcRel, dstRel);
+}
 
 export function stripLegacyFrontmatter(text: string): string {
   if (typeof text !== 'string' || !text.startsWith('---\n')) return text || '';

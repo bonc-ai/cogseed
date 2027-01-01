@@ -33,7 +33,7 @@ afterEach(async () => {
 describe('Ontology R-Box (relation rules)', () => {
   it('extracts A → B relation-shaped field values as durable business rules', async () => {
     const groups = await import('../../../../src/main/features/personal_ontology_groups');
-    const rules = await import('../../../../src/main/features/recall/ontology-rules');
+    const rules = await import('../../../../src/main/features/cognition/ontology-rules');
 
     const group = await groups.createGroup('rule-user', '技术栈');
     await groups.appendFieldValue('rule-user', group.group!.group_id, '工具', 'React → 前端框架', '手动');
@@ -55,7 +55,7 @@ describe('Ontology R-Box (relation rules)', () => {
   });
 
   it('parses only relation-shaped values; non-relation values are ignored', () => {
-    const rules = require('../../../../src/main/features/recall/ontology-rules');
+    const rules = require('../../../../src/main/features/cognition/ontology-rules');
     expect(rules.parseRelationValue('React → 前端框架')).toEqual({
       subject: 'React', relation: 'relates_to', object: '前端框架',
     });
@@ -68,7 +68,7 @@ describe('Ontology R-Box (relation rules)', () => {
 
   it('returns no rules for a fresh user or values without relation shape', async () => {
     const groups = await import('../../../../src/main/features/personal_ontology_groups');
-    const rules = await import('../../../../src/main/features/recall/ontology-rules');
+    const rules = await import('../../../../src/main/features/cognition/ontology-rules');
 
     expect((await rules.loadOntologyRules('rule-user')).rules).toEqual([]);
 
@@ -79,7 +79,7 @@ describe('Ontology R-Box (relation rules)', () => {
 
   it('filters project-scoped relation rules by project id, independent from workspace', async () => {
     const groups = await import('../../../../src/main/features/personal_ontology_groups');
-    const rules = await import('../../../../src/main/features/recall/ontology-rules');
+    const rules = await import('../../../../src/main/features/cognition/ontology-rules');
     const group = await groups.createGroup('rule-user', '项目规则');
     await groups.appendFieldValue('rule-user', group.group!.group_id, '映射', '当前项目 → 当前流程', '手动', 'project-alpha');
     await groups.appendFieldValue('rule-user', group.group!.group_id, '映射', '其他项目 → 其他流程', '手动', 'project-beta');

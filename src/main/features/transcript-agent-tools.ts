@@ -260,6 +260,461 @@ async function guarded(
 export function createTranscriptGlossaryTools(opts: TranscriptGlossaryToolsOpts): TranscriptTool[] {
   const { userId } = opts;
 
+  const scanTool = buildGlossaryScanTool(userId, opts);
+
+  const applyTool = buildGlossaryApplyTool(userId, opts);
+
+  const { upsertTool, listTool } = buildGlossaryCatalogTools(userId);
+
+  return [scanTool, applyTool, upsertTool, listTool];
+}
+
+function buildGlossaryApplyTool(userId: string, opts: TranscriptGlossaryToolsOpts) {
+  const applyTool: TranscriptTool & GlossaryToolWithImpl = {
+    name: 'transcript_glossary_apply',
+    // 无副作用（纯文本变换），但会产出流程依赖的结果；仍标 sequential 以保持
+    // 与 scan 的先后可读性（apply 必须在 scan 语义之后）。
+    executionMode: 'sequential',
+    description:
+      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_apply')!.description,
+    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_apply')!.inputSchema,
+    async execute(input) {
+      return guarded(() => this.executeImpl(input));
+    },
+    async executeImpl(input) {
+      const src = loadTranscriptSource(input, opts.files);
+      const { text, docId } = src;
+      const evidenceFor = (state: NonNullable<TranscriptToolResult['correction']>['state']) =>
+        correctionEvidence(text, docId, state, src.source);
+      const scenarioTags = Array.isArray(input.scenarioTags)
+        ? input.scenarioTags.filter((t): t is string => typeof t === 'string' && !!t.trim())
+        : undefined;
+
+      const decision = resolveGlossaryDecisions(userId, opts, input, docId, text, scenarioTags, evidenceFor);
+      if (!decision.resolved) return decision.result;
+      const { scanned, rewrites, levels, taggedAcceptedIds, decidedIds, entries, snapshot, scanKey } = decision.resolved;
+      // The user named the right form for a flagged span: replace with theirs,
+      // not the suggestion they rejected. Only accepted refs carry a rewrite.
+      const scan = { ...scanned, candidates: scanned.candidates.map((c) => rewrites[c.entryRef]
+        ? { ...c, correct: rewrites[c.entryRef], action: 'replace' as const } : c) };
+
+      // 用户已确认的条目 + 本来就低风险可自动应用的条目。
+      // 有 token 时：非高危项照旧自动应用，高危项只在被勾选时才应用。
+      const autoRefs = new Set(
+        scan.candidates.filter((c) => levels.includes(c.riskLevel) && c.fromModel !== true
+          && !(c.channel === 'recall' && c.disposition === 'review')).map((c) => c.entryRef),
+      );
+      const acceptedIds = [...autoRefs, ...(taggedAcceptedIds ?? [])];
+
+      // Unchecked items are an explicit decision to keep the original text,
+      // not unresolved candidates that should block every future continuation.
+      const undecidedOrAccepted = scan.candidates.filter((candidate) =>
+        !decidedIds.includes(candidate.entryRef) || taggedAcceptedIds?.includes(candidate.entryRef));
+      const result = transcriptAutoCorrect.applyCorrections(text, undecidedOrAccepted, {
+        ...(acceptedIds ? { acceptedIds } : { acceptRiskLevels: levels }),
+        docId,
+        ...(scenarioTags && scenarioTags.length ? { scenarioTags } : {}),
+      });
+
+      // 未确认的高危项：引擎自己算的 pendingTotal，不是本模块的估计。
+      // 注意：走确认卡片时 `acceptedIds` 已经取代了风险面，所以"真正还没处理的"
+      // 应当以引擎的 pendingTotal 为准；这里筛出来的是**已被确认并可再次询问**的集合，
+      // 即"用户这一轮没勾、但仍是高危"的那些。
+      const confirmedRefs = new Set(decidedIds);
+      const pending = scan.candidates
+        .filter((c) => !acceptedIds.includes(c.entryRef) && !confirmedRefs.has(c.entryRef));
+
+      const lines: string[] = [
+        `status: ${result.status}`,
+        `applied: ${result.applied.reduce((n, a) => n + a.count, 0)} replacement(s)`
+        + ` across ${result.applied.length} entr${result.applied.length === 1 ? 'y' : 'ies'};`
+        + ` acceptedRiskLevels=[${levels.join(',')}]`
+        + `; pendingTotal=${result.pendingTotal}; retention=${result.retention.toFixed(3)}`,
+        `chars: ${result.charsIn} → ${result.charsOut}`,
+      ];
+
+      if (result.overRewriteSuspected) {
+        lines.push(
+          `WARNING: overRewriteSuspected=${result.overRewriteSuspected} — the rewrite ratio exceeded`,
+          'the engine threshold. Review the diff before using this text.',
+        );
+      }
+      if (result.deletedFillers && Object.keys(result.deletedFillers).length) {
+        const removed = Object.entries(result.deletedFillers).map(([k, v]) => `${k}×${v}`).join(', ');
+        lines.push(`deleted fillers: ${removed}`);
+      }
+
+      if (result.applied.length) {
+        lines.push('', '## What changed');
+        for (const a of result.applied.slice(0, MAX_LISTED)) {
+          const action = a.action === 'delete' ? `deleted 「${a.wrong}」` : `「${a.wrong}」→「${a.correct}」`;
+          lines.push(`- ${action} ×${a.count}`);
+        }
+      }
+
+      // 用户确认过的新词进入学习账本；达到阈值自动升级为个人全局词。
+      // 这是宿主强制写入，不再依赖模型下一轮调用 upsert。
+      const learning = await import('./transcript_glossary_learning');
+      const learnedResult = await learning.recordConfirmedCorrections(userId,
+        result.applied
+          .filter((a) => a.action === 'replace' && acceptedIds.includes(a.entryRef))
+          .map((a) => ({
+            wrong: a.wrong,
+            correct: a.correct,
+            kind: entries.find((e) => e.id === a.entryRef)?.kind || 'term',
+          })));
+      if (learnedResult.learned.length) {
+        lines.push('', '## Learned this turn (host-written glossary)');
+        for (const l of learnedResult.learned) lines.push(`- 「${l.wrong}」→「${l.correct}」 (confirmed ${l.count} times)`);
+        if (learnedResult.settings.notify) {
+          lines.push('Tell the user these terms will now apply to future transcripts; they can undo them in the glossary settings.');
+        }
+      }
+
+      if (pending.length || result.pendingTotal > 0) {
+        // 有待确认项且这次**还没**走确认卡片 → 发一张卡，把 token 交给模型。
+        // 卡片是给人点的；模型要做的是"结束本轮、请用户点卡片"，不是自己替用户决定。
+        let cardNote: string[] = [];
+        if (pending.length) {
+          const items = buildConfirmItems(pending, MAX_CONFIRM_ITEMS);
+          const { token, visible } = await createGlossaryConfirmation({
+          agentId: opts.agentId, taskId: opts.taskId,
+            userId,
+            text,
+            docId,
+            items,
+            ...(opts.cid ? { cid: opts.cid } : {}),
+            ...(opts.turnId ? { turnId: opts.turnId } : {}),
+          });
+          if (snapshot) { snapshot.confirmationToken = token; persistTranscriptScan(scanKey, snapshot); }
+          cardNote = visible
+            ? [
+              '',
+              '## A confirmation card has been shown to the user',
+              `confirmation_token: ${token}`,
+              `needs_user_confirmation: true (${items.length} item(s) to decide)`,
+              'END YOUR TURN NOW with a short ask such as "上面这张卡片里有几处同音词需要你确认，',
+              '勾选后我继续". Do NOT call this tool again in this turn — the token stays pending until',
+              'the user submits the card. When the user replies, call this tool again with',
+              '`confirmation_token` set to the value above and the SAME text.',
+            ]
+            : [
+              '',
+              '## Confirmation required — card could not be displayed',
+              `confirmation_token: ${token}`,
+              'The inline card did not mount (no visible chat surface acknowledged it). Ask the user',
+              'in plain text instead, listing the items below one by one. Once the user answers, call',
+              '`transcript_glossary_upsert` for the confirmed ones, and/or call this tool again with',
+              '`confirmation_token` set to the value above if they ticked items in the card after all.',
+            ];
+        }
+
+        lines.push(
+          '',
+          '## MUST confirm with the user before generating minutes',
+          `pendingTotal=${result.pendingTotal}. These were NOT applied:`,
+        );
+        for (const c of pending) lines.push(candidateLine(c));
+        if (result.pendingTotal > pending.length) {
+          lines.push(`... and ${result.pendingTotal - pending.length} more pending.`);
+        }
+        lines.push('');
+        if (cardNote.length) {
+          lines.push(...cardNote);
+        } else {
+          lines.push(
+            'The card outcome was applied above. For any item the user confirmed as a lasting rule,',
+            'call `transcript_glossary_upsert` so it applies automatically next time.',
+          );
+        }
+      }
+
+      const state = scan.stats.truncated || result.overRewriteSuspected ? 'blocked'
+        : result.status === 'applied' ? 'applied' : 'needs_confirmation';
+      // Only a fully applied correction becomes a file; a draft or blocked
+      // result must never look like a usable corrected transcript.
+      const outputInput = {
+        ...input,
+        ...(isBlank(input.outputPath) && snapshot?.outputPath ? { outputPath: snapshot.outputPath } : {}),
+        ...(isBlank(input.rawOutputPath) && snapshot?.rawOutputPath ? { rawOutputPath: snapshot.rawOutputPath } : {}),
+      };
+      const written = writeApplyOutputs(outputInput, opts.files, src, state === 'applied' ? result.text : undefined);
+      const appliedTotal = result.applied.reduce((n, a) => n + a.count, 0);
+      if (written.rawPath) lines.push('', `raw_path: ${written.rawPath}`);
+      lines.push(...written.notes);
+      if (written.correctedPath) {
+        lines.push(`corrected_path: ${written.correctedPath}`,
+          'The corrected transcript is saved there. Use that file; do not rewrite it with write_file.');
+      } else if (!src.file) {
+        lines.push('', '--- corrected transcript ---', result.text);
+      }
+
+      if (result.status === 'applied') {
+        // Keep the scan key as an idempotency receipt for a short window
+        // instead of deleting it: a repeated apply from the same model turn
+        // must return "already applied", not a fresh draft.
+        const base = snapshot ?? { candidates: [], blocked: false, decisions: new Map<string, boolean>(), expiresAt: Date.now() + 30 * 60_000 };
+        persistTranscriptScan(scanKey, {
+          ...base,
+          appliedReceipt: {
+            at: Date.now(),
+            textSha256: createHash('sha256').update(text).digest('hex'),
+            ...(written.correctedPath ? { correctedPath: written.correctedPath } : {}),
+            ...(written.rawPath ? { rawPath: written.rawPath } : {}),
+            appliedTotal,
+            entries: result.applied.map((entry) => ({ wrong: entry.wrong, correct: entry.correct, count: entry.count })),
+          },
+          confirmationToken: undefined,
+        });
+      }
+      return {
+        content: lines.join('\n'),
+        correction: { ...evidenceFor(state),
+          ...(pending.length ? { confirmationItems: buildConfirmItems(pending, MAX_CONFIRM_ITEMS) } : {}) },
+      };
+    },
+  };
+  return applyTool;
+}
+
+function resolveGlossaryDecisions(userId: string, opts: TranscriptGlossaryToolsOpts, input: Record<string, unknown>,
+  docId: string, text: string, scenarioTags: string[] | undefined, evidenceFor: (state: NonNullable<TranscriptToolResult['correction']>['state']) => ReturnType<typeof correctionEvidence>) {
+  const rawLevels = Array.isArray(input.acceptRiskLevels) ? input.acceptRiskLevels : undefined;
+  const levels: RiskLevel[] = rawLevels
+    ? rawLevels.filter((l): l is RiskLevel => l === 'low' || l === 'medium' || l === 'high')
+    : ['low', 'medium'];
+  if (!levels.length) {
+    return { result: errorResult('invalid_input', 'acceptRiskLevels must contain at least one of low|medium|high') };
+  }
+
+  // 用户点选卡片的回执：有 token 就按"用户勾了哪些"逐条应用。
+  // `acceptedIds` 一旦提供就**完全取代**风险等级过滤，所以未被勾选的 high
+  // 不会因为顺手放开了 high 而被改掉——这正是要逐条确认的意义。
+  const scanKey = transcriptScanKey(userId, opts.cid, docId, text, input);
+  const snapshot = readTranscriptScan(scanKey);
+  if (snapshot?.blocked) return { result: { content: 'The scan was incomplete. Scan this transcript successfully before applying corrections.',
+    correction: evidenceFor('blocked') } };
+  const explicitToken = optionalString(input.confirmation_token, 'confirmation_token', 200);
+  // Idempotent replay: this exact source was already fully applied and the
+  // user has not made a new decision since. Re-running the rules here used
+  // to return a *second* draft with the previously-decided high-risk items,
+  // which the model then reported as "still pending" — a confusing loop
+  // that cost a whole extra model round. Return the receipt instead.
+  const receipt = snapshot?.appliedReceipt;
+  if (receipt
+    && !explicitToken
+    && !snapshot?.confirmationToken
+    && receipt.textSha256 === createHash('sha256').update(text).digest('hex')) {
+    const changed = receipt.entries.slice(0, MAX_LISTED).map((entry) =>
+      `- 「${entry.wrong}」→「${entry.correct}」 ×${entry.count}`);
+    const lines = [
+      'status: applied',
+      `applied: ${receipt.appliedTotal} replacement(s) across ${receipt.entries.length} entr${receipt.entries.length === 1 ? 'y' : 'ies'}; already applied for this exact source`,
+      'This correction was already applied in this Agent session. Do not scan or apply it again; continue with the next step.',
+    ];
+    if (changed.length) lines.push('', '## What changed', ...changed);
+    if (receipt.rawPath) lines.push('', `raw_path: ${receipt.rawPath}`);
+    if (receipt.correctedPath) {
+      lines.push(`corrected_path: ${receipt.correctedPath}`,
+        'The corrected transcript is saved there. Use that file; do not rewrite it with write_file.');
+    }
+    return { result: { content: lines.join('\n'), correction: evidenceFor('applied') } };
+  }
+  const confirmationToken = explicitToken
+    ?? (snapshot ? snapshot.confirmationToken : findResolvedGlossaryConfirmation(userId, opts.cid, docId, text));
+  if (snapshot && confirmationToken && confirmationToken !== snapshot.confirmationToken) {
+    return { result: errorResult('confirmation_stale', 'The confirmation belongs to a different scan. Apply again without the old token.') };
+  }
+  let taggedAcceptedIds = snapshot?.decisions.size ? [...snapshot.decisions].filter(([, accepted]) => accepted).map(([id]) => id) : undefined;
+  let decidedIds: string[] = snapshot ? [...snapshot.decisions.keys()] : [];
+  let rewrites: Record<string, string> = { ...(snapshot?.rewrites ?? {}) };
+  if (confirmationToken) {
+    const outcome = consumeGlossaryConfirmation(confirmationToken, text, { userId, cid: opts.cid, docId });
+    if (outcome.outcome === 'pending') {
+      return { result: {
+        content:
+          '[confirmation_pending] The confirmation card has not been submitted yet.\n'
+          + 'End your turn with a short ask and wait for the user to tick the items, then call this\n'
+          + 'tool again with the SAME token. Do not apply high-risk items before the user answers.',
+        correction: { ...evidenceFor('needs_confirmation'),
+          confirmationItems: buildConfirmItems(snapshot?.candidates.filter(c => !snapshot.decisions.has(c.entryRef)
+            && (c.fromModel || c.riskLevel === 'high' || c.disposition === 'review')) ?? [], MAX_CONFIRM_ITEMS) },
+      } };
+    }
+    if (outcome.outcome === 'stale') {
+      return { result: {
+        content:
+          '[confirmation_stale] The transcript text changed since the card was issued, so the token was\n'
+          + 'discarded. Call `transcript_glossary_scan` + this tool again (without a token) to issue a\n'
+          + 'fresh card. Do not reuse the old decisions on different text.',
+        isError: true,
+      } };
+    }
+    if (outcome.outcome === 'invalid') {
+      if (snapshot) { snapshot.confirmationToken = undefined; persistTranscriptScan(scanKey, snapshot); }
+      return { result: {
+        content:
+          '[confirmation_invalid] Unknown, expired or already-used token. Call this tool again without\n'
+          + '`confirmation_token` to issue a new card.',
+        isError: true,
+      } };
+    }
+    taggedAcceptedIds = outcome.acceptedIds;
+    decidedIds = outcome.decidedIds;
+    if (outcome.rewrites) rewrites = { ...rewrites, ...outcome.rewrites };
+    if (snapshot && Object.keys(rewrites).length) snapshot.rewrites = rewrites;
+    for (const id of decidedIds) snapshot?.decisions.set(id, taggedAcceptedIds.includes(id));
+    if (snapshot) {
+      snapshot.confirmationToken = undefined;
+      decidedIds = [...snapshot.decisions.keys()];
+      taggedAcceptedIds = [...snapshot.decisions].filter(([, accepted]) => accepted).map(([id]) => id);
+      persistTranscriptScan(scanKey, snapshot);
+    }
+  }
+
+  const entries = transcriptGlossary.listEntries(userId, { status: 'active' });
+  if (!entries.length) {
+    return { result: {
+      content:
+        'Correction glossary is EMPTY — no corrections applied, text returned unchanged.\n'
+        + 'Seed people and proper nouns with `transcript_glossary_upsert` first.',
+    } };
+  }
+
+  const scanned = snapshot ? { candidates: snapshot.candidates, stats: { truncated: false } } : transcriptAutoCorrect.scanText(text, entries, {
+    docId,
+    ...(scenarioTags && scenarioTags.length ? { scenarioTags } : {}),
+    includeDelete: input.includeDelete === true,
+    maxCandidates: MAX_CANDIDATES,
+  });
+  return { resolved: { scanned, rewrites, levels, taggedAcceptedIds, decidedIds, entries, snapshot, scanKey } };
+}
+
+function buildGlossaryCatalogTools(userId: string) {
+  const upsertTool: TranscriptTool & GlossaryToolWithImpl = {
+    name: 'transcript_glossary_upsert',
+    // 落盘写入：必须串行，不与相邻工具并发。
+    executionMode: 'sequential',
+    description:
+      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_upsert')!.description,
+    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_upsert')!.inputSchema,
+    async execute(input) {
+      return guarded(() => this.executeImpl(input));
+    },
+    async executeImpl(input) {
+      const wrong = asString(input.wrong, 'wrong', 80);
+      const correct = asString(input.correct, 'correct', 200);
+      const kind = typeof input.kind === 'string' && (GLOSSARY_KINDS as readonly string[]).includes(input.kind)
+        ? (input.kind as GlossaryKind)
+        : 'term';
+      const docId = optionalString(input.docId, 'docId', 200);
+      const riskLevel = input.riskLevel === 'low' || input.riskLevel === 'medium' || input.riskLevel === 'high'
+        ? (input.riskLevel as RiskLevel)
+        : undefined;
+
+      let result: transcriptGlossary.UpsertResult;
+      try {
+        result = transcriptGlossary.upsertEntry(userId, {
+          wrong,
+          correct,
+          kind,
+          source: 'manual',
+          ...(riskLevel ? { riskLevel } : {}),
+          ...(docId ? { docId } : {}),
+          ...(input.partial === true ? { partial: true } : {}),
+        });
+      } catch (err) {
+        // 引擎对空/超长/纯数字变体会抛错——原样报给模型，让它纠正输入。
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('glossary upsert rejected', { message });
+        return errorResult('upsert_rejected', message);
+      }
+
+      if (!result.entry) {
+        return errorResult(
+          'upsert_skipped',
+          `Entry not recorded (reason: ${result.skippedReason ?? 'unknown'}).`,
+        );
+      }
+
+      const entry = result.entry;
+      const scopeDesc = entry.scope.global
+        ? 'global (applies to every transcript)'
+        : `scoped (docIds=${entry.scope.docIds.length} scenarioTags=${entry.scope.scenarioTags.length})`;
+
+      return {
+        content: [
+          `${result.created ? 'Created' : 'Updated'} glossary entry.`,
+          `- 「${entry.wrong}」→「${entry.correct}」`,
+          `- kind=${entry.kind} risk=${entry.riskLevel} action=${entry.action} boundary=${entry.boundary}`,
+          `- scope=${scopeDesc} status=${entry.status} source=${entry.source}`,
+          entry.riskLevel === 'high'
+            ? '- NOTE: risk=high means this will NOT be auto-applied; the user will be asked to confirm each time.'
+            : '- This entry now applies automatically to future transcripts in its scope.',
+        ].join('\n'),
+      };
+    },
+  };
+
+  const listTool: TranscriptTool & GlossaryToolWithImpl = {
+    name: 'transcript_glossary_list',
+    executionMode: 'parallel',
+    description:
+      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_list')!.description,
+    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_list')!.inputSchema,
+    async execute(input) {
+      return guarded(() => this.executeImpl(input));
+    },
+    async executeImpl(input) {
+      const filter: { kind?: GlossaryKind; riskLevel?: RiskLevel; search?: string } = {};
+      if (typeof input.kind === 'string' && (GLOSSARY_KINDS as readonly string[]).includes(input.kind)) {
+        filter.kind = input.kind as GlossaryKind;
+      }
+      if (input.riskLevel === 'low' || input.riskLevel === 'medium' || input.riskLevel === 'high') {
+        filter.riskLevel = input.riskLevel;
+      }
+      const search = optionalString(input.search, 'search', 120);
+      if (search) filter.search = search;
+
+      const limit = typeof input.limit === 'number' && Number.isFinite(input.limit)
+        ? Math.max(1, Math.min(500, Math.floor(input.limit)))
+        : 80;
+
+      const entries = transcriptGlossary.listEntries(userId, filter);
+      if (!entries.length) {
+        return {
+          content: Object.keys(filter).length
+            ? 'No glossary entries match those filters.'
+            : 'Correction glossary is empty. Seed people and proper nouns with `transcript_glossary_upsert`.',
+        };
+      }
+
+      const byRisk = entries.reduce<Record<string, number>>((acc, e) => {
+        acc[e.riskLevel] = (acc[e.riskLevel] ?? 0) + 1;
+        return acc;
+      }, {});
+
+      const lines = [
+        `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`
+        + ` (risk: ${Object.entries(byRisk).map(([k, v]) => `${k}=${v}`).join(' ')}).`,
+      ];
+      for (const e of entries.slice(0, limit)) {
+        const scope = e.scope.global ? 'global' : 'scoped';
+        lines.push(
+          `- 「${e.wrong}」→「${e.correct}」 kind=${e.kind} risk=${e.riskLevel}`
+          + ` scope=${scope} boundary=${e.boundary}${e.status !== 'active' ? ` status=${e.status}` : ''}`,
+        );
+      }
+      if (entries.length > limit) {
+        lines.push(`... ${entries.length - limit} more. Raise \`limit\` or narrow the filters.`);
+      }
+      return { content: lines.join('\n') };
+    },
+  };
+  return { upsertTool, listTool };
+}
+
+function buildGlossaryScanTool(userId: string, opts: TranscriptGlossaryToolsOpts) {
   const scanTool: TranscriptTool & GlossaryToolWithImpl = {
     name: 'transcript_glossary_scan',
     // 只读：扫一遍不改任何东西，可与相邻只读工具并发。
@@ -463,437 +918,5 @@ export function createTranscriptGlossaryTools(opts: TranscriptGlossaryToolsOpts)
       };
     },
   };
-
-  const applyTool: TranscriptTool & GlossaryToolWithImpl = {
-    name: 'transcript_glossary_apply',
-    // 无副作用（纯文本变换），但会产出流程依赖的结果；仍标 sequential 以保持
-    // 与 scan 的先后可读性（apply 必须在 scan 语义之后）。
-    executionMode: 'sequential',
-    description:
-      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_apply')!.description,
-    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_apply')!.inputSchema,
-    async execute(input) {
-      return guarded(() => this.executeImpl(input));
-    },
-    async executeImpl(input) {
-      const src = loadTranscriptSource(input, opts.files);
-      const { text, docId } = src;
-      const evidenceFor = (state: NonNullable<TranscriptToolResult['correction']>['state']) =>
-        correctionEvidence(text, docId, state, src.source);
-      const scenarioTags = Array.isArray(input.scenarioTags)
-        ? input.scenarioTags.filter((t): t is string => typeof t === 'string' && !!t.trim())
-        : undefined;
-
-      const rawLevels = Array.isArray(input.acceptRiskLevels) ? input.acceptRiskLevels : undefined;
-      const levels: RiskLevel[] = rawLevels
-        ? rawLevels.filter((l): l is RiskLevel => l === 'low' || l === 'medium' || l === 'high')
-        : ['low', 'medium'];
-      if (!levels.length) {
-        return errorResult('invalid_input', 'acceptRiskLevels must contain at least one of low|medium|high');
-      }
-
-      // 用户点选卡片的回执：有 token 就按"用户勾了哪些"逐条应用。
-      // `acceptedIds` 一旦提供就**完全取代**风险等级过滤，所以未被勾选的 high
-      // 不会因为顺手放开了 high 而被改掉——这正是要逐条确认的意义。
-      const scanKey = transcriptScanKey(userId, opts.cid, docId, text, input);
-      const snapshot = readTranscriptScan(scanKey);
-      if (snapshot?.blocked) return { content: 'The scan was incomplete. Scan this transcript successfully before applying corrections.',
-        correction: evidenceFor('blocked') };
-      const explicitToken = optionalString(input.confirmation_token, 'confirmation_token', 200);
-      // Idempotent replay: this exact source was already fully applied and the
-      // user has not made a new decision since. Re-running the rules here used
-      // to return a *second* draft with the previously-decided high-risk items,
-      // which the model then reported as "still pending" — a confusing loop
-      // that cost a whole extra model round. Return the receipt instead.
-      const receipt = snapshot?.appliedReceipt;
-      if (receipt
-        && !explicitToken
-        && !snapshot?.confirmationToken
-        && receipt.textSha256 === createHash('sha256').update(text).digest('hex')) {
-        const changed = receipt.entries.slice(0, MAX_LISTED).map((entry) =>
-          `- 「${entry.wrong}」→「${entry.correct}」 ×${entry.count}`);
-        const lines = [
-          'status: applied',
-          `applied: ${receipt.appliedTotal} replacement(s) across ${receipt.entries.length} entr${receipt.entries.length === 1 ? 'y' : 'ies'}; already applied for this exact source`,
-          'This correction was already applied in this Agent session. Do not scan or apply it again; continue with the next step.',
-        ];
-        if (changed.length) lines.push('', '## What changed', ...changed);
-        if (receipt.rawPath) lines.push('', `raw_path: ${receipt.rawPath}`);
-        if (receipt.correctedPath) {
-          lines.push(`corrected_path: ${receipt.correctedPath}`,
-            'The corrected transcript is saved there. Use that file; do not rewrite it with write_file.');
-        }
-        return { content: lines.join('\n'), correction: evidenceFor('applied') };
-      }
-      const confirmationToken = explicitToken
-        ?? (snapshot ? snapshot.confirmationToken : findResolvedGlossaryConfirmation(userId, opts.cid, docId, text));
-      if (snapshot && confirmationToken && confirmationToken !== snapshot.confirmationToken) {
-        return errorResult('confirmation_stale', 'The confirmation belongs to a different scan. Apply again without the old token.');
-      }
-      let taggedAcceptedIds = snapshot?.decisions.size ? [...snapshot.decisions].filter(([, accepted]) => accepted).map(([id]) => id) : undefined;
-      let decidedIds: string[] = snapshot ? [...snapshot.decisions.keys()] : [];
-      let rewrites: Record<string, string> = { ...(snapshot?.rewrites ?? {}) };
-      if (confirmationToken) {
-        const outcome = consumeGlossaryConfirmation(confirmationToken, text, { userId, cid: opts.cid, docId });
-        if (outcome.outcome === 'pending') {
-          return {
-            content:
-              '[confirmation_pending] The confirmation card has not been submitted yet.\n'
-              + 'End your turn with a short ask and wait for the user to tick the items, then call this\n'
-              + 'tool again with the SAME token. Do not apply high-risk items before the user answers.',
-            correction: { ...evidenceFor('needs_confirmation'),
-              confirmationItems: buildConfirmItems(snapshot?.candidates.filter(c => !snapshot.decisions.has(c.entryRef)
-                && (c.fromModel || c.riskLevel === 'high' || c.disposition === 'review')) ?? [], MAX_CONFIRM_ITEMS) },
-          };
-        }
-        if (outcome.outcome === 'stale') {
-          return {
-            content:
-              '[confirmation_stale] The transcript text changed since the card was issued, so the token was\n'
-              + 'discarded. Call `transcript_glossary_scan` + this tool again (without a token) to issue a\n'
-              + 'fresh card. Do not reuse the old decisions on different text.',
-            isError: true,
-          };
-        }
-        if (outcome.outcome === 'invalid') {
-          if (snapshot) { snapshot.confirmationToken = undefined; persistTranscriptScan(scanKey, snapshot); }
-          return {
-            content:
-              '[confirmation_invalid] Unknown, expired or already-used token. Call this tool again without\n'
-              + '`confirmation_token` to issue a new card.',
-            isError: true,
-          };
-        }
-        taggedAcceptedIds = outcome.acceptedIds;
-        decidedIds = outcome.decidedIds;
-        if (outcome.rewrites) rewrites = { ...rewrites, ...outcome.rewrites };
-        if (snapshot && Object.keys(rewrites).length) snapshot.rewrites = rewrites;
-        for (const id of decidedIds) snapshot?.decisions.set(id, taggedAcceptedIds.includes(id));
-        if (snapshot) {
-          snapshot.confirmationToken = undefined;
-          decidedIds = [...snapshot.decisions.keys()];
-          taggedAcceptedIds = [...snapshot.decisions].filter(([, accepted]) => accepted).map(([id]) => id);
-          persistTranscriptScan(scanKey, snapshot);
-        }
-      }
-
-      const entries = transcriptGlossary.listEntries(userId, { status: 'active' });
-      if (!entries.length) {
-        return {
-          content:
-            'Correction glossary is EMPTY — no corrections applied, text returned unchanged.\n'
-            + 'Seed people and proper nouns with `transcript_glossary_upsert` first.',
-        };
-      }
-
-      const scanned = snapshot ? { candidates: snapshot.candidates, stats: { truncated: false } } : transcriptAutoCorrect.scanText(text, entries, {
-        docId,
-        ...(scenarioTags && scenarioTags.length ? { scenarioTags } : {}),
-        includeDelete: input.includeDelete === true,
-        maxCandidates: MAX_CANDIDATES,
-      });
-      // The user named the right form for a flagged span: replace with theirs,
-      // not the suggestion they rejected. Only accepted refs carry a rewrite.
-      const scan = { ...scanned, candidates: scanned.candidates.map((c) => rewrites[c.entryRef]
-        ? { ...c, correct: rewrites[c.entryRef], action: 'replace' as const } : c) };
-
-      // 用户已确认的条目 + 本来就低风险可自动应用的条目。
-      // 有 token 时：非高危项照旧自动应用，高危项只在被勾选时才应用。
-      const autoRefs = new Set(
-        scan.candidates.filter((c) => levels.includes(c.riskLevel) && c.fromModel !== true
-          && !(c.channel === 'recall' && c.disposition === 'review')).map((c) => c.entryRef),
-      );
-      const acceptedIds = [...autoRefs, ...(taggedAcceptedIds ?? [])];
-
-      // Unchecked items are an explicit decision to keep the original text,
-      // not unresolved candidates that should block every future continuation.
-      const undecidedOrAccepted = scan.candidates.filter((candidate) =>
-        !decidedIds.includes(candidate.entryRef) || taggedAcceptedIds?.includes(candidate.entryRef));
-      const result = transcriptAutoCorrect.applyCorrections(text, undecidedOrAccepted, {
-        ...(acceptedIds ? { acceptedIds } : { acceptRiskLevels: levels }),
-        docId,
-        ...(scenarioTags && scenarioTags.length ? { scenarioTags } : {}),
-      });
-
-      // 未确认的高危项：引擎自己算的 pendingTotal，不是本模块的估计。
-      // 注意：走确认卡片时 `acceptedIds` 已经取代了风险面，所以"真正还没处理的"
-      // 应当以引擎的 pendingTotal 为准；这里筛出来的是**已被确认并可再次询问**的集合，
-      // 即"用户这一轮没勾、但仍是高危"的那些。
-      const confirmedRefs = new Set(decidedIds);
-      const pending = scan.candidates
-        .filter((c) => !acceptedIds.includes(c.entryRef) && !confirmedRefs.has(c.entryRef));
-
-      const lines: string[] = [
-        `status: ${result.status}`,
-        `applied: ${result.applied.reduce((n, a) => n + a.count, 0)} replacement(s)`
-        + ` across ${result.applied.length} entr${result.applied.length === 1 ? 'y' : 'ies'};`
-        + ` acceptedRiskLevels=[${levels.join(',')}]`
-        + `; pendingTotal=${result.pendingTotal}; retention=${result.retention.toFixed(3)}`,
-        `chars: ${result.charsIn} → ${result.charsOut}`,
-      ];
-
-      if (result.overRewriteSuspected) {
-        lines.push(
-          `WARNING: overRewriteSuspected=${result.overRewriteSuspected} — the rewrite ratio exceeded`,
-          'the engine threshold. Review the diff before using this text.',
-        );
-      }
-      if (result.deletedFillers && Object.keys(result.deletedFillers).length) {
-        const removed = Object.entries(result.deletedFillers).map(([k, v]) => `${k}×${v}`).join(', ');
-        lines.push(`deleted fillers: ${removed}`);
-      }
-
-      if (result.applied.length) {
-        lines.push('', '## What changed');
-        for (const a of result.applied.slice(0, MAX_LISTED)) {
-          const action = a.action === 'delete' ? `deleted 「${a.wrong}」` : `「${a.wrong}」→「${a.correct}」`;
-          lines.push(`- ${action} ×${a.count}`);
-        }
-      }
-
-      // 用户确认过的新词进入学习账本；达到阈值自动升级为个人全局词。
-      // 这是宿主强制写入，不再依赖模型下一轮调用 upsert。
-      const learning = await import('./transcript_glossary_learning');
-      const learnedResult = await learning.recordConfirmedCorrections(userId,
-        result.applied
-          .filter((a) => a.action === 'replace' && acceptedIds.includes(a.entryRef))
-          .map((a) => ({
-            wrong: a.wrong,
-            correct: a.correct,
-            kind: entries.find((e) => e.id === a.entryRef)?.kind || 'term',
-          })));
-      if (learnedResult.learned.length) {
-        lines.push('', '## Learned this turn (host-written glossary)');
-        for (const l of learnedResult.learned) lines.push(`- 「${l.wrong}」→「${l.correct}」 (confirmed ${l.count} times)`);
-        if (learnedResult.settings.notify) {
-          lines.push('Tell the user these terms will now apply to future transcripts; they can undo them in the glossary settings.');
-        }
-      }
-
-      if (pending.length || result.pendingTotal > 0) {
-        // 有待确认项且这次**还没**走确认卡片 → 发一张卡，把 token 交给模型。
-        // 卡片是给人点的；模型要做的是"结束本轮、请用户点卡片"，不是自己替用户决定。
-        let cardNote: string[] = [];
-        if (pending.length) {
-          const items = buildConfirmItems(pending, MAX_CONFIRM_ITEMS);
-          const { token, visible } = await createGlossaryConfirmation({
-          agentId: opts.agentId, taskId: opts.taskId,
-            userId,
-            text,
-            docId,
-            items,
-            ...(opts.cid ? { cid: opts.cid } : {}),
-            ...(opts.turnId ? { turnId: opts.turnId } : {}),
-          });
-          if (snapshot) { snapshot.confirmationToken = token; persistTranscriptScan(scanKey, snapshot); }
-          cardNote = visible
-            ? [
-              '',
-              '## A confirmation card has been shown to the user',
-              `confirmation_token: ${token}`,
-              `needs_user_confirmation: true (${items.length} item(s) to decide)`,
-              'END YOUR TURN NOW with a short ask such as "上面这张卡片里有几处同音词需要你确认，',
-              '勾选后我继续". Do NOT call this tool again in this turn — the token stays pending until',
-              'the user submits the card. When the user replies, call this tool again with',
-              '`confirmation_token` set to the value above and the SAME text.',
-            ]
-            : [
-              '',
-              '## Confirmation required — card could not be displayed',
-              `confirmation_token: ${token}`,
-              'The inline card did not mount (no visible chat surface acknowledged it). Ask the user',
-              'in plain text instead, listing the items below one by one. Once the user answers, call',
-              '`transcript_glossary_upsert` for the confirmed ones, and/or call this tool again with',
-              '`confirmation_token` set to the value above if they ticked items in the card after all.',
-            ];
-        }
-
-        lines.push(
-          '',
-          '## MUST confirm with the user before generating minutes',
-          `pendingTotal=${result.pendingTotal}. These were NOT applied:`,
-        );
-        for (const c of pending) lines.push(candidateLine(c));
-        if (result.pendingTotal > pending.length) {
-          lines.push(`... and ${result.pendingTotal - pending.length} more pending.`);
-        }
-        lines.push('');
-        if (cardNote.length) {
-          lines.push(...cardNote);
-        } else {
-          lines.push(
-            'The card outcome was applied above. For any item the user confirmed as a lasting rule,',
-            'call `transcript_glossary_upsert` so it applies automatically next time.',
-          );
-        }
-      }
-
-      const state = scan.stats.truncated || result.overRewriteSuspected ? 'blocked'
-        : result.status === 'applied' ? 'applied' : 'needs_confirmation';
-      // Only a fully applied correction becomes a file; a draft or blocked
-      // result must never look like a usable corrected transcript.
-      const outputInput = {
-        ...input,
-        ...(isBlank(input.outputPath) && snapshot?.outputPath ? { outputPath: snapshot.outputPath } : {}),
-        ...(isBlank(input.rawOutputPath) && snapshot?.rawOutputPath ? { rawOutputPath: snapshot.rawOutputPath } : {}),
-      };
-      const written = writeApplyOutputs(outputInput, opts.files, src, state === 'applied' ? result.text : undefined);
-      const appliedTotal = result.applied.reduce((n, a) => n + a.count, 0);
-      if (written.rawPath) lines.push('', `raw_path: ${written.rawPath}`);
-      lines.push(...written.notes);
-      if (written.correctedPath) {
-        lines.push(`corrected_path: ${written.correctedPath}`,
-          'The corrected transcript is saved there. Use that file; do not rewrite it with write_file.');
-      } else if (!src.file) {
-        lines.push('', '--- corrected transcript ---', result.text);
-      }
-
-      if (result.status === 'applied') {
-        // Keep the scan key as an idempotency receipt for a short window
-        // instead of deleting it: a repeated apply from the same model turn
-        // must return "already applied", not a fresh draft.
-        const base = snapshot ?? { candidates: [], blocked: false, decisions: new Map<string, boolean>(), expiresAt: Date.now() + 30 * 60_000 };
-        persistTranscriptScan(scanKey, {
-          ...base,
-          appliedReceipt: {
-            at: Date.now(),
-            textSha256: createHash('sha256').update(text).digest('hex'),
-            ...(written.correctedPath ? { correctedPath: written.correctedPath } : {}),
-            ...(written.rawPath ? { rawPath: written.rawPath } : {}),
-            appliedTotal,
-            entries: result.applied.map((entry) => ({ wrong: entry.wrong, correct: entry.correct, count: entry.count })),
-          },
-          confirmationToken: undefined,
-        });
-      }
-      return {
-        content: lines.join('\n'),
-        correction: { ...evidenceFor(state),
-          ...(pending.length ? { confirmationItems: buildConfirmItems(pending, MAX_CONFIRM_ITEMS) } : {}) },
-      };
-    },
-  };
-
-  const upsertTool: TranscriptTool & GlossaryToolWithImpl = {
-    name: 'transcript_glossary_upsert',
-    // 落盘写入：必须串行，不与相邻工具并发。
-    executionMode: 'sequential',
-    description:
-      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_upsert')!.description,
-    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_upsert')!.inputSchema,
-    async execute(input) {
-      return guarded(() => this.executeImpl(input));
-    },
-    async executeImpl(input) {
-      const wrong = asString(input.wrong, 'wrong', 80);
-      const correct = asString(input.correct, 'correct', 200);
-      const kind = typeof input.kind === 'string' && (GLOSSARY_KINDS as readonly string[]).includes(input.kind)
-        ? (input.kind as GlossaryKind)
-        : 'term';
-      const docId = optionalString(input.docId, 'docId', 200);
-      const riskLevel = input.riskLevel === 'low' || input.riskLevel === 'medium' || input.riskLevel === 'high'
-        ? (input.riskLevel as RiskLevel)
-        : undefined;
-
-      let result: transcriptGlossary.UpsertResult;
-      try {
-        result = transcriptGlossary.upsertEntry(userId, {
-          wrong,
-          correct,
-          kind,
-          source: 'manual',
-          ...(riskLevel ? { riskLevel } : {}),
-          ...(docId ? { docId } : {}),
-          ...(input.partial === true ? { partial: true } : {}),
-        });
-      } catch (err) {
-        // 引擎对空/超长/纯数字变体会抛错——原样报给模型，让它纠正输入。
-        const message = err instanceof Error ? err.message : String(err);
-        log.warn('glossary upsert rejected', { message });
-        return errorResult('upsert_rejected', message);
-      }
-
-      if (!result.entry) {
-        return errorResult(
-          'upsert_skipped',
-          `Entry not recorded (reason: ${result.skippedReason ?? 'unknown'}).`,
-        );
-      }
-
-      const entry = result.entry;
-      const scopeDesc = entry.scope.global
-        ? 'global (applies to every transcript)'
-        : `scoped (docIds=${entry.scope.docIds.length} scenarioTags=${entry.scope.scenarioTags.length})`;
-
-      return {
-        content: [
-          `${result.created ? 'Created' : 'Updated'} glossary entry.`,
-          `- 「${entry.wrong}」→「${entry.correct}」`,
-          `- kind=${entry.kind} risk=${entry.riskLevel} action=${entry.action} boundary=${entry.boundary}`,
-          `- scope=${scopeDesc} status=${entry.status} source=${entry.source}`,
-          entry.riskLevel === 'high'
-            ? '- NOTE: risk=high means this will NOT be auto-applied; the user will be asked to confirm each time.'
-            : '- This entry now applies automatically to future transcripts in its scope.',
-        ].join('\n'),
-      };
-    },
-  };
-
-  const listTool: TranscriptTool & GlossaryToolWithImpl = {
-    name: 'transcript_glossary_list',
-    executionMode: 'parallel',
-    description:
-      TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_list')!.description,
-    inputSchema: TRANSCRIPT_TOOL_DEFINITIONS.find((tool) => tool.name === 'transcript_glossary_list')!.inputSchema,
-    async execute(input) {
-      return guarded(() => this.executeImpl(input));
-    },
-    async executeImpl(input) {
-      const filter: { kind?: GlossaryKind; riskLevel?: RiskLevel; search?: string } = {};
-      if (typeof input.kind === 'string' && (GLOSSARY_KINDS as readonly string[]).includes(input.kind)) {
-        filter.kind = input.kind as GlossaryKind;
-      }
-      if (input.riskLevel === 'low' || input.riskLevel === 'medium' || input.riskLevel === 'high') {
-        filter.riskLevel = input.riskLevel;
-      }
-      const search = optionalString(input.search, 'search', 120);
-      if (search) filter.search = search;
-
-      const limit = typeof input.limit === 'number' && Number.isFinite(input.limit)
-        ? Math.max(1, Math.min(500, Math.floor(input.limit)))
-        : 80;
-
-      const entries = transcriptGlossary.listEntries(userId, filter);
-      if (!entries.length) {
-        return {
-          content: Object.keys(filter).length
-            ? 'No glossary entries match those filters.'
-            : 'Correction glossary is empty. Seed people and proper nouns with `transcript_glossary_upsert`.',
-        };
-      }
-
-      const byRisk = entries.reduce<Record<string, number>>((acc, e) => {
-        acc[e.riskLevel] = (acc[e.riskLevel] ?? 0) + 1;
-        return acc;
-      }, {});
-
-      const lines = [
-        `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`
-        + ` (risk: ${Object.entries(byRisk).map(([k, v]) => `${k}=${v}`).join(' ')}).`,
-      ];
-      for (const e of entries.slice(0, limit)) {
-        const scope = e.scope.global ? 'global' : 'scoped';
-        lines.push(
-          `- 「${e.wrong}」→「${e.correct}」 kind=${e.kind} risk=${e.riskLevel}`
-          + ` scope=${scope} boundary=${e.boundary}${e.status !== 'active' ? ` status=${e.status}` : ''}`,
-        );
-      }
-      if (entries.length > limit) {
-        lines.push(`... ${entries.length - limit} more. Raise \`limit\` or narrow the filters.`);
-      }
-      return { content: lines.join('\n') };
-    },
-  };
-
-  return [scanTool, applyTool, upsertTool, listTool];
+  return scanTool;
 }

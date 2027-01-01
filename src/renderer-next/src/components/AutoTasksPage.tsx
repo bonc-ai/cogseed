@@ -7,8 +7,10 @@ import {
 import type { useI18n } from '../i18n';
 import type { Bot } from '../api/directory';
 import { RoutineOptions, AutoTaskRecommendations, AutoTaskTemplateDialog, type AutoTaskTemplate } from './AutoTaskTemplates';
+import { HubTaskTemplates } from './HubTaskTemplates';
 import { ContactsDialog } from './ContactsDialog';
 import { Icon } from './Icon';
+import { Button } from './SharedFormControls';
 
 type T = ReturnType<typeof useI18n>['t'];
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
@@ -82,6 +84,12 @@ export type RoutineExecutionReceipt = {
   error?: string;
 };
 
+function taskInAssistantScope(task: AutoTask, assistant: Bot): boolean {
+  const owner = task.personal_bot?.agentId
+    ?? (task.recipient?.kind === 'agent' ? task.recipient.id : undefined);
+  return owner === assistant.agent_id;
+}
+
 export function AutoTasksPage({ t, assistant, accountGeneration, executionReceipts, onExecutionReceipt }: {
   t: T;
   assistant: Bot | null;
@@ -92,8 +100,7 @@ export function AutoTasksPage({ t, assistant, accountGeneration, executionReceip
   const [tasks, setTasks] = useState<AutoTask[]>([]);
   const [showAll, setShowAll] = useState(false);
   const [template, setTemplate] = useState<AutoTaskTemplate | null | undefined>();
-  const visibleTasks = !assistant || showAll ? tasks : tasks.filter(task =>
-    (task.personal_bot?.agentId ?? (task.recipient?.kind === 'agent' ? task.recipient.id : undefined)) === assistant.agent_id);
+  const visibleTasks = !assistant || showAll ? tasks : tasks.filter(task => taskInAssistantScope(task, assistant));
   const [listState, setListState] = useState<LoadState>('loading');
   const [listError, setListError] = useState('');
   const [device, setDevice] = useState<AutoDevice | null>(null);
@@ -662,7 +669,17 @@ export function AutoTasksPage({ t, assistant, accountGeneration, executionReceip
       )}
 
       {listState === 'ready' && !selectedRow && (
-        <AutoTaskRecommendations t={t} disabled={!assistant?.enabled} onSelect={setTemplate} />
+        <AutoTaskRecommendations t={t} disabled={!assistant?.enabled} onSelect={setTemplate}>
+          <HubTaskTemplates t={t} accountGeneration={accountGeneration} onCreated={(task) => {
+            setTasks(current => current.some(row => row.id === task.id) ? current : [...current, task]);
+            // A template without an execution agent saves a Commander task,
+            // which is outside the selected assistant's scope. Switch to All
+            // tasks so the saved task is visible (and the "first routine"
+            // empty state does not contradict the successful save).
+            if (assistant && !taskInAssistantScope(task, assistant)) setShowAll(true);
+            void loadList(true);
+          }} />
+        </AutoTaskRecommendations>
       )}
 
       {executionConfirmation && (
@@ -673,12 +690,10 @@ export function AutoTasksPage({ t, assistant, accountGeneration, executionReceip
           onClose={() => setExecutionConfirmation(null)}
           initialFocus="[data-auto-execution-cancel]"
           footer={<>
-            <button type="button" className="secondary-button" data-auto-execution-cancel onClick={() => setExecutionConfirmation(null)}>
-              {t('common.cancel', '取消')}
-            </button>
-            <button type="button" className="primary-button" data-auto-execution-confirm onClick={() => void submitExecution()}>
-              {executionConfirmation.identity.kind === 'trial' ? t('auto.run_now', '立即运行') : t('rendererNext.auto.replay', '补跑')}
-            </button>
+            <Button label={t('common.cancel', '取消')} attrs={{ 'data-auto-execution-cancel': '' }}
+              onClick={() => setExecutionConfirmation(null)} />
+            <Button role="primary" attrs={{ 'data-auto-execution-confirm': '' }} onClick={() => void submitExecution()}
+              label={executionConfirmation.identity.kind === 'trial' ? t('auto.run_now', '立即运行') : t('rendererNext.auto.replay', '补跑')} />
           </>}>
           <p>{executionConfirmation.task.title || executionConfirmation.task.id} · {deviceLabel(executionConfirmation.task, device, deviceError, t)}</p>
           {executionConfirmation.identity.kind === 'replay' && <p data-auto-replay-identity>
@@ -699,10 +714,11 @@ export function AutoTasksPage({ t, assistant, accountGeneration, executionReceip
           onClose={() => { if (!toggleBusy) { setToggle(null); setToggleError(''); setToggleItems([]); } }}
           initialFocus="[data-auto-toggle-cancel]"
           footer={<>
-            <button type="button" className="secondary-button" data-auto-toggle-cancel disabled={toggleBusy}
-              onClick={() => { if (!toggleBusy) { setToggle(null); setToggleError(''); setToggleItems([]); } }}>{t('common.cancel', '取消')}</button>
-            <button type="button" className="primary-button" data-auto-toggle-confirm disabled={toggleBusy || toggle.blocked || toggle.policy?.background === false}
-              onClick={() => void confirmToggle()}>{toggleBusy ? t('rendererNext.auto.toggleBusy', '正在提交…') : toggle.next ? t('auto.enable_btn', '启用') : t('auto.disable_btn', '停用')}</button>
+            <Button label={t('common.cancel', '取消')} attrs={{ 'data-auto-toggle-cancel': '' }} disabled={toggleBusy}
+              onClick={() => { if (!toggleBusy) { setToggle(null); setToggleError(''); setToggleItems([]); } }} />
+            <Button role="primary" attrs={{ 'data-auto-toggle-confirm': '' }} disabled={toggleBusy || toggle.blocked || toggle.policy?.background === false}
+              onClick={() => void confirmToggle()}
+              label={toggleBusy ? t('rendererNext.auto.toggleBusy', '正在提交…') : toggle.next ? t('auto.enable_btn', '启用') : t('auto.disable_btn', '停用')} />
           </>}>
           <div data-auto-toggle-dialog={toggle.next ? 'enable' : 'disable'}>
             <p>{t('rendererNext.auto.toggleDevice', '归属设备：{device}', { device: deviceLabel(toggle.task, device, deviceError, t) })}</p>

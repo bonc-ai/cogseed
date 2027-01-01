@@ -1,54 +1,49 @@
 /**
- * Nightly authorization adapter: the production entry points inject the actual
- * extraction stage and a budgeted model dispatch. `backgroundModelHeldReason`
- * treats a present dispatch function as the explicit fee grant, so nothing is
- * authorized when no configured model resolves.
+ * Nightly authorization adapter: delegates model resolution and manual-trigger
+ * policy to the unified `resolveBackgroundModelPolicy`, injecting extraction,
+ * cognition scan, budgeted model dispatch, and skill security scanning.
  */
-import { createLogger } from '../../logger';
-import { readRecallCaptureSettings } from '../recall/capture-settings';
-import { resolveRecallCaptureModelCandidates } from '../recall/capture-model-selection';
-import { runRecallCaptureModel } from '../recall/capture-model-routing';
 import { scanSkillDir, scanVerdictBlocksInstall } from '../security/sentry-adapter';
 import { runCognitionScan } from '../cognition/scan/service';
-import { runNightlyExtractionStage } from './nightly-extraction';
+import {
+  resolveBackgroundModelPolicy,
+  type BackgroundModelTrigger,
+} from './background-model-policy';
 import type { NightlyEvolutionOptions } from './nightly-evolution';
 
-const log = createLogger('kstar.nightly-authorization');
-const EVOLUTION_BUDGET_JOB = 'kstar-evolution';
+export interface CreateNightlyRunOptionsInput {
+  manual?: boolean;
+  trigger?: BackgroundModelTrigger;
+  signal?: AbortSignal;
+}
 
-export async function createNightlyRunOptions(userId: string): Promise<NightlyEvolutionOptions> {
-  const settings = await readRecallCaptureSettings(userId);
-  if (!settings.enabled || !settings.modelCandidates.length) return {};
-  const modelCandidates = await resolveRecallCaptureModelCandidates(userId, settings.modelCandidates)
-    .catch((error) => {
-      log.warn('kstar nightly model candidates unavailable', { userId, error: (error as Error).message });
-      return [];
-    });
-  if (!modelCandidates.length) return {};
-  const runModel = async (input: { systemPrompt: string; message: string }) => {
-    const { result } = await runRecallCaptureModel(userId, {
-      sessionId: `kstar-evolution-${Date.now()}`,
-      budget: { jobId: EVOLUTION_BUDGET_JOB, stage: 'evolution' },
-      systemPrompt: input.systemPrompt,
-      message: input.message,
-      modelCandidates,
-      shouldContinue: async () => (await readRecallCaptureSettings(userId)).enabled,
-    });
-    if (result.meta.aborted) throw new Error('kstar evolution model cancelled');
-    if (result.meta.error) throw new Error(result.meta.error.message || 'kstar evolution model failed');
-    const text = String(result.text || '').trim();
-    if (!text) throw new Error('kstar evolution model returned empty output');
-    return text;
-  };
+export async function createNightlyRunOptions(
+  userId: string,
+  input: CreateNightlyRunOptionsInput = {},
+): Promise<NightlyEvolutionOptions> {
+  const policy = await resolveBackgroundModelPolicy(userId, {
+    trigger: input.trigger ?? (input.manual ? 'manual' : 'nightly'),
+    manual: input.manual,
+    signal: input.signal,
+  });
+  if (!policy.authorized || !policy.runModel) {
+    return policy.heldReason === 'capture_model_failure_hold'
+      ? { heldReason: policy.heldReason }
+      : {};
+  }
+
+  const runModel = policy.runModel;
   return {
-    runExtraction: runNightlyExtractionStage,
     runCognitionScan: async ({ trigger, signal }) => {
-      const receipt = await runCognitionScan(userId, trigger, { signal, runModel });
-      return { ok: receipt.status === 'completed' || receipt.status === 'partial' };
+      const receipt = await runCognitionScan(userId, trigger, {
+        signal,
+        runModel: (req) => runModel({ ...req, signal }),
+      });
+      return { ok: receipt.status === 'completed' || receipt.status === 'partial', receipt };
     },
     runModel,
     evalModel: runModel,
-    modelCandidates,
+    modelCandidates: policy.modelCandidates,
     scan: async (dir: string) => {
       try {
         const result = await scanSkillDir(dir, 'community');

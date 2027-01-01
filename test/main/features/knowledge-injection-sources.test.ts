@@ -19,9 +19,10 @@ const LEGACY_MARKERS = [
 
 const PROMPT_ASSEMBLY_FILES = [
   'src/main/model/core-agent/runner.ts',
-  'src/main/features/recall/context-projection.ts',
-  'src/main/features/recall/prompt-injection.ts',
-  'src/main/features/recall/profile-block.ts',
+  'src/main/features/cognition/pinned-context.ts',
+  'src/main/features/cognition/harness/context-block.ts',
+  'src/main/features/cognition/asset-read-filter.ts',
+  'src/main/features/cognition/profile-block.ts',
   'src/main/features/memory.ts',
   'src/main/features/personal_ontology_contract.ts',
   'src/main/features/spaces.ts',

@@ -18,6 +18,7 @@
  */
 
 import { Mutex } from 'async-mutex';
+import path from 'node:path';
 
 import { embeddingModelDir } from '../paths';
 import { createLogger } from '../logger';
@@ -117,10 +118,16 @@ async function initEmbedder(): Promise<void> {
   await _initLock.runExclusive(async () => {
     if (_embedder) return;
     const started = Date.now();
-    const { FlagEmbedding, EmbeddingModel } = require('fastembed') as typeof import('fastembed');
+    const { FlagEmbedding, EmbeddingModel, Pooling } = require('fastembed') as typeof import('fastembed');
     _embedder = await FlagEmbedding.init({
-      model: EmbeddingModel.BGESmallZH,
-      cacheDir: embeddingModelDir(),
+      // The installer ships the pinned model under the contract directory.
+      // `EmbeddingModel.BGESmallZH` uses fastembed's cache naming convention
+      // (`Qdrant_bge-small-zh-v1.5`) and would try Hugging Face when that cache
+      // directory is absent. Custom mode makes the offline resource explicit.
+      model: EmbeddingModel.CUSTOM,
+      modelAbsoluteDirPath: path.join(embeddingModelDir(), EmbeddingModel.BGESmallZH),
+      modelName: 'model_optimized.onnx',
+      pooling: Pooling.CLS,
       // Model files come bundled with the installer (see resources/embedding-model);
       // any attempt to download is a bug — never silently spinner-download.
       showDownloadProgress: false,

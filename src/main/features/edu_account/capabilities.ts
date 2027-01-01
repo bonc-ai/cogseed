@@ -7,7 +7,6 @@
 import { ensureFreshSession } from '../hub_account/auth-flow';
 import { joinApiUrl, resolveEduSeedBase } from '../plugin_platform_url';
 import { getPluginAuthStatus } from '../plugin_oauth_flow';
-import { readPluginRuntimeConfig } from '../plugin_ui';
 import { getInstance } from '../connectors/manager';
 import { createLogger } from '../../logger';
 
@@ -62,9 +61,7 @@ export type EduLocalGrantView = {
     last_error_code: string;
   };
   mcp: { connected: boolean; status: string };
-  /** 本机还存着旧版手工 API Key（是否真的可用由平台席位检查回答，本地不猜）。 */
-  legacy_present: boolean;
-  /** 任一 audience 的**授权令牌**当前可用（legacy 不算：它只是一份待验证的密钥）。 */
+  /** 任一 audience 的**授权令牌**当前可用。 */
   effective: boolean;
 };
 
@@ -91,11 +88,8 @@ export function readEduLocalGrant(userId: string): EduLocalGrantView {
     last_error_code: '',
   };
   try {
-    const cfg = readPluginRuntimeConfig(userId, EDU_PLUGIN_PACKAGE);
-    const status = getPluginAuthStatus(userId, EDU_PLUGIN_PACKAGE, {
-      apiKey: cfg.api_key,
-      serverUrl: cfg.server_url,
-    });
+    // EduSeed 已下线旧版手工 API Key；只认 OAuth 授权状态。
+    const status = getPluginAuthStatus(userId, EDU_PLUGIN_PACKAGE);
     plugin = {
       method: status.method,
       authorized: status.authorized,
@@ -121,7 +115,6 @@ export function readEduLocalGrant(userId: string): EduLocalGrantView {
   return {
     plugin,
     mcp,
-    legacy_present: plugin.method === 'legacy' && !!plugin.authorized,
     effective: (plugin.method === 'oauth' && plugin.authorized) || mcp.connected,
   };
 }

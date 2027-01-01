@@ -79,11 +79,12 @@ import { officeCliAvailable } from '../../features/office/office_engine';
 import { createKbTools } from './kb-tools';
 import { createKbContextTool } from './cognition-context-tool';
 import { createTranscriptGlossaryTools } from './transcript-glossary-tools';
-import type { OntologyAnswerEvidenceBundle } from '../../features/recall/ontology-answer-validation';
+import type { OntologyAnswerEvidenceBundle } from '../../features/cognition/ontology-answer-validation';
 import { createCognitionEditTools } from './cognition-edit-tools';
 import { createCognitionSkillEditTools } from './cognition-skill-edit-tools';
 import { createCognitionSkillProposalTools } from './cognition-skill-proposal-tools';
 import { createCognitionCreateTools } from './cognition-create-tools';
+import type { OntologyMdLoopHost } from '../../features/cognition/ontology-md/edit-service';
 import { createCognitionKernelTools } from './cognition-kernel-tools';
 import { wrapCognitionTools } from '../../features/cognition/harness/tool-wrapper';
 import { createChatHistoryTools } from './chat-history-tools';
@@ -282,7 +283,7 @@ export interface BuildRunnerParams {
   sourceMessageId?: string;
   sourceMessageFromUser?: boolean;
   onCognitionSaveReceipt?: (receipt: CognitionSaveReceipt) => void | Promise<void>;
-  onAssetUsageClaim?: (claim: import('../../features/recall/asset-usage-claim').AssetUsageClaim) => void | Promise<void>;
+  onAssetUsageClaim?: (claim: import('../../features/cognition/asset-usage-claim').AssetUsageClaim) => void | Promise<void>;
   suppliedAbilityAssets?: Array<{ assetId: string; assetVersion: string }>;
   /** Project id of the conversation, when it belongs to one. Threaded
    *  through to local-tools / file-tools / image-gen-tool so workspace
@@ -360,6 +361,7 @@ export interface BuildRunnerParams {
    *  giving direct-write access — the structured `<agent>` / `<skill>`
    *  containers are the only sanctioned mutation channels for those resources. */
   readOnlyExtraRoots?: readonly string[];
+  isolateConversationAttachments?: boolean;
   /** Additional file-tool-only read roots. Like `readOnlyExtraRoots`, these
    *  are never passed to localTools, so `delete_file` and other local-exec
    *  tools cannot act on them. Used for user-approved read-only folder grants. */
@@ -1002,17 +1004,17 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     ...(toolResultsDir ? [toolResultsDir] : []),
   ];
 
-  const writableExtraRoots = scopedWorkspace
-    ? (params.extraRoots || []).filter(root => isPathAllowed(root, [scopedWorkspace!.root,
+  const writableExtraRoots = params.isolateConversationAttachments ? [] : scopedWorkspace
+    ? (params.extraRoots || []).filter(root => isPathAllowed(root, [scopedWorkspace.root,
       chatAttachmentDirForConversation(earlyUid!, params.cid!)]))
     : params.extraRoots;
-  const scopedToolOptions = scopedWorkspace ? {
-    scopedWorkspaceRoot: scopedWorkspace.root, workspaceOnly: true,
-    assertScopedWorkspaceCurrent,
-  } : {};
+  const scopedToolOptions = {
+    ...(scopedWorkspace ? { scopedWorkspaceRoot: scopedWorkspace.root, workspaceOnly: true, assertScopedWorkspaceCurrent } : {}),
+    ...(params.isolateConversationAttachments ? { isolateConversationAttachments: true, workspaceOnly: true } : {}),
+  };
   const localTools = params.disableTools ? [] : createLocalTools({
     ...scopedToolOptions,
-    ...(scopedWorkspace ? { readOnlyExtraRoots: localReadOnlyDenyRoots } : {}),
+    ...(scopedWorkspace || params.isolateConversationAttachments ? { readOnlyExtraRoots: localReadOnlyDenyRoots } : {}),
     ...(uid ? { userId: uid } : {}),
     ...(params.cid ? { cid: params.cid } : {}),
     // Trusted reception: the single frozen root replaces every ordinary root
@@ -1364,6 +1366,24 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     ? RECEPTION_TOOL_ALLOWLIST.has(tool.name) && !RECEPTION_HOST_PROTECTED_TOOL_NAMES.has(tool.name)
     : !receptionBlocked(tool)));
 
+  // Conversational ontology writes must never accidentally create owner_only
+  // documents (which immediately hide saved preferences from the assistant),
+  // and interactive chat turns collapse target naming + write confirmation into
+  // a single host approval modal.
+  const cognitionLoopHost: OntologyMdLoopHost | undefined = uid && !params.disableTools && !receptionMode
+    ? {
+      userId: uid,
+      cid: params.cid,
+      turnId: params.turnId,
+      sourceMessageId: params.sourceMessageId,
+      sourceMessageFromUser: params.sourceMessageFromUser,
+      taskText: params.userMessage,
+      allowOwnerOnly: false,
+      singleStepConfirmation: Boolean(params.cid && params.turnId && params.sourceMessageFromUser === true),
+      ...(params.onCognitionSaveReceipt ? { onCognitionSaveReceipt: params.onCognitionSaveReceipt } : {}),
+    }
+    : undefined;
+
   // Merge injected tools with extra tools from caller
   const allTools = params.disableTools ? [] : [
     ...(uid && receptionMode ? createA2AConsultationTools({
@@ -1375,12 +1395,8 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     ...kbTools,
     ...kbContextTools,
     ...transcriptGlossaryTools,
-    ...(uid && !params.disableTools && !receptionMode ? createCognitionCreateTools({ userId: uid, cid: params.cid, turnId: params.turnId,
-      sourceMessageId: params.sourceMessageId, sourceMessageFromUser: params.sourceMessageFromUser, taskText: params.userMessage,
-      ...(params.onCognitionSaveReceipt ? { onCognitionSaveReceipt: params.onCognitionSaveReceipt } : {}) }) : []),
-    ...(uid && !params.disableTools && !receptionMode ? createCognitionEditTools({ userId: uid, cid: params.cid, turnId: params.turnId,
-      sourceMessageId: params.sourceMessageId, sourceMessageFromUser: params.sourceMessageFromUser, taskText: params.userMessage,
-      ...(params.onCognitionSaveReceipt ? { onCognitionSaveReceipt: params.onCognitionSaveReceipt } : {}) }) : []),
+    ...(cognitionLoopHost ? createCognitionCreateTools(cognitionLoopHost) : []),
+    ...(cognitionLoopHost ? createCognitionEditTools(cognitionLoopHost) : []),
     ...(uid && !params.disableTools && !receptionMode ? createCognitionSkillEditTools({ userId: uid, cid: params.cid, turnId: params.turnId,
       sourceMessageId: params.sourceMessageId, sourceMessageFromUser: params.sourceMessageFromUser, taskText: params.userMessage }) : []),
     ...(uid && !params.disableTools && !receptionMode ? createCognitionSkillProposalTools({ userId: uid, cid: params.cid, turnId:params.turnId,
@@ -1718,7 +1734,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     let assetProfileEntries: string[] = [];
     let assetProfileSourceBlocksFallback = false;
     try {
-      const { loadAssetProfileEntriesWithAvailability } = await import('../../features/recall/profile-block');
+      const { loadAssetProfileEntriesWithAvailability } = await import('../../features/cognition/profile-block');
       const profile = await loadAssetProfileEntriesWithAvailability(userId, {
         readContext: {
           ...(params.agentId ? { agentId: params.agentId } : {}),
@@ -1932,6 +1948,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     uid, sessionId: params.sessionId, cid: params.cid, agentId,
     projectId: params.projectId, spaceId: params.spaceId,
     workspace: scopedWorkspace?.root ?? foregroundWorkspace, receptionRoot, creatorExecution,
+    isolateConversationAttachments: params.isolateConversationAttachments,
     permissionMode: params.permissionMode || getLocalExecMode(),
     extraRoots: [...(params.extraRoots || [])].sort(),
     readRoots: [...fileReadOnlyExtraRoots].sort(), exposure, connectorBlock,

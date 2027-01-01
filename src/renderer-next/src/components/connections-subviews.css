@@ -1,0 +1,25 @@
+.catalog-view-switch { max-width: var(--module-page-max); margin: 0 auto; padding: var(--module-page-pad-block-start) var(--module-page-gutter) 0; }
+.plugin-page .ui-segmented-control { margin: var(--space-3) 0; }
+.connections-toolbar.agents-view-toolbar { justify-content: space-between; margin-top: 0; }
+.agents-view-toolbar .ui-segmented-control { margin: 0; }
+
+.my-skills-roots {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-field);
+  background: var(--bot-subtle);
+}
+.my-skills-roots p { margin: 0; color: var(--bot-muted); font-size: var(--font-size-2); line-height: 1.5; }
+.my-skills-roots-toggle { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--font-size-3); }
+.my-skills-roots .marketplace-operation-error { margin-top: 0; }
+
+.connections-create-form { display: flex; flex-direction: column; gap: var(--space-2); }
+.connections-create-form label { color: var(--bot-muted); font-size: var(--font-size-1); }
+.connections-create-form .ui-input, .connections-create-form .ui-textarea { width: 100%; }
+@media (max-width: 900px) {
+  .catalog-view-switch { padding: var(--module-page-pad-block-start) var(--module-page-gutter) 0; }
+}

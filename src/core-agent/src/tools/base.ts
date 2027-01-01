@@ -112,6 +112,12 @@ export type ToolResult = {
    *  runner withholds long assistant text and rejects a final answer until a
    *  later tool result closes the phase. Never sent to the model. */
   workPhase?: boolean;
+  /** Host-only control-plane signal. `true` means this trusted host tool paused
+   *  for explicit user confirmation before retrying (e.g. target confirmation),
+   *  allowing the next assistant turn to explain the confirmation prompt within
+   *  the pause text budget. Never sent to the model and never inferred from
+   *  untrusted tool output strings. */
+  requestsUserConfirmation?: boolean;
 };
 
 /** A tool that can be called by the agent during an LLM interaction. */

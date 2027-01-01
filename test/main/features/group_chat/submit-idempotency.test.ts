@@ -96,11 +96,34 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
     });
     const result = await send('req_runfail1');
     expect(result).toMatchObject({ ok: false, error: 'forced run write failure' });
-    expect((await f._readSubmitClaim(TEST_UID, CID, 'req_runfail1'))?.state)
-      .toBe('preparing');
+    const pending = await f._readSubmitClaim(TEST_UID, CID, 'req_runfail1');
+    expect(pending?.state).toBe('preparing');
+    expect(pending?.route_decision).toMatchObject({ state: 'decided', recipients: [] });
     const store = await import('../../../../src/main/features/group_chat/run_store');
     expect(await store.listRunIds(TEST_UID, CID)).toEqual([]);
     expect(await persistedUserMessages('req_runfail1')).toEqual([]);
+  });
+
+  it('旧的确定性 claim 缺少选人记录时，重放可以无模型重新核对并完成', async () => {
+    const f = await facade();
+    f._setSubmitPersistenceHooksForTest({
+      beforeRunWrite() { throw new Error('synthetic legacy hold'); },
+    });
+    try {
+      expect((await send('req_legacy_route1')).ok).toBe(false);
+    } finally {
+      f._setSubmitPersistenceHooksForTest(null);
+    }
+    const claim = await f._readSubmitClaim(TEST_UID, CID, 'req_legacy_route1');
+    expect(claim?.route_decision?.state).toBe('decided');
+    await f._writeSubmitClaim(TEST_UID, CID, 'req_legacy_route1', {
+      ...claim!, route_decision: undefined,
+    });
+    const replay = await send('req_legacy_route1');
+    expect(replay.ok, JSON.stringify(replay)).toBe(true);
+    expect(replay.msg?.id).toBe(claim?.message_id);
+    expect(await persistedUserMessages('req_legacy_route1')).toHaveLength(1);
+    expect((await f._readSubmitClaim(TEST_UID, CID, 'req_legacy_route1'))?.state).toBe('accepted');
   });
 
   it('starts title generation after durable acceptance and preserves a rename during the model call', async () => {

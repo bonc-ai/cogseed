@@ -229,7 +229,7 @@ describe('STT service runtime', () => {
     const stream = mocks.recognizer.createStream.mock.results[0]?.value;
     stream.inputFinished.mockImplementationOnce(() => { throw new Error('private native stop detail'); });
 
-    stt.stopSession('user-1', first.sessionId);
+    expect(() => stt.stopSession('user-1', first.sessionId)).toThrow('stt final decode failed');
 
     const second = stt.startSession('user-1');
     stream.inputFinished.mockImplementationOnce(() => { throw new Error('private native cancel detail'); });

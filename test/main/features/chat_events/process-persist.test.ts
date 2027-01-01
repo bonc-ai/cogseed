@@ -43,6 +43,30 @@ describe('process-persist collector', () => {
     expect((turn as { turn: { durationMs?: number } }).turn.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  it('retains tool timing and cancellation after a long stream of live-only text', () => {
+    const c = createProcessCollector({ cid: 'c1', actorId: 'gateway', turnId: 'long' });
+    for (let i = 0; i < 350; i++) c.feed({ type: 'delta', text: 'partial-body' });
+    c.feed(toolEvent('start', 'tool-a'));
+    c.feed(toolEvent('end', 'tool-a'));
+    c.finish('cancelled');
+    expect(JSON.stringify(c.entries)).not.toContain('partial-body');
+    expect(c.entries.at(-2)).toMatchObject({ item: { kind: 'toolExecution', status: 'completed' } });
+    expect(c.entries.at(-1)).toMatchObject({ turn: { status: 'cancelled' } });
+  });
+
+  it('does not publish a staged success if storage fails and recovery closes the turn', () => {
+    const c = createProcessCollector({ cid: 'c1', actorId: 'a1', turnId: 'storage-failure' });
+    c.feed(toolEvent('start', 'read'));
+    const staged = c.stageFinish('completed');
+    expect(staged.entries.at(-1)).toMatchObject({ type: 'turn', turn: { status: 'completed' } });
+    expect(c.entries.some(entry => entry.type === 'turn')).toBe(false);
+    c.finish('failed', 'storage_failure');
+    staged.commit();
+    expect(c.entries.filter(entry => entry.type === 'turn')).toMatchObject([
+      { turn: { status: 'failed', error: 'storage_failure' } },
+    ]);
+  });
+
   it('finish 幂等：重复调用只产出一条 turn 条目；finish 后 feed 忽略', () => {
     const c = createProcessCollector({ cid: 'c1', actorId: 'a1', turnId: 't2' });
     c.feed(toolEvent('start', 'x', {}));

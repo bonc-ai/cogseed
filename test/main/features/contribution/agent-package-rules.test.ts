@@ -225,6 +225,40 @@ describe('本机处理（toDistributableAgent）', () => {
   });
 });
 
+describe('assistant portrait icon → AGENT_ICONS', () => {
+  const real = readFixture('pos-real-merch-researcher.agent.json') as Record<string, unknown>;
+  const avatars = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../../../src/main/data/avatars.json'), 'utf8'),
+  ) as { icons: Array<{ id: string; assistant_portrait?: boolean }>; assistant_defaults?: string[] };
+
+  it('maps the default squirrel graduation-cap portrait to the matching distributable icon', () => {
+    const out = toDistributableAgent({ ...real, icon: 'squirrel-graduation-cap' });
+    expect(out.agent.icon).toBe('graduation-cap');
+    expect(out.handled).toContainEqual({ kind: 'derived', field: 'icon' });
+    expect(validateAgentJson(out.agent).ok).toBe(true);
+  });
+
+  it('gives every assistant portrait in the avatar catalog a distributable AGENT_ICONS token', () => {
+    const portraits = avatars.icons.filter((icon) => icon.assistant_portrait).map((icon) => icon.id);
+    expect(portraits.length).toBeGreaterThan(0);
+    for (const id of portraits) {
+      const out = toDistributableAgent({ ...real, icon: id });
+      expect(AGENT_ICONS, id).toContain(out.agent.icon);
+      expect(validateAgentJson(out.agent).ok, id).toBe(true);
+    }
+  });
+
+  it('leaves valid distributable icons untouched and does not hide unknown icons', () => {
+    const valid = toDistributableAgent({ ...real, icon: 'search' });
+    expect(valid.agent.icon).toBe('search');
+    expect(valid.handled).not.toContainEqual({ kind: 'derived', field: 'icon' });
+
+    const unknown = toDistributableAgent({ ...real, icon: 'not-a-real-icon' });
+    expect(unknown.agent.icon).toBe('not-a-real-icon');
+    expect(validateAgentJson(unknown.agent).ok).toBe(false);
+  });
+});
+
 describe('包上限（四段，走配置）', () => {
   it('默认值取自契约四段', () => {
     expect(DEFAULT_PACKAGE_LIMITS).toEqual({

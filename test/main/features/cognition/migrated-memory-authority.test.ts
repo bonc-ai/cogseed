@@ -42,7 +42,7 @@ async function setup(scope: 'memory' | 'user', texts = ['release every Friday', 
   const original = texts.join('\n§\n');
   fs.writeFileSync(file, original);
   const prompt = async () => memory.formatForSystemPrompt(uid, undefined, undefined, undefined, new Set(),
-    scope === 'user' ? await (await import('../../../../src/main/features/recall/profile-block')).loadAssetProfileEntries(uid) : [], true);
+    scope === 'user' ? await (await import('../../../../src/main/features/cognition/profile-block')).loadAssetProfileEntries(uid) : [], true);
   return { memory, store, authority, migrate, verify, file, marker, original, prompt };
 }
 

@@ -244,6 +244,10 @@ describe('production native forecast and intent wiring', () => {
     const path = await import('node:path');
     const journalDirectory = path.dirname(runtimeIntentJournalFile(UID, 'req-executor'));
     fs.mkdirSync(path.dirname(journalDirectory), { recursive: true });
+    // Earlier tests may have created the intents directory under the shared
+    // temporary user root. Remove that directory before replacing it with a
+    // file so the intended append failure is deterministic on Windows too.
+    fs.rmSync(journalDirectory, { recursive: true, force: true });
     fs.writeFileSync(journalDirectory, 'not a directory');
     const target = path.join(paths.userLocalRoot(UID), 'must-not-exist.txt');
     let round = 0;

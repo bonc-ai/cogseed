@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { useI18n } from '../i18n';
 import { ContactsDialog } from './ContactsDialog';
+import { Button } from './SharedFormControls';
 
 export type SettingsTranslate = ReturnType<typeof useI18n>['t'];
 
@@ -27,22 +28,29 @@ export function useSettingsLoad<T>(load: () => Promise<T>) {
 export function useSettingsAction() {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [error, setError] = useState<string>();
+  const [errorCode, setErrorCode] = useState<string>();
   const pending = useRef(false);
   async function run(action: () => Promise<void>) {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
     setFailed(false);
+    setError(undefined);
+    setErrorCode(undefined);
     try {
       await action();
-    } catch {
+    } catch (cause) {
       setFailed(true);
+      setError(cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : undefined);
+      setErrorCode((cause as { code?: unknown } | null)?.code && typeof (cause as { code?: unknown }).code === 'string'
+        ? String((cause as { code?: unknown }).code) : undefined);
     } finally {
       pending.current = false;
       setBusy(false);
     }
   }
-  return { busy, failed, run };
+  return { busy, failed, error, errorCode, run };
 }
 
 export function SettingsSection({ title, description, children }: {
@@ -81,13 +89,31 @@ export function SettingsLoadState({ t, failed, reload }: {
   if (!failed) return <p className="desktop-settings-status" role="status">{t('common.loading')}</p>;
   return <div className="desktop-settings-status" role="alert">
     <p>{t('rendererNext.settingsLoadFailed', 'Unable to load settings.')}</p>
-    <button type="button" className="text-button" onClick={reload}>{t('common.retry')}</button>
+    <Button role="secondary" size="sm" label={t('common.retry')} onClick={reload} />
   </div>;
 }
 
-export function SettingsActionError({ t, language = false }: { t: SettingsTranslate; language?: boolean }) {
+export function SettingsActionError({ t, language = false, error, errorCode }: {
+  t: SettingsTranslate; language?: boolean; error?: string; errorCode?: string;
+}) {
+  // A bare "保存失败" cannot tell login expiry, network/proxy failure and
+  // server rejection apart. Prefer a specific explanation when the IPC
+  // layer preserved a known cause; fall back to the generic message only
+  // for genuinely unknown failures.
+  const code = String(errorCode || '');
+  const key = code === 'A2A_NOT_SIGNED_IN' || code === 'HUB_NOT_CONFIGURED'
+    || error === 'a2a_login_required'
+    ? 'settings.a2a.error_not_signed_in'
+    : code === 'HUB_UNREACHABLE' || code === 'HUB_TIMEOUT'
+      ? 'settings.a2a.error_unreachable'
+      : code === 'HUB_401' || code === 'HUB_403' || /SESSION|UNAUTHORIZED|EXPIRED/i.test(code)
+        ? 'settings.a2a.error_session'
+        : code === 'CLIENT_UPGRADE_REQUIRED'
+          ? 'settings.a2a.error_upgrade'
+          : '';
+  const text = key ? t(key) : t('settings.save_failed', 'Unable to save settings.');
   return <p className="desktop-settings-status desktop-settings-error" role="alert" data-bot-language-error={language || undefined}>
-    {t('settings.save_failed', 'Unable to save settings.')}
+    {text}
   </p>;
 }
 
@@ -102,8 +128,8 @@ export function SettingsConfirm({ t, title, description, action, onConfirm, onCl
 }) {
   return <ContactsDialog title={title} description={description} onClose={onClose}
     initialFocus="[data-settings-confirm-cancel]" alert={danger} footer={<>
-      <button type="button" className="text-button" data-settings-confirm-cancel onClick={onClose}>{t('common.cancel')}</button>
-      <button type="button" className="primary-button" onClick={onConfirm}>{action}</button>
+      <Button role="secondary" label={t('common.cancel')} attrs={{ 'data-settings-confirm-cancel': '' }} onClick={onClose} />
+      <Button role={danger ? 'danger' : 'primary'} label={action} attrs={{ 'data-settings-confirm-submit': '' }} onClick={onConfirm} />
     </>}>
     {null}
   </ContactsDialog>;

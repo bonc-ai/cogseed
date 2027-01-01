@@ -513,3 +513,16 @@ describe("P3394 wake service › workflow cleanup failures", () => {
     });
   });
 });
+
+it("does not merge identical handoffs across distinct user takeover messages", async () => {
+  const wake = await import("../../../../src/main/features/p3394/wake-service");
+  const request = (sourceMessageId?: string) => wake.evaluateWake(uid, {
+    conversationId: cid, agentId, source: "hand_off_to", sourceActorId: "commander", sourceMessageId,
+    objective: "Review the draft", dispatchPayload: { text: "Review the draft" },
+  });
+  const first = await request("first");
+  expect((await request("first")).request.id).toBe(first.request.id);
+  expect((await request("next")).request.id).not.toBe(first.request.id);
+  expect((await request()).request.id).not.toBe(first.request.id);
+  expect(await wake.listWakeRequests(uid, cid)).toHaveLength(3);
+});

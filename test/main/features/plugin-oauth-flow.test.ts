@@ -987,6 +987,66 @@ describe('disconnectPluginAuthorization', () => {
   });
 });
 
+describe('EduSeed legacy key retirement', () => {
+  it('never resolves a legacy manual key for EduSeed', async () => {
+    const result = await resolvePluginCredential(UID, EDU, { apiKey: 'legacy-key', serverUrl: BASE }, { now });
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toBe('NOT_AUTHORIZED');
+    expect(result.ok === false && result.needsReauth).toBe(true);
+  });
+
+  it('does not report a legacy manual key as a connected EduSeed grant', () => {
+    const status = getPluginAuthStatus(UID, EDU, { apiKey: 'legacy-key', serverUrl: BASE }, NOW);
+    expect(status.state).toBe('A');
+    expect(status.method).toBe('none');
+    expect(status.authorized).toBe(false);
+  });
+
+  it('still resolves a valid OAuth grant for EduSeed', async () => {
+    writePluginOAuth(UID, EDU, {
+      server_url: BASE,
+      hub_account_id: 'hub-account-1',
+      tokens: {
+        access_token: 'pat_edu', refresh_token: 'prt_edu',
+        access_expires_at: new Date(NOW + 3600_000).toISOString(),
+        refresh_expires_at: new Date(NOW + 86400_000).toISOString(),
+      },
+    });
+    const status = getPluginAuthStatus(UID, EDU, { apiKey: 'legacy-key', serverUrl: BASE }, NOW);
+    expect(status).toMatchObject({ state: 'C', method: 'oauth', authorized: true });
+    const result = await resolvePluginCredential(UID, EDU, { apiKey: 'legacy-key', serverUrl: BASE }, { now });
+    expect(result.ok).toBe(true);
+    expect(result.ok === true && result.apiKey).toBe('pat_edu');
+    expect(result.ok === true && result.method).toBe('oauth');
+  });
+
+  it('ignores a user-supplied server URL when starting EduSeed authorization', async () => {
+    const result = await startPluginAuthorization(UID, EDU, {
+      serverUrl: 'https://unconfigured.example.test/edu',
+      now,
+    });
+    expect(result.ok).toBe(true);
+    const url = new URL(result.authorizeUrl!);
+    expect(url.origin + url.pathname).toBe(BASE + '/api/edu/connect');
+  });
+
+  it('requires reauthorization when an old OAuth grant points at a different platform', () => {
+    writePluginOAuth(UID, EDU, {
+      server_url: 'https://old-platform.example.test/edu',
+      hub_account_id: 'hub-account-1',
+      tokens: {
+        access_token: 'pat_old_platform', refresh_token: 'prt_old_platform',
+        access_expires_at: new Date(NOW + 3600_000).toISOString(),
+        refresh_expires_at: new Date(NOW + 86400_000).toISOString(),
+      },
+    });
+    const status = getPluginAuthStatus(UID, EDU, {}, NOW);
+    expect(status.method).not.toBe('oauth');
+    expect(status.needsReauth).toBe(true);
+    expect(status.authorized).toBe(false);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 刷新失败分类
 // ---------------------------------------------------------------------------

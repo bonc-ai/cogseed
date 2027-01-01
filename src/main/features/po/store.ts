@@ -24,7 +24,7 @@ import { corruptRecordFor, readTextGuarded, reportCorruptFile } from '../../util
 import { userCognitionDir, userContextsDir, userOntologyGroupsDir } from '../../paths';
 import { genId12, nowIso, safeId, writeJson, writeJsonSync } from '../../storage';
 import { writeTextAtomicSync } from '../../storage';
-import { notifyCognitionWrite } from '../recall/store-events';
+import { notifyCognitionWrite } from '../cognition/store-events';
 import * as search from '../search';
 import * as kbIndexer from '../kb_indexer';
 import { createLogger } from '../../logger';

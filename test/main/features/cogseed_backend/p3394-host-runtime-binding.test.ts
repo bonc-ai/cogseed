@@ -168,6 +168,18 @@ describe('Runtime host p3394_send trusted local binding', () => {
     expect(await state.hub.replayOutbox()).toMatchObject({ replayed: 0 });
   });
 
+  it('does not restore a retained reply or resend when the session mapping has disappeared', async () => {
+    const f = fixture();
+    expect(result(await run(f))).toMatchObject({ status: 'ok', reply: 'verified reply' });
+    const { clearSessionForTest, listSessions } = await import('../../../../src/main/features/p3394_bridge/session-store');
+    const key = JSON.stringify(['runtime', uid, f.cid]);
+    expect(listSessions(key)).toHaveLength(1);
+    clearSessionForTest(key, 'peer');
+    expect(await run(f)).toMatchObject({ isError: true });
+    expect(state.frames).toHaveLength(1);
+    expect(listSessions(key)).toEqual([]);
+  });
+
   it('rejects the same call rebound to different content', async () => {
     const f = fixture(); await run(f); f.call.input.message = 'different action';
     expect(await run(f)).toMatchObject({ isError: true }); expect(state.frames).toHaveLength(1);

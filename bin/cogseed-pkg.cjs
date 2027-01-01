@@ -867,9 +867,27 @@ function githubTarballUrl(cls) {
 }
 
 // Cap the tarball size: a model-controlled URL must not be able to stream an
-// arbitrarily large body (or gzip-bomb on extract) and fill the disk under the
+// arbitrarily large compressed body and fill the disk under the
 // registry lock. 500MB is generous for any real source repo tarball.
 const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
+// GitHub source archives normally contain no blobs above 100 MiB. Leave
+// some headroom, but bound both individual files and the expanded tree.
+const MAX_GITHUB_FILE_BYTES = 128 * 1024 * 1024;
+const MAX_GITHUB_TREE_BYTES = 1024 * 1024 * 1024;
+
+function githubSizeBudget({ fileBytes = MAX_GITHUB_FILE_BYTES, totalBytes = MAX_GITHUB_TREE_BYTES } = {}) {
+  if (!Number.isSafeInteger(fileBytes) || !Number.isSafeInteger(totalBytes) || fileBytes < 0 || totalBytes < 0) {
+    throw new Error('Invalid GitHub tarball size limits');
+  }
+  let remaining = Math.min(totalBytes, MAX_GITHUB_TREE_BYTES);
+  return size => {
+    if (!Number.isSafeInteger(size) || size < 0 || size > Math.min(fileBytes, MAX_GITHUB_FILE_BYTES)) {
+      throw new Error('GitHub tarball exceeds single-file size limit');
+    }
+    if (size > remaining) throw new Error('GitHub tarball exceeds expanded size limit');
+    remaining -= size;
+  };
+}
 // Defense-in-depth: only follow redirects to GitHub-owned hosts. The initial
 // request is pinned to api.github.com, which only redirects to codeload; this
 // stops an open-redirect from steering the fetch elsewhere if that ever changes.
@@ -929,30 +947,87 @@ function httpsDownload(url, dest) {
   });
 }
 
-/**
- * Extract a GitHub source tarball into `destDir`. GitHub tarballs wrap
- * everything in a single `<repo>-<sha>/` directory; we flatten that away and
- * recover the commit sha from its name (a tarball has no `.git` to query).
- * Relies on `tar` (bundled on macOS/Linux and Windows 10 1803+).
- */
-function extractGithubTarball(archivePath, destDir) {
-  const extractDir = `${destDir}.x-${process.pid}`;
-  fs.rmSync(extractDir, { recursive: true, force: true });
-  fs.mkdirSync(extractDir, { recursive: true });
+// The standalone CLI must work before npm install. Use the same system tar for
+// preflight and extraction. Keep the default traversal protections enabled.
+function githubTar(args) {
+  const tarCommand = process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'tar.exe')
+    : 'tar';
+  const result = spawnSync(tarCommand, args, {
+    env: { ...process.env, TAR_OPTIONS: '', COPYFILE_DISABLE: '1' },
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024, timeout: 5 * 60 * 1000,
+  });
+  if (result.error || result.status !== 0) throw new Error('GitHub tarball inspection or extraction failed');
+  return result.stdout;
+}
+
+function checkGithubMembers(archivePath, limits) {
+  // GNU tar and bsdtar both prefix long listings with the member type.
+  // Reject links, special files and unknown formats before writing any entry.
+  const types = githubTar(['--numeric-owner', '-tvzf', archivePath]).split(/\r?\n/).filter(Boolean);
+  if (!types.length || types.some(line => !/^[-d]/.test(line))) {
+    throw new Error('GitHub tarball contains a link or unsupported member');
+  }
+  const countBytes = githubSizeBudget(limits);
+  for (const line of types) {
+    // GNU prints uid/gid, bsdtar prints links uid gid. Never consume any
+    // part of the date or filename as a size. Fail closed on unknown output.
+    const match = /^[-d]\S*\s+(?:\d+\/\d+|\d+\s+\d+\s+\d+)\s+(\d+)\s/.exec(line);
+    if (!match) throw new Error('Cannot determine GitHub tarball member size');
+    countBytes(Number(match[1]));
+  }
+  const names = githubTar(['-tzf', archivePath]).split(/\r?\n/).filter(Boolean);
+  if (names.length !== types.length) throw new Error('Ambiguous GitHub tarball listing');
+  const root = names[0].split('/')[0];
+  for (const name of names) {
+    const parts = name.replace(/\/$/, '').split('/');
+    if (parts[0] !== root || /[\\:\x00-\x1f]/.test(name)
+      || parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+      throw new Error('Unsafe GitHub tarball path or layout');
+    }
+  }
+}
+
+// Validate the actual isolated tree before promotion too. Do not skip .git,
+// follow links, or ignore unreadable directories in a downloaded archive.
+function checkGithubTree(root, limits) {
+  const countBytes = githubSizeBudget(limits);
+  const pending = [root];
+  while (pending.length) {
+    const dir = pending.pop();
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      const stat = fs.lstatSync(file);
+      if (name.toLowerCase() === '.git') throw new Error('Unexpected Git metadata in GitHub tarball');
+      if (stat.isDirectory()) {
+        // GitHub source archives contain tracked files only. An empty
+        // directory here is a common Windows tar representation of a
+        // junction or symlink, so reject it before promotion instead of
+        // allowing a link fixture to become a silently accepted directory.
+        if (fs.readdirSync(file).length === 0) {
+          throw new Error('GitHub tarball contains an empty directory');
+        }
+        pending.push(file);
+      }
+      else if (!stat.isFile() || stat.nlink !== 1) throw new Error('Unsafe GitHub tarball member');
+      else countBytes(stat.size);
+    }
+  }
+}
+
+function extractGithubTarball(archivePath, destDir, limits) {
+  checkGithubMembers(archivePath, limits);
+  const extractDir = fs.mkdtempSync(`${destDir}.x-`);
   try {
-    const res = run('tar', ['-xzf', archivePath, '-C', extractDir], { timeoutMs: 5 * 60 * 1000 });
-    if (res.status !== 0) {
-      die(1, 'failed to extract GitHub tarball', { stdout: (res.stdout || '').slice(-2000) });
-    }
-    const dirs = fs.readdirSync(extractDir, { withFileTypes: true }).filter((e) => e.isDirectory());
-    if (dirs.length !== 1) {
-      die(1, `unexpected GitHub tarball layout (${dirs.length} top-level entries)`, { archive: archivePath });
-    }
-    const top = dirs[0].name;
-    const m = /-([0-9a-f]{7,40})$/.exec(top);
-    const commit = m ? m[1] : '';
-    fs.rmSync(destDir, { recursive: true, force: true });
-    fs.renameSync(path.join(extractDir, top), destDir);
+    githubTar(['-xzf', archivePath, '-C', extractDir, '--no-same-owner', '--no-same-permissions']);
+    const entries = fs.readdirSync(extractDir, { withFileTypes: true });
+    if (entries.length !== 1 || !entries[0].isDirectory()) throw new Error('Unexpected GitHub tarball layout');
+    const top = entries[0].name;
+    const source = path.join(extractDir, top);
+    checkGithubTree(source, limits);
+    const commit = /-([0-9a-f]{7,40})$/.exec(top)?.[1] || '';
+    replaceDirAtomic(destDir, source);
     return { commit };
   } finally {
     fs.rmSync(extractDir, { recursive: true, force: true });

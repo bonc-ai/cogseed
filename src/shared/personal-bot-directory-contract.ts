@@ -8,6 +8,7 @@ const personalBotSummary = z.object({
   color: z.string().optional(),
   enabled: z.boolean(),
   source: z.enum(['custom', 'marketplace']).optional(),
+  model_policy: z.enum(['locked', 'agent_default']).optional(),
 }).passthrough();
 
 const availabilityCapability = z.object({

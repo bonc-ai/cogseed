@@ -94,5 +94,7 @@ export interface RuleDef {
  *  0.6.2 — new rule `no_socket_shell_attach` (socket + dup2/pty + shell). Also
  *  invalidates receipts produced before the 2.4.0 engine, which is what makes the
  *  carrier fixes apply to content that is already installed: `ruleProfile` is
- *  `builtin@<this version>`, and `isReceiptStale` compares it. */
-export const VALIDATOR_VERSION = '0.6.2';
+ *  `builtin@<this version>`, and `isReceiptStale` compares it.
+ *
+ *  0.6.3 — report unreadable or malformed skill runtime declarations. */
+export const VALIDATOR_VERSION = '0.6.3';

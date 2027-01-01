@@ -23,9 +23,6 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
   try {
     const existing = await getWakeRequest(userId, input.requestId); if (!existing) return { ok: false, error: 'wake request not found' };
     if (input.decision === 'reject') return { ok: true, request: await rejectWakeRequest(userId, input.requestId, input.reason), dispatched: false };
-    // Product agents are interactive: preserve the original handoff semantics
-    // even though execution now runs in CogSeed Backend.
-    let targetInteractive = true;
     if (deps.validateTarget) {
       if (!(await deps.validateTarget(userId, existing.agent_id))) return { ok: false, error: 'wake target agent is unavailable' };
     } else {
@@ -33,9 +30,6 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
       if (!isAgentChatDispatchable(policy) || !isAgentEnabled(userId, existing.agent_id)) return { ok: false, error: 'wake target agent is unavailable' };
       const target = await getAgentForChatDispatch(userId, existing.agent_id);
       if (!isAgentChatDispatchable(target) || !isAgentEnabled(userId, existing.agent_id)) return { ok: false, error: 'wake target agent is unavailable' };
-      // Agent execution is backend-owned; interactive is a conversation
-      // routing semantic and defaults to true for product agents.
-      void target;
     }
     const routing = await import('../group_chat/recipient-intent');
     const alreadyAdmitted = routing.isSourceBoundUserWake(existing)
@@ -43,11 +37,16 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
     const { request } = alreadyAdmitted ? { request: existing }
       : await approveWakeRequest(userId, input.requestId, input.assetConfirmationSnapshot ? { assetConfirmationSnapshot: input.assetConfirmationSnapshot } : {});
     try {
+      // Approval grants execution only. Only the bus can bind a handoff
+      // to an explicit user takeover message, never the delegated objective.
+      const targetInteractive = request.source === 'hand_off_to' && request.source_actor_id === 'commander' && !!request.source_message_id;
       await (deps.dispatcher ?? await defaultDispatcher(request)).dispatch(userId, request, { targetInteractive });
-      if (targetInteractive && request.source === 'hand_off_to') {
+      if (targetInteractive) {
         await commitHandoffState(userId, request.conversation_id, {
+          expectedUserMessageId: request.source_message_id,
+          requireSelectedRecipient: true,
           recipient_id: request.agent_id,
-          ledger: {
+          ...(request.resume_instruction?.trim() ? { ledger: {
             status: 'waiting_for_agent',
             blocked_on: 'agent_handoff',
             source_tool: 'hand_off_to',
@@ -55,8 +54,8 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
             ...(request.agent_name ? { owner_agent_name: request.agent_name } : {}),
             user_goal: request.objective,
             handoff_message: request.dispatch_payload.text,
-            resume_instruction: request.resume_instruction?.trim() || `After ${request.agent_name || request.agent_id} completes, continue the original Commander task.`,
-          },
+            resume_instruction: request.resume_instruction.trim(),
+          } } : {}),
         });
       }
     } catch (error) {

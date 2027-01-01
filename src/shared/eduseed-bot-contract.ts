@@ -82,20 +82,8 @@ export const eduSeedReadResult = z.discriminatedUnion('action', [
   z.object({ action: z.literal('get-dashboard'), stats }),
   z.object({ action: z.literal('get-task'), status: z.string().max(160) }),
 ]);
-export const eduSeedWriteResult = z.object({
-  action: z.enum(['submit-project', 'publish-challenge', 'submit-review']),
-  submissionId: z.string().max(160).optional(), challengeId: z.string().max(160).optional(),
-  taskId: z.string().max(160).optional(), message: z.string().max(500).optional(),
-});
-export const eduSeedPreparedWrite = z.object({
-  token: z.string().uuid(), action: eduSeedWriteResult.shape.action, input: z.record(z.string(), z.union([
-    z.string(), z.boolean(), z.number(),
-  ])),
-});
 
 export type EduSeedRead = z.infer<typeof eduSeedRead>;
 export type EduSeedWrite = z.infer<typeof eduSeedWrite>;
 export type EduSeedStatus = z.infer<typeof eduSeedStatus>;
 export type EduSeedReadResult = z.infer<typeof eduSeedReadResult>;
-export type EduSeedWriteResult = z.infer<typeof eduSeedWriteResult>;
-export type EduSeedPreview = z.infer<typeof eduSeedPreparedWrite>;

@@ -58,6 +58,24 @@ describe('p3394 session store', () => {
     ]));
   });
 
+  it('does not overwrite an unreadable index or replace an invalid native association', () => {
+    const before = sessionFor('workspace', 'codex');
+    const stateFile = path.join(SCRATCH_BASE, 'runtime-variants', 'cogseed', 'p3394-sessions.json');
+    const original = fs.readFileSync(stateFile, 'utf8');
+    const malformed = JSON.parse(original);
+    malformed.sessions['workspace\u0000codex'] = '';
+    try {
+      for (const body of ['{', '{}', '{"schema_version":1,"sessions":[]}', JSON.stringify(malformed)]) {
+        fs.writeFileSync(stateFile, body);
+        expect(() => sessionFor('workspace', 'codex')).toThrow(/p3394_session_(index_unavailable|binding_invalid)/);
+        expect(fs.readFileSync(stateFile, 'utf8')).toBe(body);
+      }
+    } finally {
+      fs.writeFileSync(stateFile, original);
+    }
+    expect(sessionFor('workspace', 'codex')).toBe(before);
+  });
+
   it('persists the binding to disk (restart stability)', () => {
     const before = sessionFor('conv-a', 'hermes');
     const stateFile = path.join(SCRATCH_BASE, 'runtime-variants', 'cogseed', 'p3394-sessions.json');

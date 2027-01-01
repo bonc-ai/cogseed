@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { nowIso, safeId } from '../../../storage';
 import { fileEditLock } from '../../../util/locks';
 import { listOntologyQueryReadReceipts, type OntologyQueryReadRef } from './query-receipt';
-import { recallJsonlPath } from '../../recall/paths';
-import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../../recall/store';
-import type { RecallJsonRecord } from '../../recall/types';
+import { recallJsonlPath } from '../paths';
+import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../store';
+import type { RecallJsonRecord } from '../recall-types';
 
 export interface OntologyUsageReceipt extends RecallJsonRecord {
   schemaVersion: 1;

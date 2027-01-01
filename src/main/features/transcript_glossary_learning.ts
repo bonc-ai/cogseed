@@ -16,7 +16,14 @@ import * as path from 'node:path';
 import { readJsonSync, writeJsonSync } from '../storage';
 import { userTranscriptGlossaryDir } from '../paths';
 import { fileEditLock } from '../util/locks';
-import { deleteEntry, foldText, listEntries, upsertEntry, type GlossaryKind } from './transcript_glossary';
+import {
+  deleteEntry,
+  foldText,
+  listEntries,
+  upsertEntry,
+  type GlossaryKind,
+  type GlossaryStorageScope,
+} from './transcript_glossary';
 
 export interface LearningSettings {
   enabled: boolean;
@@ -55,7 +62,20 @@ const VERSION = 1 as const;
 const MAX_RECORDS = 2000;
 const DEFAULT_SETTINGS: LearningSettings = { enabled: true, threshold: 3, notify: true };
 
-const learningFile = (uid: string) => path.join(userTranscriptGlossaryDir(uid), 'transcript-glossary-learning.json');
+const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+function learningFile(uid: string, storageScope?: GlossaryStorageScope): string {
+  if (!storageScope || storageScope.kind === 'personal') {
+    return path.join(userTranscriptGlossaryDir(uid), 'transcript-glossary-learning.json');
+  }
+  if (!SAFE_WORKSPACE_ID.test(storageScope.workspaceId) || storageScope.workspaceId.includes('..')) {
+    throw new Error('transcript glossary learning: invalid workspace scope');
+  }
+  return path.join(
+    userTranscriptGlossaryDir(uid), 'workspaces', storageScope.workspaceId,
+    'transcript-glossary-learning.json',
+  );
+}
 const keyOf = (wrong: string, correct: string) => `${foldText(wrong).trim()}\u0000${foldText(correct).trim()}`;
 
 function normalizeSettings(raw: unknown): LearningSettings {
@@ -72,8 +92,8 @@ function emptyFile(uid: string): LearningFile {
   return { version: VERSION, uid, settings: { ...DEFAULT_SETTINGS }, records: [] };
 }
 
-function load(userId: string): LearningFile {
-  const file = learningFile(userId);
+function load(userId: string, storageScope?: GlossaryStorageScope): LearningFile {
+  const file = learningFile(userId, storageScope);
   const raw = readJsonSync<Partial<LearningFile>>(file);
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.records)) return emptyFile(userId);
   return {
@@ -86,19 +106,19 @@ function load(userId: string): LearningFile {
   };
 }
 
-function save(userId: string, file: LearningFile): void {
+function save(userId: string, file: LearningFile, storageScope?: GlossaryStorageScope): void {
   try {
-    writeJsonSync(learningFile(userId), file);
+    writeJsonSync(learningFile(userId, storageScope), file);
   } catch {
     // 学习是附加能力，写失败不能影响纠错主流程；下次确认会重新累计。
   }
 }
 
-export function getLearningState(userId: string): {
+export function getLearningState(userId: string, storageScope?: GlossaryStorageScope): {
   settings: LearningSettings;
   recent: Array<LearnedPair & { at: number }>;
 } {
-  const file = load(userId);
+  const file = load(userId, storageScope);
   const recent = file.records
     .filter((r) => r.learnedEntryId && r.learnedAt)
     .sort((a, b) => (b.learnedAt || 0) - (a.learnedAt || 0))
@@ -110,11 +130,15 @@ export function getLearningState(userId: string): {
   return { settings: file.settings, recent };
 }
 
-export async function setLearningSettings(userId: string, patch: Partial<LearningSettings>): Promise<LearningSettings> {
-  return fileEditLock(`${learningFile(userId)}.lock`).runExclusive(() => {
-    const file = load(userId);
+export async function setLearningSettings(
+  userId: string,
+  patch: Partial<LearningSettings>,
+  storageScope?: GlossaryStorageScope,
+): Promise<LearningSettings> {
+  return fileEditLock(`${learningFile(userId, storageScope)}.lock`).runExclusive(() => {
+    const file = load(userId, storageScope);
     file.settings = normalizeSettings({ ...file.settings, ...patch });
-    save(userId, file);
+    save(userId, file, storageScope);
     return file.settings;
   });
 }
@@ -128,14 +152,15 @@ export async function setLearningSettings(userId: string, patch: Partial<Learnin
 export async function recordConfirmedCorrections(
   userId: string,
   pairs: ReadonlyArray<{ wrong: string; correct: string; kind?: GlossaryKind }>,
+  storageScope?: GlossaryStorageScope,
 ): Promise<{ settings: LearningSettings; learned: LearnedPair[] }> {
   try {
-    return await fileEditLock(`${learningFile(userId)}.lock`).runExclusive(async () => {
-    const file = load(userId);
+    return await fileEditLock(`${learningFile(userId, storageScope)}.lock`).runExclusive(async () => {
+    const file = load(userId, storageScope);
     const settings = file.settings;
     if (!settings.enabled || !pairs.length) return { settings, learned: [] };
 
-    const existing = new Set(listEntries(userId, { status: 'active' })
+    const existing = new Set(listEntries(userId, { status: 'active' }, storageScope)
       .map((e) => keyOf(e.wrong, e.correct)));
     const now = Date.now();
     const learned: LearnedPair[] = [];
@@ -162,7 +187,7 @@ export async function recordConfirmedCorrections(
       try {
         result = upsertEntry(userId, {
           wrong, correct, kind, source: 'meeting_accept',
-        });
+        }, storageScope);
       } catch {
         // 学习是附加能力：单词写入失败不能拖垮本次正文应用。
         continue;
@@ -177,34 +202,38 @@ export async function recordConfirmedCorrections(
       });
     }
 
-    if (changed) save(userId, file);
+    if (changed) save(userId, file, storageScope);
     return { settings, learned };
   });
   } catch {
-    return { settings: load(userId).settings, learned: [] };
+    return { settings: load(userId, storageScope).settings, learned: [] };
   }
 }
 
 /** 撤销一次自动学习：删除刚升级的词条，并把计数回退到阈值以下。 */
-export async function undoLearnedEntry(userId: string, entryId: string): Promise<boolean> {
-  return fileEditLock(`${learningFile(userId)}.lock`).runExclusive(() => {
-    const file = load(userId);
+export async function undoLearnedEntry(
+  userId: string,
+  entryId: string,
+  storageScope?: GlossaryStorageScope,
+): Promise<boolean> {
+  return fileEditLock(`${learningFile(userId, storageScope)}.lock`).runExclusive(() => {
+    const file = load(userId, storageScope);
     const record = file.records.find((r) => r.learnedEntryId === entryId);
-    const removed = deleteEntry(userId, entryId);
+    const removed = deleteEntry(userId, entryId, storageScope);
     if (record) {
       record.learnedEntryId = undefined;
       record.learnedAt = undefined;
       record.count = 0;
-      save(userId, file);
+      save(userId, file, storageScope);
     }
     return removed;
   });
 }
 
-export function learningFilePath(userId: string): string {
-  return learningFile(userId);
+export function learningFilePath(userId: string, storageScope?: GlossaryStorageScope): string {
+  return learningFile(userId, storageScope);
 }
 
-export function _resetLearningFileForTest(userId: string): void {
-  fs.rmSync(learningFile(userId), { force: true });
+export function _resetLearningFileForTest(userId: string, storageScope?: GlossaryStorageScope): void {
+  fs.rmSync(learningFile(userId, storageScope), { force: true });
 }

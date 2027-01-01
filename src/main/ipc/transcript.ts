@@ -44,6 +44,8 @@ import {
   writeReviewDecision,
 } from '../features/cognition/review-decision';
 import { cogseedKbManager } from '../features/cogseed_backend/cogseed-kb-store';
+import { spaceExists } from '../features/spaces';
+import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 
 interface IpcContext {
   userId: string;
@@ -52,6 +54,47 @@ interface IpcContext {
 type Payload = Record<string, unknown>;
 
 const MAX_TRANSCRIPT_CHARS = 400_000;
+
+/**
+ * 请求必须显式声明库级存储作用域。workspace 侧还必须确认 spaceId 属于当前用户；
+ * 命中不存在的空间时按未授权处理，避免不同空间同名文档共享词表。
+ */
+type GlossaryStorageScope =
+  | { kind: 'personal' }
+  | { kind: 'workspace'; workspaceId: string };
+
+const SAFE_SCOPE_SPACE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+async function withAccountGuard<T>(userId: string, action: () => Promise<T> | T): Promise<T> {
+  const assertCurrent = captureSessionAccountGuard(userId);
+  const result = await action();
+  assertCurrent();
+  return result;
+}
+
+async function glossaryStorageScope(payload: Payload, ctx: IpcContext): Promise<GlossaryStorageScope> {
+  const raw = payload?.scope;
+  const legacySpaceId = typeof payload?.spaceId === 'string' && payload.spaceId ? payload.spaceId : null;
+  if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
+    throw new Error('invalid glossary scope');
+  }
+  const scope = (raw || {}) as { kind?: unknown; spaceId?: unknown };
+  const requestedSpaceId = typeof scope.spaceId === 'string' && scope.spaceId ? scope.spaceId : legacySpaceId;
+  const kind = scope.kind === 'personal' || scope.kind === 'workspace'
+    ? scope.kind
+    : requestedSpaceId ? 'workspace' : 'personal';
+  if (scope.kind === 'personal' && requestedSpaceId) throw new Error('personal glossary scope cannot own a space');
+  if (kind === 'personal') {
+    if (requestedSpaceId) throw new Error('personal glossary scope cannot own a space');
+    return { kind: 'personal' };
+  }
+  if (typeof requestedSpaceId !== 'string' || !SAFE_SCOPE_SPACE_ID.test(requestedSpaceId)) {
+    throw new Error('workspace glossary scope requires a valid space id');
+  }
+  if (!(await spaceExists(ctx.userId, requestedSpaceId))) throw new Error('workspace glossary scope is not owned by this user');
+  return { kind: 'workspace', workspaceId: requestedSpaceId };
+}
+
 
 function requireText(value: unknown, field: string, max = 200_000): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`missing transcript ${field}`);
@@ -119,16 +162,19 @@ function scanDegraded(
 
 export const invokeHandlers = {
   // ── 词表 ──────────────────────────────────────────────────────────────
-  'transcript.glossary.list': async (payload: Payload, ctx: IpcContext) => ({
+  'transcript.glossary.list': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
     entries: transcriptGlossary.listEntries(ctx.userId, {
       ...(payload?.kind ? { kind: payload.kind as transcriptGlossary.GlossaryKind } : {}),
       ...(payload?.riskLevel ? { riskLevel: payload.riskLevel as transcriptGlossary.RiskLevel } : {}),
       ...(payload?.status ? { status: payload.status as transcriptGlossary.EntryStatus } : {}),
       ...(typeof payload?.search === 'string' && payload.search ? { search: payload.search } : {}),
-    }),
+    }, storageScope),
     // 词表 owner 与最后维护时间；管理页据此显示表级归属。
-    meta: transcriptGlossary.readMeta(ctx.userId),
-    file: 'transcript-glossary.json',
+    meta: transcriptGlossary.readMeta(ctx.userId, storageScope),
+    file: storageScope.kind === 'workspace' ? `workspaces/${storageScope.workspaceId}/transcript-glossary.json` : 'transcript-glossary.json',
+    };
   }),
 
   /**
@@ -193,12 +239,14 @@ export const invokeHandlers = {
   },
 
   /** 检索前 query 同义改写开关（默认关闭）。 */
-  'transcript.queryRewrite.set': async (payload: Payload, ctx: IpcContext) => ({
-    enabled: transcriptGlossary.setQueryRewrite(ctx.userId, payload?.enabled === true),
+  'transcript.queryRewrite.set': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return { enabled: transcriptGlossary.setQueryRewrite(ctx.userId, payload?.enabled === true, storageScope) };
   }),
 
-  'transcript.queryRewrite.status': async (_payload: Payload, ctx: IpcContext) => ({
-    enabled: transcriptGlossary.isQueryRewriteEnabled(ctx.userId),
+  'transcript.queryRewrite.status': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return { enabled: transcriptGlossary.isQueryRewriteEnabled(ctx.userId, storageScope) };
   }),
 
   /**
@@ -319,21 +367,26 @@ export const invokeHandlers = {
   // 已随「模型建议并入扫描」整体移除：模型候选现在是扫描结果里的一行，勾选即确认。
   // 应用当前材料不会自动新增长期词表规则。
 
-  'transcript.glossary.upsert': async (payload: Payload, ctx: IpcContext) => {
-    const result = transcriptGlossary.upsertEntry(ctx.userId, payload ?? {});
-    return result;
-  },
-
-  'transcript.glossary.setStatus': async (payload: Payload, ctx: IpcContext) => ({
-    entry: transcriptGlossary.setEntryStatus(
-      ctx.userId,
-      requireText(payload?.id, 'id', 128),
-      payload?.status === 'paused' ? 'paused' : 'active',
-    ),
+  'transcript.glossary.upsert': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return transcriptGlossary.upsertEntry(ctx.userId, payload ?? {}, storageScope);
   }),
 
-  'transcript.glossary.delete': async (payload: Payload, ctx: IpcContext) => ({
-    deleted: transcriptGlossary.deleteEntry(ctx.userId, requireText(payload?.id, 'id', 128)),
+  'transcript.glossary.setStatus': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
+      entry: transcriptGlossary.setEntryStatus(
+        ctx.userId,
+        requireText(payload?.id, 'id', 128),
+        payload?.status === 'paused' ? 'paused' : 'active',
+        storageScope,
+      ),
+    };
+  }),
+
+  'transcript.glossary.delete': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return { deleted: transcriptGlossary.deleteEntry(ctx.userId, requireText(payload?.id, 'id', 128), storageScope) };
   }),
 
   /**
@@ -346,15 +399,18 @@ export const invokeHandlers = {
    * 失败原因（`not_found` / `pure_digit_variant` / `duplicate` / `empty`）原样返回，
    * 由界面翻成人话，主进程不拼用户文案。
    */
-  'transcript.glossary.update': async (payload: Payload, ctx: IpcContext) => (
-    transcriptGlossary.updateEntry(
+  'transcript.glossary.update': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return transcriptGlossary.updateEntry(
       ctx.userId,
       requireText(payload?.id, 'id', 128),
       { wrong: payload?.wrong, correct: payload?.correct, kind: payload?.kind, riskLevel: payload?.riskLevel },
-    )
-  ),
+      storageScope,
+    );
+  }),
 
-  'transcript.glossary.import': async (payload: Payload, ctx: IpcContext) => {
+  'transcript.glossary.import': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
     // 面板可以传已解析的 entries（预览后），也可以直接传 CSV/JSON 文本。
     const text = typeof payload?.text === 'string' ? payload.text : '';
     let body: unknown = payload?.payload ?? payload;
@@ -366,9 +422,10 @@ export const invokeHandlers = {
     }
     const result = transcriptGlossary.importGlossary(ctx.userId, body, {
       mode: payload?.mode === 'replace' ? 'replace' : 'merge',
+      storageScope,
     });
     return { ...result, skipped: result.skipped + skippedByParser };
-  },
+  }),
 
   /** 导入预览：只解析，不落盘。面板用它算“会新增/更新多少”。 */
   'transcript.glossary.parseImport': async (payload: Payload) => {
@@ -398,8 +455,13 @@ export const invokeHandlers = {
     transcriptGlossary.clearGlossary(ctx.userId)
   ),
 
-  'transcript.glossary.export': async (payload: Payload, ctx: IpcContext) => ({
-    bundle: transcriptGlossary.exportGlossary(ctx.userId, { includePeople: payload?.includePeople === true }),
+  'transcript.glossary.export': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
+      json: transcriptGlossary.exportGlossary(ctx.userId, {
+        includePeople: payload?.includePeople === true, storageScope,
+      }),
+    };
   }),
 
   /**
@@ -462,30 +524,42 @@ export const invokeHandlers = {
   }),
 
   /** 忽略（可逆、降权）与恢复：只留痕，不删词条、不动台账。 */
-  'transcript.glossary.setIgnored': async (payload: Payload, ctx: IpcContext) => ({
-    updated: transcriptGlossary.setIgnored(
-      ctx.userId,
-      stringList(payload?.ids, 500) ?? [],
-      payload?.ignored === true,
-    ),
+  'transcript.glossary.setIgnored': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
+      updated: transcriptGlossary.setIgnored(
+        ctx.userId,
+        stringList(payload?.ids, 500) ?? [],
+        payload?.ignored === true,
+        storageScope,
+      ),
+    };
   }),
 
   /** 加白（误杀加白）：窗口内出现该词则整条候选静默。 */
-  'transcript.glossary.addAllow': async (payload: Payload, ctx: IpcContext) => ({
-    updated: transcriptGlossary.addContextAllow(
-      ctx.userId,
-      stringList(payload?.ids, 500) ?? [],
-      requireText(payload?.term, 'term', 40),
-    ),
+  'transcript.glossary.addAllow': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
+      updated: transcriptGlossary.addContextAllow(
+        ctx.userId,
+        stringList(payload?.ids, 500) ?? [],
+        requireText(payload?.term, 'term', 40),
+        storageScope,
+      ),
+    };
   }),
 
   /** 移除一条加白（白名单静默候选，必须可撤）。 */
-  'transcript.glossary.removeAllow': async (payload: Payload, ctx: IpcContext) => ({
-    updated: transcriptGlossary.removeContextAllow(
-      ctx.userId,
-      stringList(payload?.ids, 500) ?? [],
-      requireText(payload?.term, 'term', 40),
-    ),
+  'transcript.glossary.removeAllow': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
+    const storageScope = await glossaryStorageScope(payload, ctx);
+    return {
+      updated: transcriptGlossary.removeContextAllow(
+        ctx.userId,
+        stringList(payload?.ids, 500) ?? [],
+        requireText(payload?.term, 'term', 40),
+        storageScope,
+      ),
+    };
   }),
 
   'transcript.glossary.applyAlignment': async (payload: Payload, ctx: IpcContext) => ({
@@ -507,7 +581,7 @@ export const invokeHandlers = {
    * 风险等级给 `medium` 的用意：面板只预勾 `low`，所以模型建议**永远不会被预勾**，
    * 必须逐条人工确认；同时它又不算"未处理的高危候选"，不会把产物误标成 draft。
    */
-  'transcript.correct.scan': async (payload: Payload, ctx: IpcContext) => {
+  'transcript.correct.scan': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
     const text = requireText(payload?.text, 'text', MAX_TRANSCRIPT_CHARS);
     const docId = optionalId(payload?.docId, 'docId');
     const scenarioTags = stringList(payload?.scenarioTags, 20);
@@ -517,7 +591,7 @@ export const invokeHandlers = {
     // **不参与 scopeAllows**（作用域语义不动）。
     const speakers = meetingDoc.computeSpeakers(text);
     const topic = optionalText(payload?.topic, 'topic', 200);
-    const entries = transcriptGlossary.listEntries(ctx.userId, { status: 'active' });
+    const entries = transcriptGlossary.listEntries(ctx.userId, { status: 'active' }, await glossaryStorageScope(payload, ctx));
     const scan = transcriptAutoCorrect.scanText(text, entries, {
       ...(docId ? { docId } : {}),
       ...(scenarioTags ? { scenarioTags } : {}),
@@ -735,7 +809,7 @@ export const invokeHandlers = {
         knownCount: allowed.length,
       },
     };
-  },
+  }),
 
   /**
    * 主题标题候选：只提议，不改正文；用户点「采用」后
@@ -754,11 +828,11 @@ export const invokeHandlers = {
    *   2. **不写回任何文档**：产出清理版 + run 快照，调用方决定落地位置。
    *   3. 接受后按词条追加台账（只追加），freq +1。
    */
-  'transcript.correct.apply': async (payload: Payload, ctx: IpcContext) => {
+  'transcript.correct.apply': async (payload: Payload, ctx: IpcContext) => withAccountGuard(ctx.userId, async () => {
     const text = requireText(payload?.text, 'text', MAX_TRANSCRIPT_CHARS);
     const docId = requireText(payload?.docId, 'docId', 200);
     const scenarioTags = stringList(payload?.scenarioTags, 20);
-    const entries = transcriptGlossary.listEntries(ctx.userId, { status: 'active' });
+    const entries = transcriptGlossary.listEntries(ctx.userId, { status: 'active' }, await glossaryStorageScope(payload, ctx));
     const scan = transcriptAutoCorrect.scanText(text, entries, {
       docId,
       ...(scenarioTags ? { scenarioTags } : {}),
@@ -958,6 +1032,7 @@ export const invokeHandlers = {
       ctx.userId,
       result.applied.map((a) => a.entryRef),
       { docId, runId: run.runId },
+      await glossaryStorageScope(payload, ctx),
     );
     // 用户确认过的「新错形 → 正确写法」进入学习账本；达到阈值后升级为全局词。
     // 已在词表里的条目不会重复学习；学习失败不影响本次正文应用。
@@ -969,11 +1044,11 @@ export const invokeHandlers = {
           wrong: a.wrong,
           correct: a.correct,
           kind: entries.find((e) => e.id === a.entryRef)?.kind || 'term',
-        })));
+        })), await glossaryStorageScope(payload, ctx));
     const glossaryWrites = { created: 0, updated: 0, skipped: 0 };
     return { run, result, denied: scan.denied, glossaryWrites, droppedModels, receipts,
       learned: learned.learned, learningSettings: learned.settings };
-  },
+  }),
 
   /**
    * 撤销拒绝（被拒抑制必须可逆——否则"拒错一条"

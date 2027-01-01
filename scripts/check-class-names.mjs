@@ -8,6 +8,7 @@
  * 不会报错、不会被单元测试拦住，只会让界面"看着没排版"。
  *
  * 判定边界（保守优先，宁漏不误报）：
+ * - React 生产样式与 JSX 字面类名单独报告，不写入历史基线。
  * - 缺失定义仍校验经典 Renderer 的字面类名和样式。清理旧 CSS 时同时读取
  *   两端的 JS、HTML、TS、TSX 引用，避免把 React 复用、组件参数和动态类名误报为死代码。
  * - 忽略：`data-*`/`aria-*`、单段小写词（可能是第三方或状态类）、含 `${}` 的模板片段、
@@ -125,6 +126,52 @@ function referencedClasses() {
   return refs;
 }
 
+// The production renderer uses shared CSS as well as its own styles.
+// Only count files actually imported by the app, including nested @imports.
+// Structural and automation hooks can intentionally have no CSS selector.
+function reactStyleReferences() {
+  const used = new Map();
+  const defined = new Set();
+  const styles = new Set();
+  function collectStyles(file) {
+    if (styles.has(file)) return;
+    styles.add(file);
+    const source = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const match of source.matchAll(/@import\s+['"](\.[^'"]+\.css)['"]/g)) {
+      collectStyles(resolve(dirname(file), match[1]));
+    }
+    for (const match of source.matchAll(/\.([a-zA-Z][\w-]*)/g)) defined.add(match[1]);
+  }
+  for (const file of walk(join(ROOT, 'src/renderer-next/src'), ['.ts', '.tsx'])) {
+    const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+    function visit(node) {
+      if (ts.isImportDeclaration(node) && /^\..*\.css$/.test(node.moduleSpecifier.text)) {
+        collectStyles(resolve(dirname(file), node.moduleSpecifier.text));
+      }
+      if (ts.isJsxAttribute(node) && node.name.getText(source) === 'className') {
+        const value = node.initializer;
+        const expr = value && ts.isJsxExpression(value) ? value.expression : value;
+        if (expr && ts.isStringLiteralLike(expr)) {
+          for (const token of expr.text.split(/\s+/)) {
+            if (!CUSTOM_CLASS.test(token)) continue;
+            if (!used.has(token)) used.set(token, new Set());
+            used.get(token).add(file.slice(ROOT.length + 1));
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+  if (!styles.size || !used.size) throw new Error('React class scan found no production styles or JSX usage');
+  return {
+    styles: styles.size,
+    literalClasses: used.size,
+    unmatched: [...used].filter(([name]) => !defined.has(name)).map(([name, files]) => ({ name, files: [...files] })),
+  };
+}
+
+const react = reactStyleReferences();
 const references = referencedClasses();
 const used = usedClasses();
 const defined = definedClasses();
@@ -160,13 +207,14 @@ const newUndefined = usedButUndefined.filter((name) => !baseline.usedButUndefine
 const newUnused = definedButUnused.filter((name) => !baseline.definedButUnused?.includes(name));
 
 if (argv.has('--json')) {
-  console.log(JSON.stringify({ definedButUnused, newUndefined, newUnused, usedButUndefined }, null, 2));
+  console.log(JSON.stringify({ definedButUnused, newUndefined, newUnused, usedButUndefined, react }, null, 2));
 } else {
   console.log(
     `[class-names] 已定义类名 ${defined.size} 个 / 源码用到 ${used.size} 个；`
       + `baseline 覆盖 used-but-undefined ${baseline.usedButUndefined?.length ?? 0} 条、`
       + `defined-but-unused ${baseline.definedButUnused?.length ?? 0} 条`,
   );
+  console.log(`[class-names] React 导入样式 ${react.styles} 份，字面类名 ${react.literalClasses} 个，未匹配选择器 ${react.unmatched.length} 个（含结构和测试标记，详见 --json）`);
   if (newUndefined.length) {
     console.error(`\n[class-names] ✗ 新增「用了没定义」的类名 ${newUndefined.length} 条：`);
     for (const name of newUndefined) {

@@ -6,9 +6,11 @@ import {
 } from '../api/workspaceTemplates';
 import type { WorkspaceCreation } from '../../../shared/workspace-creation-contract';
 import type { useI18n } from '../i18n';
+import { isTemplateDependencyInstallable } from '../api/templateDependencies';
 import { listConnectors } from '../api/connections';
 import { useConnectorSetup } from './ConnectorSetup';
 import { ContactsDialog } from './ContactsDialog';
+import { useCreationRequest } from './useCreationRequest';
 import { SettingsConfirm } from './DesktopSettingsControls';
 import { readWorkspaceConfiguration, workspaceResourceChanges, WorkspaceAction, WorkspaceConfiguration } from './WorkspaceConfiguration';
 import { workspaceTemplateError } from './WorkspaceTemplatePicker';
@@ -17,8 +19,7 @@ import './bot-workspace-dialog.css';
 type T = ReturnType<typeof useI18n>['t'];
 const refKey = (ref: WorkspaceTemplateRef) => ref.kind + ':' + ref.id;
 const roleRef = (id: string): WorkspaceTemplateRef => ({ source: 'builtin', kind: 'role_template', id });
-const installable = (item: WorkspaceTemplateDependency) => item.packaged_install
-  || (item.state === 'needs_fetch' && (item.ref.kind === 'agent' || item.ref.kind === 'skill'));
+const installable = (item: WorkspaceTemplateDependency) => isTemplateDependencyInstallable(item);
 const droppable = (item: WorkspaceTemplateDependency) => ['missing', 'disabled', 'incompatible'].includes(item.state);
 const roleList = (primary?: string, secondary: string[] = []) => [primary ?? '', secondary[0] ?? '', secondary[1] ?? ''];
 
@@ -51,6 +52,7 @@ export function WorkspaceSetupDialog({ initial, selection, t, lang, accountGener
   const writing = useRef(false);
   const saved = useRef<string | null>(null);
   const templateRequest = useRef<string | undefined>(undefined);
+  const creationRequest = useCreationRequest();
   const confirmed = useRef(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState('');
@@ -197,7 +199,7 @@ export function WorkspaceSetupDialog({ initial, selection, t, lang, accountGener
           templateRequest.current ??= crypto.randomUUID();
           saved.current = await createHubWorkspace(templateRequest.current, hub, input, refs);
         } else {
-          saved.current = (await createWorkspace(input)).space_id;
+          saved.current = (await createWorkspace({ ...input, requestId: creationRequest(input) })).space_id;
         }
       }
       if (!current()) return;
@@ -237,6 +239,7 @@ export function WorkspaceSetupDialog({ initial, selection, t, lang, accountGener
   const fillLabels = hub?.fill_ins.map(item => lang === 'zh' ? item.label_zh : item.label_en || item.label_zh) ?? [];
 
   return <ContactsDialog title={t(initial ? 'rendererNext.workspaceSetup.edit' : selection ? 'ws.from_template' : 'ws.create_space')}
+    closeLabel={t('common.close')} busy={busy}
     initialFocus="[data-bot-workspace-name]"
     onClose={() => { if (!writing.current) onClose(); }}
     footer={<>

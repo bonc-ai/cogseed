@@ -423,16 +423,21 @@ ${section[1].trim()}`);
  * when the skill declares none — a distinct value, never a false match.
  */
 export function currentPermissionHash(skillDir: string): string {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(path.join(skillDir, 'schemas.json'), 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return PERMISSION_HASH_NONE;
-    const rc = (parsed as Record<string, unknown>).runtime_contracts;
-    if (!rc || typeof rc !== 'object') return PERMISSION_HASH_NONE;
-    return _hashText([_stableStringify(rc)]);
-  } catch {
-    return PERMISSION_HASH_NONE;
+    raw = fs.readFileSync(path.join(skillDir, 'schemas.json'), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return PERMISSION_HASH_NONE;
+    throw error;
   }
+  const invalid = () => _hashText(['invalid-schema', raw]);
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return invalid(); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return invalid();
+  const rc = (parsed as Record<string, unknown>).runtime_contracts;
+  if (rc === undefined) return PERMISSION_HASH_NONE;
+  if (!rc || typeof rc !== 'object' || Array.isArray(rc)) return invalid();
+  return _hashText([_stableStringify(rc)]);
 }
 
 /** Hash a skill directory. Returns '' when unreadable or empty. */

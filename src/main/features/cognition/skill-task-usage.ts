@@ -1,4 +1,4 @@
-import { listRecallUsage, type RecallUsageRecord } from '../recall/usage-service';
+import { listRecallUsage, type RecallUsageRecord } from './usage-service';
 
 export interface SkillTaskUsageSummary {
   tasks: number;

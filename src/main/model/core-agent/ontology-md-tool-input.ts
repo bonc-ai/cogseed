@@ -1,6 +1,10 @@
-import type { ToolContext } from '#core-agent';
-import type { CognitionEditHost } from '../../features/cognition/edit-service';
-import { editOntologyMdInLoop, type OntologyMdLoopEditInput, type OntologyMdLoopOperation } from '../../features/cognition/ontology-md/edit-service';
+import type { ToolContext, ToolResult } from '#core-agent';
+import {
+  editOntologyMdInLoop,
+  type OntologyMdLoopEditInput,
+  type OntologyMdLoopHost,
+  type OntologyMdLoopOperation,
+} from '../../features/cognition/ontology-md/edit-service';
 
 const createOperations: OntologyMdLoopOperation[] = ['create_ontology', 'upsert_rule', 'upsert_entity', 'upsert_concept'];
 const editOperations: OntologyMdLoopOperation[] = ['upsert_rule', 'delete_rule', 'upsert_entity', 'upsert_concept', 'toggle_issue', 'edit_markdown', 'rollback'];
@@ -33,9 +37,17 @@ export function ontologyMdToolSchema(create: boolean) {
     boundary: { type: 'string' },
   };
   const createOnlyProperties = {
-    scope: { type: 'string', enum: ['personal', 'project', 'workspace'] },
+    scope: {
+      type: 'string',
+      enum: ['personal', 'project', 'workspace'],
+      description: '适用范围：personal 表示个人通用（跨所有工作空间生效）；workspace 表示仅当前工作空间生效；project 表示仅当前项目生效。省略时默认沿用当前会话范围。',
+    },
     scopeId: { type: 'string' },
-    access: { type: 'string', enum: ['task', 'owner_only'] },
+    access: {
+      type: 'string',
+      enum: ['task', 'owner_only'],
+      description: '访问权限，默认 "task"。凡是希望助手在当前和后续会话中读取并遵守的偏好或规则，必须使用 "task"；"owner_only" 会对所有助手隐藏该本体（仅用户在本体页本人可见），对话中保存偏好不要传 "owner_only"。',
+    },
     rules: {
       type: 'array',
       maxItems: 30,
@@ -75,8 +87,8 @@ export function ontologyMdToolSchema(create: boolean) {
   };
 }
 
-export async function executeOntologyMdTool(host: CognitionEditHost, input: Record<string, unknown>,
-  create: boolean, context?: ToolContext) {
+export async function executeOntologyMdTool(host: OntologyMdLoopHost, input: Record<string, unknown>,
+  create: boolean, context?: ToolContext): Promise<ToolResult> {
   const blocked = (reason: string) => ({ content: JSON.stringify({ status: 'blocked', reason }), isError: true });
   const allowed = create ? ['target', 'ontologyMd', 'mode', 'reason'] : ['ontologyMd', 'mode', 'reason'];
   if ((create && input.target !== 'ontology') || Object.keys(input).some(key => !allowed.includes(key))) {
@@ -112,5 +124,10 @@ export async function executeOntologyMdTool(host: CognitionEditHost, input: Reco
       // The commit succeeded even if the presentation callback fails.
     }
   }
-  return { content: JSON.stringify(result), ...(result.status === 'blocked' ? { isError: true } : {}) };
+  const requestsUserConfirmation = result.code === 'target_confirmation_required' || Boolean(result.confirmationRequired);
+  return {
+    content: JSON.stringify(result),
+    ...(result.status === 'blocked' ? { isError: true } : {}),
+    ...(requestsUserConfirmation ? { requestsUserConfirmation: true } : {}),
+  };
 }

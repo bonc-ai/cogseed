@@ -65,7 +65,7 @@ export interface RuntimeWorkerServiceOptions {
   spawnWorker?: () => RuntimeWorkerChild | Promise<RuntimeWorkerChild>;
   handshakeTimeoutMs?: number;
   hostToolHandler?: RuntimeHostToolHandler;
-  onRunSettled?: (request: RuntimeRunRequest) => void | Promise<void>;
+  onRunSettled?: (request: RuntimeRunRequest, browserWait?: boolean) => void | Promise<void>;
   onShutdown?: () => void | Promise<void>;
 }
 
@@ -163,64 +163,7 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
     }
   }
 
-  function handleMessage(parsed: any): void {
-    if (parsed.type === 'hello') {
-      const waiters = helloWaiters.splice(0);
-      for (const waiter of waiters) {
-        clearTimeout(waiter.timer);
-        if (parsed.protocol_version !== COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION) {
-          waiter.reject(new Error(`CogSeed Runtime protocol version mismatch: ${parsed.protocol_version}`));
-        } else {
-          waiter.resolve();
-        }
-      }
-      return;
-    }
-    if (!parsed.request_id || !pending.has(parsed.request_id)) return;
-    const run = pending.get(parsed.request_id)!;
-    if (parsed.runtime_session_id !== run.request.runtime_session_id) return;
-    if (parsed.type === 'host_tool_cancel') {
-      const cancel = parsed as RuntimeHostToolCancel;
-      run.callControllers.get(cancel.call_id)?.abort(new Error(`host tool call cancelled: ${cancel.reason}`));
-      return;
-    }
-    if (parsed.type === 'host_tool_call') {
-      const call = parsed as RuntimeHostToolCall;
-      const target = worker;
-      if (!target || typeof call.call_id !== 'string' || !call.call_id || run.seenCalls.has(call.call_id)) return;
-      run.seenCalls.add(call.call_id);
-      const callController = new AbortController();
-      run.callControllers.set(call.call_id, callController);
-      const callSignal = AbortSignal.any([run.hostAbort.signal, callController.signal]);
-      void (async () => {
-        let result: ToolExecutionResult & Pick<TranscriptToolResult, 'correction'> & { persistedOutput?: PersistedOutput };
-        try {
-          result = options.hostToolHandler
-            ? await options.hostToolHandler(call, { request: run.request, signal: callSignal })
-            : { content: '[E_RUNTIME_HOST_TOOL_DISABLED] CogSeed host tools are unavailable', isError: true };
-        } catch (error) {
-          result = { content: error instanceof Error ? error.message : String(error), isError: true };
-        } finally {
-          run.callControllers.delete(call.call_id);
-        }
-        const response: RuntimeHostToolResult = {
-          type: 'host_tool_result', request_id: call.request_id, runtime_session_id: call.runtime_session_id,
-          call_id: call.call_id, content: result.content, ...(result.persistedOutput ? { persistedOutput: result.persistedOutput } : {}), ...(result.execution ? { execution: result.execution } : {}), ...(result.correction ? { correction: result.correction } : {}), ...(result.isError ? { is_error: true } : {}),
-        };
-        if (worker === target) {
-          try { sendFrame(target, response); }
-          catch { /* The transport failure has already settled the run. */ }
-        }
-      })();
-      return;
-    }
-    run.queue.push(parsed as RuntimeEventEnvelope);
-    if (isRuntimeTerminalEvent(parsed as RuntimeEventEnvelope)) {
-      run.done = true;
-      pending.delete(parsed.request_id);
-    }
-    wake(run);
-  }
+  const handleMessage = createWorkerMessageHandler({ helloWaiters, pending, options, sendFrame, wake, currentWorker: () => worker });
 
   function attach(next: RuntimeWorkerConnection): void {
     worker = next;
@@ -322,11 +265,14 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
     if (opts.signal) {
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
+    let browserWait = false;
     try {
       sendFrame(target, request);
       while (!pendingRun.done || pendingRun.queue.length) {
         if (pendingRun.queue.length) {
-          yield pendingRun.queue.shift()!;
+          const event = pendingRun.queue.shift()!;
+          browserWait = event.type === 'error' && event.status === 'failed' && event.metadata?.code === 'browser_verification_required';
+          yield event;
           continue;
         }
         if (pendingRun.error) throw pendingRun.error;
@@ -337,7 +283,10 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
       if (opts.signal) opts.signal.removeEventListener('abort', onAbort as any);
       pendingRun.hostAbort.abort();
       if (pending.get(request.request_id) === pendingRun) pending.delete(request.request_id);
-      try { await options.onRunSettled?.(request); }
+      try {
+        if (browserWait && !opts.signal?.aborted) await options.onRunSettled?.(request, true);
+        else await options.onRunSettled?.(request);
+      }
       catch (error) { log.warn('runtime run cleanup failed', { error: logErrorRef(error) }); }
     }
   }
@@ -380,14 +329,83 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
   return { run, steer, shutdown };
 }
 
+function createWorkerMessageHandler({ helloWaiters, pending, options, sendFrame, wake, currentWorker }: {
+  helloWaiters: { resolve: () => void; reject: (err: Error) => void; timer: NodeJS.Timeout; }[];
+  pending: Map<string, PendingRun>;
+  options: RuntimeWorkerServiceOptions;
+  sendFrame: (target: RuntimeWorkerConnection, value: unknown) => void;
+  wake: (run: PendingRun) => void;
+  currentWorker: () => RuntimeWorkerConnection | undefined;
+}) {
+  function handleMessage(parsed: any): void {
+    if (parsed.type === 'hello') {
+      const waiters = helloWaiters.splice(0);
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        if (parsed.protocol_version !== COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION) {
+          waiter.reject(new Error(`CogSeed Runtime protocol version mismatch: ${parsed.protocol_version}`));
+        } else {
+          waiter.resolve();
+        }
+      }
+      return;
+    }
+    if (!parsed.request_id || !pending.has(parsed.request_id)) return;
+    const run = pending.get(parsed.request_id)!;
+    if (parsed.runtime_session_id !== run.request.runtime_session_id) return;
+    if (parsed.type === 'host_tool_cancel') {
+      const cancel = parsed as RuntimeHostToolCancel;
+      run.callControllers.get(cancel.call_id)?.abort(new Error(`host tool call cancelled: ${cancel.reason}`));
+      return;
+    }
+    if (parsed.type === 'host_tool_call') {
+      const call = parsed as RuntimeHostToolCall;
+      const target = currentWorker();
+      if (!target || typeof call.call_id !== 'string' || !call.call_id || run.seenCalls.has(call.call_id)) return;
+      run.seenCalls.add(call.call_id);
+      const callController = new AbortController();
+      run.callControllers.set(call.call_id, callController);
+      const callSignal = AbortSignal.any([run.hostAbort.signal, callController.signal]);
+      void (async () => {
+        let result: ToolExecutionResult & Pick<TranscriptToolResult, 'correction'> & { persistedOutput?: PersistedOutput };
+        try {
+          result = options.hostToolHandler
+            ? await options.hostToolHandler(call, { request: run.request, signal: callSignal })
+            : { content: '[E_RUNTIME_HOST_TOOL_DISABLED] CogSeed host tools are unavailable', isError: true };
+        } catch (error) {
+          result = { content: error instanceof Error ? error.message : String(error), isError: true };
+        } finally {
+          run.callControllers.delete(call.call_id);
+        }
+        const response: RuntimeHostToolResult = {
+          type: 'host_tool_result', request_id: call.request_id, runtime_session_id: call.runtime_session_id,
+          call_id: call.call_id, content: result.content, ...(result.persistedOutput ? { persistedOutput: result.persistedOutput } : {}), ...(result.execution ? { execution: result.execution } : {}), ...(result.correction ? { correction: result.correction } : {}), ...(result.isError ? { is_error: true } : {}),
+        };
+        if (currentWorker() === target) {
+          try { sendFrame(target, response); }
+          catch { /* The transport failure has already settled the run. */ }
+        }
+      })();
+      return;
+    }
+    run.queue.push(parsed as RuntimeEventEnvelope);
+    if (isRuntimeTerminalEvent(parsed as RuntimeEventEnvelope)) {
+      run.done = true;
+      pending.delete(parsed.request_id);
+    }
+    wake(run);
+  }
+  return handleMessage;
+}
+
 export const defaultRuntimeWorkerService = createRuntimeWorkerService({
   hostToolHandler: async (call, context) => {
     const { cogseedHostToolRouter } = await import('../cogseed_backend/host-tool-router');
     return cogseedHostToolRouter.handle(call, context);
   },
-  onRunSettled: async (request) => {
+  onRunSettled: async (request, browserWait) => {
     const { cogseedBrowserManager } = await import('../cogseed_backend/browser-manager');
-    await cogseedBrowserManager.dispose(request.user_id, request.runtime_session_id);
+    await cogseedBrowserManager.settle(request.user_id, request.runtime_session_id, request.request_id, !!browserWait);
   },
   onShutdown: async () => {
     const { cogseedBrowserManager } = await import('../cogseed_backend/browser-manager');

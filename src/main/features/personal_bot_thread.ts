@@ -20,6 +20,7 @@ import { resolvePersonalBotAgent, validatePersonalBotSpace } from './personal_bo
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import { safeId, type JsonlReadFrontier } from '../storage';
 import { createReadInputProof, ReadInputChangedError } from '../util/read-input-proof';
+import type { ThreadOutput } from '../../shared/personal-bot-thread-contract';
 
 export type PersonalBotThreadFilter =
   | { kind: 'current-space'; spaceId: string | null }
@@ -49,6 +50,7 @@ export interface PersonalBotThreadItem {
   timestamp: string | null;
   origin: PersonalBotThreadOrigin;
   message?: Partial<MessageRecord>;
+  outputs?: ThreadOutput[];
 }
 export interface PersonalBotThreadPage {
   items: PersonalBotThreadItem[];
@@ -227,12 +229,20 @@ async function readThreadPageSnapshot(
       before = page.nextCursor;
     } while (before !== null);
   }
+  const items = candidates.slice(0, limit);
+  const withOutputs = items.filter(({ message }) => message?.produced?.length || message?.artifacts?.length);
+  if (withOutputs.length) {
+    const { threadOutputReferences } = await import('./personal_bot_artifacts');
+    for (const item of withOutputs) {
+      const outputs = threadOutputReferences(userId, item.origin.conversationId, item.message!);
+      if (outputs.length) item.outputs = outputs;
+    }
+  }
   // Check original fixed prefixes after every await, then the synchronous
   // account/source/catalog/space proofs at the actual return boundary.
   for (const assertSource of sourceGuards) await assertSource();
   for (const assertCurrent of guards) assertCurrent();
   proof.assertCurrent(); account();
-  const items = candidates.slice(0, limit);
   return { items, nextCursor: candidates.length > limit ? seal({ version: 1, userId, assistantId, filter,
     conversationId, sources: admitted, after: position(items[items.length - 1]) }) : null };
 }

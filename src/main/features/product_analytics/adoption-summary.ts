@@ -10,8 +10,8 @@
  * 关键不变量：无回执 ≠ 没用。能力资产没有回执一律落「无法判定」。
  * 计数省略（missing/conflict）与显式 0 是两件事，调用方不得互相顶替。
  */
-import type { InjectionReceipt } from '../recall/injection-receipt';
-import type { AssetUsageReceipt } from '../recall/asset-usage-receipt';
+import type { InjectionReceipt } from '../cognition/injection-receipt';
+import type { AssetUsageReceipt } from '../cognition/asset-usage-receipt';
 import type { OntologyQueryReadRef } from '../cognition/ontology-shared/query-receipt';
 
 export interface AdoptionInput {

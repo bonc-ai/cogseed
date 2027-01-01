@@ -100,6 +100,36 @@ async function run(tool: any, input: Record<string, any>) {
   return await tool.execute(input, ctx);
 }
 
+describe('file-tools › isolated personal delivery', () => {
+  it('grants the selected PDF alone, even with the conversation id and cached file metadata', async () => {
+    const { tools: ordinary, attDir } = await buildTools();
+    const { createFileTools } = await import('../../../../src/main/model/core-agent/file-tools');
+    const selected = path.join(attDir, 'public.pdf');
+    const sibling = path.join(attDir, 'private.xlsx');
+    fs.writeFileSync(selected, makeMinimalPdf(['Public report']));
+    fs.writeFileSync(sibling, makeMinimalXlsx({ rows: [['Private payroll']] }));
+    expect((await run(getTool(ordinary, 'search_files'), {})).content).toContain('private.xlsx');
+    const isolated = (readOnlyExtraRoots: string[]) => createFileTools({
+      userId: UID, cid: CID, isolateConversationAttachments: true, readOnlyExtraRoots, extraRoots: [attDir],
+    });
+    const tools = isolated([selected]);
+    expect((await run(getTool(tools, 'stat_file'), { path: selected })).isError).toBeFalsy();
+    expect((await run(getTool(tools, 'read_file'), { path: selected })).content).toContain('Public report');
+    const listing = await run(getTool(tools, 'search_files'), {});
+    expect(listing.content).toContain('public.pdf');
+    expect(listing.content).not.toContain('private.xlsx');
+    expect((await run(getTool(tools, 'grep_files'), { pattern: 'Private' })).content).not.toContain('private.xlsx');
+    for (const name of ['stat_file', 'read_file']) {
+      expect(await run(getTool(tools, name), { path: sibling })).toMatchObject({
+        isError: true, content: expect.stringContaining('E_PATH_OUT_OF_SCOPE'),
+      });
+    }
+    const empty = isolated([]);
+    expect((await run(getTool(empty, 'search_files'), {})).content).not.toMatch(/public\.pdf|private\.xlsx/);
+    expect((await run(getTool(empty, 'read_file'), { path: selected })).content).toContain('E_PATH_OUT_OF_SCOPE');
+  });
+});
+
 describe('file-tools › read_file (text)', () => {
   it('reads whole file when no range given and reports total_chars + covered + lines', async () => {
     const { tools, wsDir } = await buildTools();

@@ -20,7 +20,7 @@ vi.mock('../../../../src/main/storage', async (importOriginal) => {
         && value && typeof value === 'object'
         && (value as { status?: unknown }).status === 'pending') {
         storageFaults.failPendingRetryClaimWrite = false;
-        throw new Error('simulated failure after target claim persistence');
+        throw new Error('EACCES: /private/tmp/internal-retry/target.json');
       }
       if (storageFaults.failCompletedRetryClaimWrite
         && String(file).includes('dashboard-retry-claims')
@@ -499,10 +499,12 @@ describe('group_chat failed-turn smart retry', () => {
 
     try {
       storageFaults.failPendingRetryClaimWrite = true;
-      expect(await groupChat.retryFailedTurn(interruptedInput)).toEqual({
-        ok: false,
-        error: 'simulated failure after target claim persistence',
-      });
+      const { t, setCurrentUiLang } = await import('../../../../src/main/i18n');
+      setCurrentUiLang('zh');
+      const failed = await groupChat.retryFailedTurn(interruptedInput);
+      expect(failed).toEqual({ ok: false, error: t('chat.retry_failed') });
+      expect(failed.error).toContain('重试');
+      expect(failed.error).not.toMatch(/EACCES|private|target\.json/);
       const layout = await import('../../../../src/main/util/project-layout');
       let rows = fs.readFileSync(layout.conversationMessageFile(UID, cid), 'utf8')
         .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
@@ -575,7 +577,7 @@ describe('group_chat failed-turn smart retry', () => {
       const interrupted = await groupChat.retryFailedTurn(interruptedInput);
       expect(interrupted).toEqual({
         ok: false,
-        error: 'simulated failure before queue insertion',
+        error: (await import('../../../../src/main/i18n')).t('chat.retry_failed'),
       });
       bus._setBeforeQueueDispatchForTest(null);
 
@@ -714,7 +716,7 @@ describe('group_chat failed-turn smart retry', () => {
       requestId: 'req-dashboard-corrupt-target',
     });
 
-    expect(result).toEqual({ ok: false, error: 'malformed Group Chat retry target claim' });
+    expect(result).toEqual({ ok: false, error: (await import('../../../../src/main/i18n')).t('chat.retry_failed') });
     const rows = fs.readFileSync(layout.conversationMessageFile(UID, cid), 'utf8')
       .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
     expect(rows.filter((row) => row.action_request_id)).toHaveLength(0);
@@ -750,7 +752,7 @@ describe('group_chat failed-turn smart retry', () => {
 
       expect(interrupted).toEqual({
         ok: false,
-        error: 'simulated retry claim completion failure',
+        error: (await import('../../../../src/main/i18n')).t('chat.retry_failed'),
       });
       expect(recovered).toMatchObject({
         ok: true,

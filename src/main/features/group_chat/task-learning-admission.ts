@@ -1,8 +1,8 @@
 /** The real submit owner enters this short callback after persisting preparing.
  * No second submit lock, serialized token, public mint or executor lives here. */
-import { cognitionMessageSourceId } from '../recall/source-identity';
-import type { CognitionSourceRef } from '../recall/source-service';
-import type { TaskScopeDeny } from '../recall/task-learning-boundary';
+import { cognitionMessageSourceId } from '../cognition/source-identity';
+import type { CognitionSourceRef } from '../cognition/source-service';
+import type { TaskScopeDeny } from '../cognition/task-learning-boundary';
 export interface PreparingTaskLearningBinding {
   conversationId: string; submitRequestId: string; payloadHash: string; ownerRunId: string; rootMessageId: string;
 }
@@ -10,7 +10,7 @@ declare const taskDenyCapability: unique symbol;
 export interface TaskDenyRegistrationCapability { readonly [taskDenyCapability]: true }
 const tokens = new WeakMap<object, { userId: string; binding: PreparingTaskLearningBinding }>();
 async function assertClaim(userId: string, b: PreparingTaskLearningBinding): Promise<void> {
-  const { _readSubmitClaimStrict } = await import('./index');
+  const { _readSubmitClaimStrict } = await import('./submit-claims');
   const claim = await _readSubmitClaimStrict(userId, b.conversationId, b.submitRequestId);
   if (!claim || claim.state !== 'preparing' || claim.task_learning_deny !== true
     || claim.payload_hash !== b.payloadHash || claim.run_id !== b.ownerRunId || claim.message_id !== b.rootMessageId)

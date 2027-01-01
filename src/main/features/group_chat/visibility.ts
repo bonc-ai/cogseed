@@ -20,7 +20,7 @@ import * as fsp from "node:fs/promises";
 
 import { conversationLayout } from "../../util/project-layout";
 import type { PersistedChatEntry } from "../chat_events/process-persist";
-import { appendJsonlAtomic, readJsonl } from "../../storage";
+import { appendJsonlAtomic, appendJsonlByIdIdempotent, readJsonl } from "../../storage";
 import { COMMANDER_ID, USER_ID } from "./state";
 import { createLogger } from "../../logger";
 import { formatImportedBackground, isLegacyWelcomePlanDispatch, parseSeedModelText } from "../session_import/task-context";
@@ -207,6 +207,7 @@ export interface GroupMessage extends TaskLearningMetadata {
     /** Host-derived primary owner for this personal-assistant collaboration. */
     personal_bot_owner_id?: string;
     personal_bot_root?: true;
+    direct_delivery?: true;
     mention_agent_ids?: string[];
     /** 点名在正文出现的顺序：顺序依赖的方向依据（设计 §4.4）。 */
     mention_order?: string[];
@@ -237,6 +238,27 @@ export interface GroupMessage extends TaskLearningMetadata {
    *  terminal bus events, persisted history and renderer placeholders all use
    *  this value to refer to the same reply. Older records may omit it. */
   turn_id?: string;
+  /** Host-generated link from a completed child reply to its caller. */
+  main_bot_handoff_cid?: string;
+  handback_note?: { target_cid: string; reason: string };
+  forwarded_from?: {
+    actor_id: string;
+    actor_name?: string;
+    message_id: string;
+    conversation_id: string;
+    reason?: string;
+    files?: string[];
+  };
+  delegation_result?: { caller_id: string; source_message_id: string };
+  delegation_card?: {
+    delegation_id: string;
+    target_id: string;
+    target_name?: string;
+    status: 'running' | 'waiting' | 'done' | 'failed';
+    target_cid?: string;
+    target_message_id?: string;
+    note?: string;
+  };
   /** Durable terminal marker for one actor execution. Live events already
    * carry `turn_end`; persisting the bit lets crash recovery distinguish a
    * completed turn from an intermediate segment with the same `turn_id`. */
@@ -310,6 +332,8 @@ export interface GroupMessage extends TaskLearningMetadata {
   /** Quick-created / quick-edited agent meta — populated when the commander's
    * final text contained one or more `<agent>` containers. One entry per
    * successfully applied container; failed applications are not recorded. */
+  creation_draft?: import('../../../shared/chat-creation-draft').ChatCreationDraft;
+  group_ack?: true;
   created_agents?: Array<{
     agent_id: string;
     name: string;
@@ -372,6 +396,14 @@ export interface GroupMessage extends TaskLearningMetadata {
    * plan card in UI). Set by `plan_set` first-time emission. */
   /** Commander-visible KSTAR declaration emitted before a delegated Agent wake/dispatch. */
   kstar_dispatch_narration?: { target_agent_id: string; workflow_step_id?: string };
+  /** BOT-native inline lightweight confirmation bar descriptor anchored to a BotTaskKstarEnvelope. */
+  kstar_envelope_confirm?: {
+    envelopeId: string;
+    botId?: string;
+    title: string;
+    verdict: 'met' | 'partial' | 'not_met' | 'unknown';
+    status: 'pending' | 'met' | 'missed' | 'skipped';
+  };
   plan_announcement?: boolean;
   /** Internal plan-step dispatch from commander → agent. Persisted (so the
    * agent's visibility slice has it for context) but hidden from the user
@@ -431,7 +463,7 @@ export interface MarketplaceInstallRequest {
 
 // ── Slice IO ─────────────────────────────────────────────────────────────
 
-function isVisibleTo(actorId: string, msg: GroupMessage): boolean {
+export function isVisibleTo(actorId: string, msg: GroupMessage): boolean {
   if (actorId === COMMANDER_ID) return true; // sees all
   if (actorId === USER_ID) return true; // reads main jsonl directly; we don't write a slice
   if (msg.from === actorId) return true;
@@ -480,6 +512,19 @@ export function projectMessageForActorSlice(
       ...(ownConfig ? { execution_configs: { [actorId]: { ...ownConfig } } } : {}),
     },
   };
+}
+
+/** Repair only the two participants of a native user/assistant projection.
+ * The commander also sees every message. Do not scan the historical roster. */
+export async function ensureProjectedSlices(
+  uid: string, cid: string, msg: GroupMessage, agentId: string, projectHint?: string | null,
+): Promise<void> {
+  const layout = conversationLayout(uid, cid, projectHint);
+  for (const actorId of new Set([agentId, COMMANDER_ID])) {
+    if (actorId === USER_ID || !isVisibleTo(actorId, msg)) continue;
+    const projected = projectMessageForActorSlice(actorId, msg, []);
+    await appendJsonlByIdIdempotent(layout.visibilityFile(actorId), projected);
+  }
 }
 
 /** Append the message to every actor's slice that should see it. Throws on

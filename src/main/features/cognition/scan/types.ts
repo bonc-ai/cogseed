@@ -4,6 +4,8 @@
  * this module never writes ontology or skill content.
  */
 import type { OntologyMdMutation } from '../ontology-md/store';
+import type { SkillScriptScanVerdict, SkillScriptVerificationSummary } from '../../skill_evolution/script-gates';
+import type { SkillForkSourceSpec } from '../../skill_evolution/script-repair-drafter';
 
 export type CognitionScanTrigger = 'nightly' | 'manual' | 'catchup';
 export type CognitionScanRunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'held';
@@ -72,6 +74,14 @@ export interface CognitionProposal {
   ontologyMdSourceMessages?: CognitionScanMessageWitness[];
   /** Bounded SKILL patch; the approval writer runs the existing three gates. */
   skillPatch?: { file: string; find?: string; replace?: string; content?: string };
+  /** Multi-file bounded SKILL patches (e.g. scripts/* + evals/evals.json + SKILL.md). */
+  skillPatches?: Array<{ file: string; find?: string; replace?: string; content?: string }>;
+  /** Deterministic pre-approval gate & sandbox verification receipt for script patches. */
+  skillVerification?: SkillScriptVerificationSummary;
+  /** Official/system source to fork upon human approval before applying script repair. */
+  skillForkSource?: SkillForkSourceSpec;
+  /** Stable failure fingerprint for 7-day cooldown deduplication upon reject/rollback. */
+  skillErrorFingerprint?: string;
   /** Upstream integration provenance: the official original this cognition copy forks from.
    *  Present only on integration proposals; approval advances the copy's forked_from baseline. */
   upstream?: { contentId: string; fromVersion: string; toVersion: string };
@@ -82,6 +92,12 @@ export interface CognitionProposal {
   /** Exact evidence labels the model relied on; audit only. */
   evidenceDetails?: CognitionEvidenceDetail[];
   evidenceLabels?: string[];
+  /** BOT-native source attribution metadata for filtering and source badges in Approval UI. */
+  sourceBotId?: string;
+  sourceSpaceId?: string;
+  sourceEnvelopeId?: string;
+  sourceTriggerKind?: 'interactive' | 'routine' | 'delegated';
+  evidenceGrade?: 'hard' | 'soft';
   status: 'pending_review' | 'applied' | 'rejected' | 'superseded';
   createdAt: string;
   resolvedAt?: string;
@@ -147,6 +163,12 @@ export interface CognitionScanRuntime {
   updatedAt: string;
 }
 
+export interface CognitionScanFailedCreateEntry {
+  updatedAt: string;
+  attempts: number;
+  lastReason: string;
+}
+
 export interface CognitionScanState {
   schemaVersion: 1;
   ownerId: string;
@@ -157,6 +179,8 @@ export interface CognitionScanState {
   lastConversationAt?: string;
   /** Conversations already checked for new-rule extraction since lastConversationAt (cid -> updatedAt). */
   scannedCreateConversations?: Record<string, string>;
+  /** Bounded retry tracking for conversations whose create extraction returned unparsable/invalid output. */
+  failedCreateConversations?: Record<string, CognitionScanFailedCreateEntry>;
 }
 
 export interface CognitionScanStatus {
@@ -176,4 +200,8 @@ export interface CognitionScanOptions {
   maxSemanticAssets?: number;
   /** Per-run ceiling for new-rule extraction from unmatched conversations. */
   maxSemanticCreates?: number;
+  /** Per-run ceiling for nightly cross-task script repair drafting (defaults to 2). */
+  maxScriptRepairs?: number;
+  /** Optional scanner override (primarily for deterministic tests of script repair drafting). */
+  scriptScan?: (dir: string) => Promise<SkillScriptScanVerdict>;
 }

@@ -18,7 +18,8 @@ vi.mock('../../../../src/main/model/client', () => ({
 
 const liveAssets = new Map<string, { id: string; version: string }>();
 
-vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({
+vi.mock('../../../../src/main/features/cognition/harness/context-block', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../src/main/features/cognition/harness/context-block')>(),
   async buildDispatchedAssetsPromptBlock(_userId: string, assetIds: string[]) {
     const granted = assetIds.map((id) => liveAssets.get(id)).filter(Boolean) as Array<{ id: string; version: string }>;
     return {
@@ -26,9 +27,6 @@ vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({
       assetIds: granted.map((a) => a.id),
       assets: granted,
     };
-  },
-  async buildConfirmedProjectionPromptContext() {
-    return { promptBlock: '', citations: [] };
   },
 }));
 

@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import type { RecallAbilityAssetRecord } from '../../../src/main/features/recall/candidate-service';
+import type { RecallAbilityAssetRecord } from '../../../src/main/features/cognition/asset-types';
 
 let tmpDir: string;
 let previousRoot: string | undefined;

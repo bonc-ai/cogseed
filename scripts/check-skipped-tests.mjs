@@ -21,11 +21,12 @@
 //   node scripts/check-skipped-tests.mjs --strict   # 白名单之外一律退出 1
 //   node scripts/check-skipped-tests.mjs --root <dir>   # 扫描指定仓库根（自测用）
 //
-// 无第三方依赖：仓库规则要求新增 npm 依赖必须先讨论。
+// 复用仓库的 TypeScript 解析测试源码，避免把注释和测试夹具中的字符串误判为跳过。
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -37,19 +38,10 @@ function readRootArg(argv) {
 
 const ROOT = readRootArg(process.argv);
 const TEST_DIR = path.join(ROOT, 'test');
+const CORE_TEST_DIR = path.join(ROOT, 'src', 'core-agent', 'test');
 const ALLOWLIST_PATH = path.join(TEST_DIR, 'skip-allowlist.json');
 
-const HARD_SKIP_RE = /^[ \t]*(it|test|describe)\.skip\s*\(/gm;
-const SKIP_IF_RE = /^[ \t]*(it|test|describe)\.skipIf\s*\(/gm;
-
-/** 从 `(` 之后读取第一个字符串字面量作为用例标题。 */
-function readTitle(text, from) {
-  const window = text.slice(from, from + 400);
-  const m = window.match(/^\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/);
-  return m ? m[2].replace(/\\(['"`\\])/g, '$1') : '(无法解析标题)';
-}
-
-/** 递归收集 test/ 下的 *.test.ts（跳过 node_modules 与 .build）。 */
+/** 递归收集 Vitest 测试目录内的 *.test.ts（跳过 node_modules 与隐藏目录）。 */
 function collectTestFiles(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -70,22 +62,34 @@ function scanFile(file) {
   const hard = [];
   const conditional = [];
 
-  for (const m of text.matchAll(HARD_SKIP_RE)) {
-    hard.push({
-      file: rel,
-      line: text.slice(0, m.index).split('\n').length,
-      kind: m[1],
-      title: readTitle(text, m.index + m[0].length),
-    });
+  if (!/\b(?:skip|skipIf|runIf)\b/.test(text)) return { hard, conditional };
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  function visit(node) {
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+      && ['it', 'test', 'describe'].includes(node.expression.text)) {
+      const kind = node.expression.text;
+      const method = node.name.text;
+      const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+      let expr = node;
+      while (ts.isParenthesizedExpression(expr.parent)) expr = expr.parent;
+      const parent = expr.parent;
+      const call = ts.isCallExpression(parent) && parent.expression === expr;
+      if (call && (method === 'runIf' || method === 'skipIf')) {
+        conditional.push({ file: rel, line, kind: kind + '.' + method, condition: parent.arguments[0]?.getText(source) });
+      } else if (method === 'skip') {
+        if (ts.isConditionalExpression(parent) && (expr === parent.whenTrue || expr === parent.whenFalse)) {
+          // e.g. const suite = enabled ? describe : describe.skip
+          conditional.push({ file: rel, line, kind: kind + '.skip', condition: parent.condition.getText(source) });
+        } else if (call) {
+          const title = parent.arguments[0];
+          hard.push({ file: rel, line, kind, title: title && ts.isStringLiteralLike(title)
+            ? title.text : title?.getText(source) ?? '(无法解析标题)' });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
   }
-  for (const m of text.matchAll(SKIP_IF_RE)) {
-    conditional.push({
-      file: rel,
-      line: text.slice(0, m.index).split('\n').length,
-      kind: `${m[1]}.skipIf`,
-      title: readTitle(text, m.index + m[0].length),
-    });
-  }
+  visit(source);
   return { hard, conditional };
 }
 
@@ -104,7 +108,9 @@ function loadAllowlist() {
 function main() {
   const strict = process.argv.includes('--strict');
   const allowlist = loadAllowlist();
-  const files = collectTestFiles(TEST_DIR).sort();
+  const files = collectTestFiles(TEST_DIR);
+  if (fs.existsSync(CORE_TEST_DIR)) files.push(...collectTestFiles(CORE_TEST_DIR));
+  files.sort();
 
   const hard = [];
   const conditional = [];
@@ -135,10 +141,8 @@ function main() {
 
   console.log('');
   console.log(`skipIf / 条件跳过：${conditional.length} 处（仅报告，不判失败）`);
-  const byFile = new Map();
-  for (const e of conditional) byFile.set(e.file, (byFile.get(e.file) ?? 0) + 1);
-  for (const [file, n] of [...byFile.entries()].sort((a, b) => b[1] - a[1])) {
-    console.log(`  · ${file}  ${n} 处`);
+  for (const e of conditional) {
+    console.log(`  · ${e.file}:${e.line}  ${e.kind}  ${e.condition?.replace(/\s+/g, ' ') ?? ''}`);
   }
 
   if (unexpected.length) {

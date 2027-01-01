@@ -23,6 +23,7 @@ export function segmentIdentity({ scope, segments }: Cursor) {
 export function matchesStableMessage(current: GroupMessage, incoming: GroupMessage) {
   if (current.from !== incoming.from || current.text !== incoming.text || current.model_text !== incoming.model_text
     || !isDeepStrictEqual(current.to, incoming.to) || !isDeepStrictEqual(current.attachments, incoming.attachments)
+    || !isDeepStrictEqual(current.creation_draft, incoming.creation_draft) || current.group_ack !== incoming.group_ack
     || (incoming.projection_receipt && (!isDeepStrictEqual(current.projection_receipt, incoming.projection_receipt)
       || !isDeepStrictEqual(current.references, incoming.references)))) return false;
   if (current.seg === undefined && incoming.seg === undefined) return true;

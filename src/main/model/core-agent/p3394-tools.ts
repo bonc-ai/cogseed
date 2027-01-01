@@ -147,6 +147,12 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
       if (resolved.ok === false) {
         return errResult('E_P3394_SEND_FAILED', p3394ErrorGuidance(new Error(resolved.error)));
       }
+      // Scoped Codex gateway collaboration relies on the managed macOS
+      // workspace integration. Refuse it before touching the gateway or wire
+      // on platforms where that integration is unavailable.
+      if (resolved.agent_id === 'codex' && process.platform !== 'darwin') {
+        return errResult('E_P3394_SCOPE_UNSUPPORTED', 'Scoped Codex collaboration is supported on macOS only.');
+      }
       // Optional attachments: workspace + current conversation attachment dir.
       const filePaths = Array.isArray(raw.files) ? raw.files.filter((value): value is string => typeof value === 'string' && value.trim().length > 0) : [];
       let parts: P3394PayloadPart[] = [];
@@ -171,6 +177,10 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
         }
         bridge.assertCurrentAccount?.();
         workspace?.assertCurrent();
+        // p3394_send to Codex follows the same managed-gateway boundary as a
+        // gateway turn. A stored row with a matching path is not enough:
+        // the managed process, account and current workspace must still match.
+        workspace?.assertGateway?.();
       };
       try {
         if (channel) {
@@ -181,10 +191,17 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
           if (!source) throw new Error('p3394_original_conversation_unproven');
           assertSource = captureConversationSourceScopeGuard(opts.userId, source);
         }
-        workspace = await captureP3394WorkspaceScope(opts.userId, opts.cid);
+        // A bare peer string is not enough scope for Codex. Resolve the same
+        // account/space/directory/grant generation key as gateway turns before
+        // this tool can allocate or reuse a thread.
+        workspace = await captureP3394WorkspaceScope(opts.userId, opts.cid,
+          resolved.agent_id === 'codex'
+            ? { workingDir: ctx.workingDir, agentId: resolved.agent_id } : undefined);
         assertBridge();
         envelope = buildP3394OutboundEnvelope(resolved.agent_id, message, sourceKeyFor(opts.cid, opts.turnId, resolved.agent_id, message), {
           scopeKey: workspace?.key ?? conversationScope(opts),
+          ...(workspace?.codexWorkspace ? { codexWorkspace: true } : {}),
+          ...(workspace?.codexThreadName ? { codexThreadName: workspace.codexThreadName } : {}),
           ...(parts.length ? { parts } : {}),
           ...(ctx.workingDir ? { workingDir: ctx.workingDir } : {}),
         });
@@ -195,6 +212,17 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
         assertBridge();
         if (ctx.signal?.aborted) return errResult('E_P3394_ABORTED', 'Request stopped before sending.');
       } catch { return errResult('E_P3394_BINDING_UNAVAILABLE', 'Original collaboration scope is unavailable.'); }
+      const assertEnvelopeScope = () => {
+        if (workspace?.codexWorkspace && (envelope.extensions?.codex_workspace !== true
+          || envelope.extensions?.working_dir !== ctx.workingDir)) {
+          throw new Error('p3394_codex_scope_changed');
+        }
+      };
+      const assertHubBeforeSend = () => {
+        assertBridge();
+        if (isChannel() !== channel) throw new Error('p3394_channel_bridge_changed');
+        assertEnvelopeScope();
+      };
       if (isChannel() !== channel) return errResult('E_P3394_BINDING_UNAVAILABLE', 'Peer changed before sending.');
       if (channel) {
         try {
@@ -205,6 +233,7 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
               assertBridge();
               assertSource?.();
               if (!isChannel()) throw new Error('p3394_channel_bridge_changed');
+              assertEnvelopeScope();
             },
           });
           if (delivered.ok) {
@@ -226,10 +255,18 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
       try {
         const reply = await hub.sendAndWait(resolved.agent_id, envelope, undefined, {
           signal: ctx.signal,
-          ...(workspace ? { replyConversation: { uid: opts.userId, cid: opts.cid }, authorizeBeforeSend: async () => assertBridge } : {}),
+          authorizeBeforeSend: async () => assertHubBeforeSend,
+          ...(workspace ? { replyConversation: { uid: opts.userId, cid: opts.cid } } : {}),
         });
+        // A reply that arrives after revocation, a directory switch or a
+        // managed-gateway replacement is not a successful result for the
+        // caller. The wire may have happened; never resend or expose it.
+        assertHubBeforeSend();
         return { content: JSON.stringify({ status: 'ok', peer: resolved.agent_id, reply: reply.text.slice(0, 24_000) }) };
       } catch (err) {
+        if (err instanceof Error && err.message === 'p3394_channel_bridge_changed') {
+          return errResult('E_P3394_BINDING_UNAVAILABLE', 'Peer changed before sending.');
+        }
         return errResult('E_P3394_SEND_FAILED', p3394ErrorGuidance(err));
       }
     },

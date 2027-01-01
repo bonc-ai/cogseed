@@ -19,8 +19,9 @@
  * still run the original Main owners. A read gap is `unknown`, never ready.
  */
 import { safeId } from '../storage';
+import { descriptionLang, getCurrentLang } from '../i18n';
 import { getConversation } from './chats';
-import { listAgentAvailabilitySpecsForUser } from './agents';
+import { agentPrioritySource, listAgentAvailabilitySpecsForUser } from './agents';
 import { readAgentCreatorAdmission } from './agent-dispatch-policy';
 import { isPersonalBotAgentDefinition } from './personal_bot';
 import { supportsPersonalBotScopedCollaboration } from './personal_bot_collaboration';
@@ -54,6 +55,10 @@ export interface AssistantAvailabilityCapability {
 export interface AssistantAvailability {
   agentId: string;
   name: string;
+  /** The legacy picker uses the stable id when the spec lacks a name. */
+  nameIsIdFallback?: true;
+  description?: string;
+  source?: ReturnType<typeof agentPrioritySource>;
   kind: 'native' | 'external';
   /** Explanation only. The original send/queue/resume owners re-admit. */
   selectable: boolean;
@@ -193,6 +198,8 @@ export interface AvailabilityTransportFacts {
 
 export interface AssistantAvailabilityDeps {
   transport?: AvailabilityTransportFacts;
+  /** Internal exact-target admission, never supplied by the renderer. */
+  agentIds?: ReadonlySet<string>;
 }
 
 interface BridgeFacts {
@@ -422,7 +429,7 @@ async function candidateFor(
   if (context.space.state === 'unverifiable') reasons.add('unknown');
   else if (context.space.state === 'restricted' && (context.personalBot || !external)
     && !context.space.agents.has(agent.agent_id)) reasons.add('outside_space');
-  else if (context.scopedPersonalBot && !supportsPersonalBotScopedCollaboration(agent)) {
+  else if (context.scopedPersonalBot && !(await supportsPersonalBotScopedCollaboration(agent, context.spaceId))) {
     capability.permission = 'denied';
     reasons.add('permission_denied');
   }
@@ -434,9 +441,14 @@ async function candidateFor(
   const workspaceAssociable = context.ownerAgentId && context.space.state === 'restricted'
     && context.space.agents.has(context.ownerAgentId) && reasons.has('outside_space')
     && canAssociateWorkspaceAgent(record) && (external || capability.permission === 'not_required' || capability.permission === 'granted');
+  const description = descriptionLang(getCurrentLang()) === 'zh'
+    ? agent.description_zh || agent.description_en : agent.description_en || agent.description_zh;
   return {
     agentId: agent.agent_id,
     name: String(agent.name || agent.agent_id),
+    ...(!agent.name?.trim() ? { nameIsIdFallback: true as const } : {}),
+    source: agentPrioritySource(agent),
+    description: description || '',
     kind: external ? 'external' : 'native',
     selectable: ordered.length === 0,
     ...(workspaceAssociable ? { workspaceAssociable: true } : {}),
@@ -453,7 +465,7 @@ export async function listAssistantCollaborationAvailability(
   deps?: AssistantAvailabilityDeps,
 ): Promise<AssistantCollaborationAvailability> {
   if (!safeId(userId)) throw new Error('invalid user');
-  const records = await listAgentAvailabilitySpecsForUser(userId);
+  const records = await listAgentAvailabilitySpecsForUser(userId, deps?.agentIds ? { agentIds: deps.agentIds } : undefined);
   const resolved = await resolveContext(userId, context, records);
   const candidates = records
     .filter(record => isCollaborationCandidate(record.agent))

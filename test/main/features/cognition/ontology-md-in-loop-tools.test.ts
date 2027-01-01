@@ -365,4 +365,240 @@ describe('Harness Loop in-loop pointers, status, and direct ONTOLOGY.md editing'
       setInteractionBroadcast(null);
     }
   });
+
+  it('blocks conversational owner_only, allows Personal BOT cross-space personal creation, collapses single-step confirmation, and humanizes preview/summary text', async () => {
+    const uid = `u-ontmd-loop-${randomBytes(4).toString('hex')}`;
+    const { activateUser } = await import('../../../../src/main/features/users');
+    const { createPersonalAssistantForUser } = await import('../../../../src/main/features/agents');
+    const { createSpace } = await import('../../../../src/main/features/spaces');
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+    const { listOntologiesMd, readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const { respondInteraction, setInteractionBroadcast } = await import('../../../../src/main/features/chat_events/interaction-hub');
+    const { ontologyMdToolSchema } = await import('../../../../src/main/model/core-agent/ontology-md-tool-input');
+    const { createCognitionCreateTools } = await import('../../../../src/main/model/core-agent/cognition-create-tools');
+    const { createCognitionEditTools } = await import('../../../../src/main/model/core-agent/cognition-edit-tools');
+    const { createOntologyTools } = await import('../../../../src/main/model/core-agent/ontology-tools');
+    type OntologyMdLoopHost = import('../../../../src/main/features/cognition/ontology-md/edit-service').OntologyMdLoopHost;
+
+    // Tool schema clearly explains task vs owner_only.
+    const schema = ontologyMdToolSchema(true);
+    expect(schema.properties.access.description).toContain('task');
+    expect(schema.properties.access.description).toContain('owner_only');
+
+    activateUser(uid);
+    const bot = await createPersonalAssistantForUser(uid, { name: '个人助手', instructions: 'Test bot.' });
+    expect(bot?.agent_id).toBeTruthy();
+    const spaceRes = await createSpace(uid, { name: '研发协作空间', extra_agents: [bot!.agent_id] });
+    expect(spaceRes.ok).toBe(true);
+    const space = spaceRes.ok ? spaceRes.space : null;
+    expect(space?.space_id).toBeTruthy();
+    const otherSpaceRes = await createSpace(uid, { name: '另一工作空间', extra_agents: [bot!.agent_id] });
+    expect(otherSpaceRes.ok).toBe(true);
+    const otherSpace = otherSpaceRes.ok ? otherSpaceRes.space : null;
+
+    const botCid = 'conv-pbot-ws';
+    await createConversation(uid, {
+      conversationId: botCid,
+      title: 'Personal BOT Workspace Chat',
+      kind: 'normal',
+      spaceId: space!.space_id,
+      personalBotAgentId: bot!.agent_id,
+    });
+    const botMsgFile = conversationMessageFile(uid, botCid);
+
+    const plainWsCid = 'conv-plain-ws';
+    await createConversation(uid, {
+      conversationId: plainWsCid,
+      title: 'Non-personal-bot Workspace Chat',
+      kind: 'normal',
+      spaceId: space!.space_id,
+    });
+    const plainWsMsgFile = conversationMessageFile(uid, plainWsCid);
+
+    const makeBotHost = async (mid: string, taskText: string, overrides: Partial<OntologyMdLoopHost> = {}): Promise<OntologyMdLoopHost> => {
+      await appendJsonlAtomic(botMsgFile, { id: mid, from: 'user', to: [bot!.agent_id], text: taskText, ts: new Date().toISOString() });
+      return {
+        userId: uid,
+        cid: botCid,
+        turnId: `turn-${mid}`,
+        sourceMessageId: mid,
+        sourceMessageFromUser: true,
+        taskText,
+        allowOwnerOnly: false,
+        singleStepConfirmation: true,
+        ...overrides,
+      };
+    };
+
+    const modalDetails: string[] = [];
+    let decision: 'allow' | 'deny' = 'allow';
+    setInteractionBroadcast((owner, event) => {
+      const req = event as { type: string; interactionId: string; detail: string };
+      if (owner === uid && req.type === 'chat.interaction.requested') {
+        modalDetails.push(req.detail);
+        void Promise.resolve(decision).then(d => respondInteraction(req.interactionId, { decision: d }));
+      }
+    });
+
+    try {
+      // 1. allowOwnerOnly: false blocks conversational owner_only creation with a clear hint to use access: "task".
+      const ownerOnlyTool = createCognitionCreateTools(await makeBotHost('m-owner-only', '把这些偏好记住'))[0];
+      const ownerOnlyRes = await ownerOnlyTool.execute({
+        target: 'ontology',
+        reason: '尝试保存为仅本人可见',
+        ontologyMd: { operation: 'create_ontology', title: '私密偏好', access: 'owner_only' },
+      });
+      expect(ownerOnlyRes.isError).toBe(true);
+      const ownerOnlyPayload = JSON.parse(ownerOnlyRes.content as string);
+      expect(ownerOnlyPayload).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+      expect(ownerOnlyPayload.reason).toContain('task');
+      expect(modalDetails).toHaveLength(0);
+      expect(listOntologiesMd(uid)).toHaveLength(0);
+
+      // 2. Cross-space escalation to another workspace or project is strictly blocked.
+      const escalateTool = createCognitionCreateTools(await makeBotHost('m-escalate', '把偏好保存到别处'))[0];
+      const otherWsRes = await escalateTool.execute({
+        target: 'ontology',
+        reason: '跨工作空间越权尝试',
+        ontologyMd: { operation: 'create_ontology', title: '越权本体', scope: 'workspace', scopeId: otherSpace!.space_id },
+      });
+      expect(otherWsRes.isError).toBe(true);
+      expect(JSON.parse(otherWsRes.content as string)).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+
+      const otherProjRes = await escalateTool.execute({
+        target: 'ontology',
+        reason: '跨项目越权尝试',
+        ontologyMd: { operation: 'create_ontology', title: '越权项目本体', scope: 'project', scopeId: 'proj-forbidden' },
+      });
+      expect(otherProjRes.isError).toBe(true);
+      expect(JSON.parse(otherProjRes.content as string)).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+
+      const personalWithScopeIdRes = await escalateTool.execute({
+        target: 'ontology',
+        reason: '个人范围夹带 scopeId',
+        ontologyMd: { operation: 'create_ontology', title: '非法个人本体', scope: 'personal', scopeId: otherSpace!.space_id },
+      });
+      expect(personalWithScopeIdRes.isError).toBe(true);
+      expect(JSON.parse(personalWithScopeIdRes.content as string)).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+
+      // 3. Non-personal-bot workspace conversation CANNOT create scope: 'personal'.
+      await appendJsonlAtomic(plainWsMsgFile, { id: 'm-plain-ws', from: 'user', to: ['commander'], text: '记住个人偏好', ts: new Date().toISOString() });
+      const plainHost: OntologyMdLoopHost = {
+        userId: uid,
+        cid: plainWsCid,
+        turnId: 'turn-plain-ws',
+        sourceMessageId: 'm-plain-ws',
+        sourceMessageFromUser: true,
+        taskText: '记住个人偏好',
+        allowOwnerOnly: false,
+        singleStepConfirmation: true,
+      };
+      const plainWsTool = createCognitionCreateTools(plainHost)[0];
+      const plainPersonalRes = await plainWsTool.execute({
+        target: 'ontology',
+        reason: '非个人助手跨空间创建个人本体',
+        ontologyMd: { operation: 'create_ontology', title: '普通会话个人本体', scope: 'personal' },
+      });
+      expect(plainPersonalRes.isError).toBe(true);
+      expect(JSON.parse(plainPersonalRes.content as string)).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+      expect(modalDetails).toHaveLength(0);
+
+      // 4. Single-step confirmation on workspace create: user does NOT name title -> goes straight to single modal with humanized workspace name, no raw IDs.
+      decision = 'deny';
+      const wsCreateTool = createCognitionCreateTools(await makeBotHost('m-ws-create', '把这些汇报偏好记住'))[0];
+      const wsCreateInput = {
+        target: 'ontology',
+        reason: '保存当前空间汇报偏好',
+        ontologyMd: {
+          operation: 'create_ontology',
+          title: '空间汇报规范',
+          description: '当前工作空间汇报输出口径',
+          rules: [{ title: '结论先行', body: '汇报开头先放核心结论。' }],
+        },
+      };
+      const deniedWs = await wsCreateTool.execute(wsCreateInput);
+      expect(deniedWs.isError).toBe(true);
+      expect(JSON.parse(deniedWs.content as string)).toMatchObject({ status: 'blocked', code: 'not_authorized' });
+      expect(modalDetails).toHaveLength(1);
+      expect(modalDetails[0]).toContain('空间汇报规范');
+      expect(modalDetails[0]).toContain('仅当前工作空间「研发协作空间」生效');
+      expect(modalDetails[0]).toContain('允许助手读取');
+      expect(modalDetails[0]).toContain('结论先行');
+      expect(modalDetails[0]).not.toContain(space!.space_id);
+      expect(modalDetails[0]).not.toMatch(/\bont-[0-9a-f]+\b/);
+      expect(modalDetails[0]).not.toContain('owner_only');
+      expect(modalDetails[0]).not.toMatch(/\bworkspace\b/);
+      expect(listOntologiesMd(uid)).toHaveLength(0);
+
+      decision = 'allow';
+      const createdWs = JSON.parse((await wsCreateTool.execute(wsCreateInput)).content as string);
+      expect(createdWs).toMatchObject({ status: 'applied', version: 1, ruleCount: 1 });
+      const wsOntId = createdWs.ontologyId as string;
+      expect(readOntologyMd(uid, wsOntId)?.parsed.meta).toMatchObject({
+        scope: 'workspace',
+        scopeId: space!.space_id,
+        access: 'task',
+      });
+
+      // 5. Personal BOT workspace conversation CAN create scope: 'personal' (access: 'task'), gated by single confirmation showing personal cross-workspace label.
+      const personalCreateTool = createCognitionCreateTools(await makeBotHost('m-personal-cross', '把这条通用偏好跨工作空间记住'))[0];
+      const createdPersonal = JSON.parse((await personalCreateTool.execute({
+        target: 'ontology',
+        reason: '保存跨空间通用写作偏好',
+        ontologyMd: {
+          operation: 'create_ontology',
+          title: '跨空间写作偏好',
+          scope: 'personal',
+          access: 'task',
+          rules: [{ title: '简洁白话', body: '所有回复使用简洁白话中文。' }],
+        },
+      })).content as string);
+      expect(createdPersonal).toMatchObject({ status: 'applied', version: 1, ruleCount: 1 });
+      const personalDetail = modalDetails[modalDetails.length - 1];
+      expect(personalDetail).toContain('跨空间写作偏好');
+      expect(personalDetail).toContain('个人通用（跨所有工作空间生效）');
+      expect(personalDetail).toContain('允许助手读取');
+      expect(personalDetail).not.toContain(space!.space_id);
+      const personalOntId = createdPersonal.ontologyId as string;
+      const personalDoc = readOntologyMd(uid, personalOntId)!;
+      expect(personalDoc.parsed.meta.scope).toBe('personal');
+      expect(personalDoc.parsed.meta.scopeId).toBeUndefined();
+      expect(personalDoc.parsed.meta.access).toBe('task');
+
+      // Immediately readable in a different workspace via cognition_ontology_query!
+      const [otherWsQueryTool] = createOntologyTools({
+        userId: uid,
+        context: { workspaceId: otherSpace!.space_id, resolvedWorkspaceId: otherSpace!.space_id },
+      });
+      const crossRead = JSON.parse((await otherWsQueryTool.execute({ recordId: `md:${personalOntId}` })).content as string);
+      expect(crossRead).toMatchObject({ id: personalOntId, scope: 'personal', title: '跨空间写作偏好' });
+
+      // 6. Single-step upsert_rule without naming rule/ontology title in taskText -> single modal, humanized heading & applied summary (no raw ID / ONTOLOGY.md).
+      const editTool = createCognitionEditTools(await makeBotHost('m-ws-upsert', '把这条补充进去'))[0];
+      const upserted = JSON.parse((await editTool.execute({
+        reason: '补充风险提示规则',
+        ontologyMd: {
+          operation: 'upsert_rule',
+          ontologyId: wsOntId,
+          expectedVersion: 1,
+          title: '风险优先标注',
+          body: '存在阻塞风险时在摘要第一行标出。',
+        },
+      })).content as string);
+      expect(upserted).toMatchObject({ status: 'applied', ontologyId: wsOntId, version: 2, previousVersion: 1 });
+      expect(upserted.summary).toContain('「空间汇报规范」');
+      expect(upserted.summary).not.toContain(wsOntId);
+      expect(upserted.summary).not.toContain('ONTOLOGY.md');
+      const upsertDetail = modalDetails[modalDetails.length - 1];
+      expect(upsertDetail).toContain('「空间汇报规范」');
+      expect(upsertDetail).toContain('仅当前工作空间「研发协作空间」生效');
+      expect(upsertDetail).toContain('允许助手读取');
+      expect(upsertDetail).not.toContain(space!.space_id);
+      expect(upsertDetail).not.toContain(wsOntId);
+    } finally {
+      setInteractionBroadcast(null);
+    }
+  });
 });

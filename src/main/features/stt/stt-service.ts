@@ -274,7 +274,7 @@ export function stopSession(userId: string, sessionId: string): { text: string }
       s.final = typeof result.text === 'string' ? result.text : '';
     } catch {
       log.warn('stt final decode failed', { stage: 'final_decode', code: 'E_STT_FINAL_DECODE' });
-      s.final = s.partial;
+      throw new Error('stt final decode failed');
     }
   }
   log.info('stt session completed', {

@@ -1,4 +1,4 @@
-import type { RecallAbilityAssetScopePolicy } from '../recall/scope-policy';
+import type { RecallAbilityAssetScopePolicy } from './scope-policy';
 
 export type CognitionCandidateSource = 'personal_ontology';
 export type CognitionCandidateType = 'preference' | 'ontology' | 'rule' | 'experience' | 'skill_evolution';

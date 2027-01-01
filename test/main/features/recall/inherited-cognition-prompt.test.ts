@@ -4,11 +4,11 @@ import {
   buildInheritedCognitionPrompt,
   reuseRefsForTurn,
   truncatedByBudget,
-} from '../../../../src/main/features/recall/inherited-cognition-prompt';
+} from '../../../../src/main/features/cognition/inherited-cognition-prompt';
 import type {
   SelectedCognition,
   WithheldCognition,
-} from '../../../../src/main/features/recall/cognition-selection';
+} from '../../../../src/main/features/cognition/cognition-selection';
 
 function selected(overrides: Partial<SelectedCognition> & { id: string }): SelectedCognition {
   const { id, ...rest } = overrides;

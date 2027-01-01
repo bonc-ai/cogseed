@@ -270,25 +270,9 @@
   line-height: 1;
 }
 
-/* ── 配置表单 ── */
-.plugins-config-note {
-  margin: 0 0 10px;
-  font-size: var(--font-size-2);
-  line-height: 1.55;
-  color: var(--text-tertiary);
-}
-.plugins-config-status { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.plugins-config-summary { font-size: var(--font-size-caption); color: var(--text-secondary); }
-.plugins-config-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px 14px;
-}
-.plugins-config-actions { display: flex; gap: 8px; margin-top: 12px; }
-
-/* ── 教育平台连接（联合授权 / 本机授权 / 旧版密钥降级） ──
-   信息层级照大厂「已连接应用」页：状态 + 身份 + 能力摘要 + 操作 + 连接详情（折叠）
-   + 高级（折叠）。令牌一律不展示（掩码也不展示）。 */
+/* ── 教育平台连接（仅联合授权） ──
+   信息层级照大厂「已连接应用」页：状态 + 身份 + 能力摘要 + 操作 + 连接详情（折叠）。
+   平台地址由主进程内置并只读展示；令牌一律不展示（掩码也不展示）。 */
 .plugins-edu-connect {
   /* v7.1：去掉内嵌小卡片——卡片里再套一张卡是割裂感的主要来源 */
   border: 0;
@@ -296,6 +280,7 @@
   padding: 0;
   background: transparent;
 }
+.plugins-edu-alert { margin: 12px 0 0; }
 .plugins-detail-config { padding: 0 26px; }
 .plugins-edu-status-row {
   display: flex;
@@ -373,46 +358,23 @@
   border: 1px solid var(--line-default);
 }
 
-.plugins-edu-details,
-.plugins-config-advanced { margin-top: var(--space-3, 12px); }
-.plugins-edu-details > summary,
-.plugins-config-advanced > summary {
+.plugins-edu-details { margin-top: var(--space-3, 12px); }
+.plugins-edu-details > summary {
   cursor: pointer;
   font-size: var(--font-size-caption);
   color: var(--text-secondary);
   list-style: none;
 }
-.plugins-edu-details > summary::-webkit-details-marker,
-.plugins-config-advanced > summary::-webkit-details-marker { display: none; }
-.plugins-edu-details > summary::before,
-.plugins-config-advanced > summary::before { content: '▸ '; }
-.plugins-edu-details[open] > summary::before,
-.plugins-config-advanced[open] > summary::before { content: '▾ '; }
-.plugins-edu-details > summary:focus-visible,
-.plugins-config-advanced > summary:focus-visible {
+.plugins-edu-details > summary::-webkit-details-marker { display: none; }
+.plugins-edu-details > summary::before { content: '▸ '; }
+.plugins-edu-details[open] > summary::before { content: '▾ '; }
+.plugins-edu-details > summary:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--color-focus-halo);
   border-radius: var(--radius-xs, 4px);
 }
-.plugins-edu-details > summary:hover,
-.plugins-config-advanced > summary:hover { color: var(--text-heading); }
-.plugins-edu-details[open] > summary,
-.plugins-config-advanced[open] > summary { margin-bottom: var(--space-2, 8px); }
-
-.plugins-advanced-body {
-  border: 1px solid var(--line-default);
-  border-radius: var(--radius-card, 12px);
-  padding: var(--space-3, 12px) var(--space-4, 16px);
-  background: var(--surface-default);
-}
-.plugins-advanced-title {
-  margin: 0 0 6px;
-  font-size: var(--font-size-2);
-  font-weight: var(--font-weight-medium, 500);
-  color: var(--text-secondary);
-}
-.plugins-advanced-actions { margin-top: 10px; }
-.plugins-advanced-diag { margin: 10px 0 0; font-size: var(--font-size-1); color: var(--text-tertiary); }
+.plugins-edu-details > summary:hover { color: var(--text-heading); }
+.plugins-edu-details[open] > summary { margin-bottom: var(--space-2, 8px); }
 
 /* 技术详情（对话可用命令）：默认折叠，避免把插件页做成开发控制台。 */
 .plugins-detail-tech { border-top: 1px solid var(--border-soft); padding-top: 14px; }

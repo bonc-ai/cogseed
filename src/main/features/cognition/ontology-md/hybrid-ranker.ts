@@ -1,5 +1,5 @@
 /**
- * P3-1 Hybrid retrieval & ranking for Markdown-first `ONTOLOGY.md`.
+ * Hybrid retrieval & ranking for Markdown-first `ONTOLOGY.md`.
  *
  * Implements:
  *   - CJK bigram + word tokenization + Okapi BM25 (`computeBm25Scores`)
@@ -9,17 +9,75 @@
  *   - Strictly synchronous `rankOntologyMdItemsSync` (zero IO / zero async) for `query.ts` & `standing.ts`
  *   - Async `rankOntologyMdItemsHybrid` (BM25 + embeddings + RRF + graph diffusion + MMR) with deterministic fallback
  *
- * §3.1 Guardrail ②: callers MUST run deterministic scope filtering (`ontologyMdVisibleToTask` /
+ * Permission-first guardrail: callers MUST run deterministic scope filtering (`ontologyMdVisibleToTask` /
  * `visibleForInventory`) BEFORE calling these rankers, and these rankers additionally enforce
  * `visibleDocIds` bounds so graph diffusion never crosses into `owner_only` or mismatched scopes.
  */
-import { cosineScore, embedForDedup } from '../../recall/similarity';
+import { createHash } from 'node:crypto';
+import { embedTexts as embedTextsViaWorker } from '../../kb_embed';
+import { cosineScore, embedForDedup } from '../similarity';
 import { classifyWikiTarget, extractWikiLinks, type OntologyMdDocument } from './model';
 
 export const RRF_DEFAULT_K = 60;
 export const DEFAULT_BM25_K1 = 1.2;
 export const DEFAULT_BM25_B = 0.75;
 export const DEFAULT_MMR_LAMBDA = 0.7;
+/**
+ * Calibrated default cosine threshold for `bge-small-zh-v1.5` Chinese / mixed-CJK
+ * paraphrase queries: captures ~95%+ genuine paraphrases (>= 0.50) while rejecting
+ * unrelated queries (~0.25–0.47).
+ */
+export const DEFAULT_MIN_SEMANTIC_SCORE = 0.5;
+/**
+ * Higher cosine floor for pure-ASCII query vs pure-ASCII candidate (zero CJK in
+ * both) when using the default Chinese-first `bge-small-zh-v1.5` embedder, whose
+ * compressed Latin subspace otherwise scores unrelated English strings at ~0.50–0.62.
+ */
+export const DEFAULT_PURE_ASCII_MIN_SEMANTIC_SCORE = 0.72;
+export const DEFAULT_SEMANTIC_TIMEOUT_MS = 10_000;
+export const DEFAULT_MAX_SEMANTIC_CANDIDATES = 128;
+
+const HAS_CJK_RE = /[\u4e00-\u9fff]/;
+const HYBRID_EMBED_BATCH_SIZE = 32;
+const HYBRID_EMBED_CACHE_MAX = 500;
+
+const hybridEmbedCache = new Map<string, number[]>();
+const hybridEmbedDimensions = new Map<string, number>();
+
+function hybridEmbedCacheKey(
+  userId: string,
+  text: string,
+  dimensions = hybridEmbedDimensions.get(userId) || 0,
+): string {
+  return `${userId}\n${dimensions}\n${createHash('sha256').update(text).digest('hex')}`;
+}
+
+function hybridCacheGet(userId: string, text: string): number[] | undefined {
+  const key = hybridEmbedCacheKey(userId, text);
+  const hit = hybridEmbedCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU recency in O(1) via Map insertion order.
+  hybridEmbedCache.delete(key);
+  hybridEmbedCache.set(key, hit);
+  return hit;
+}
+
+function hybridCacheSet(userId: string, text: string, vector: number[]): void {
+  hybridEmbedDimensions.set(userId, vector.length);
+  const key = hybridEmbedCacheKey(userId, text, vector.length);
+  if (hybridEmbedCache.has(key)) hybridEmbedCache.delete(key);
+  else if (hybridEmbedCache.size >= HYBRID_EMBED_CACHE_MAX) {
+    const oldest = hybridEmbedCache.keys().next().value;
+    if (oldest !== undefined) hybridEmbedCache.delete(oldest);
+  }
+  hybridEmbedCache.set(key, vector);
+}
+
+/** Clear the hybrid candidate embedding LRU (mainly for tests). */
+export function clearHybridEmbedCacheForTest(): void {
+  hybridEmbedCache.clear();
+  hybridEmbedDimensions.clear();
+}
 
 const STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'in', 'is',
@@ -226,7 +284,7 @@ function normalizeHubKey(rawTarget: string, visibleDocIds: ReadonlySet<string>):
   if (!target) return null;
   if (targetKind === 'ontology') {
     const docPart = target.split('#')[0].split('/')[0].trim();
-    // §3.1 Guardrail ②: never construct or traverse hubs targeting non-visible ontologies.
+    // Permission-first guardrail: never construct or traverse hubs targeting non-visible ontologies.
     if (!docPart || !visibleDocIds.has(docPart)) return null;
     return { key: `ontology:${docPart.toLowerCase()}`, label: docPart };
   }
@@ -453,6 +511,7 @@ export function mmrSelect<T extends MmrCandidate>(
 
   const selected: T[] = [];
   const remaining = [...sorted];
+  const maxSimById = new Map<string, number>();
   let usedChars = 0;
 
   while (selected.length < maxItems && remaining.length > 0) {
@@ -466,11 +525,7 @@ export function mmrSelect<T extends MmrCandidate>(
         continue;
       }
       const rel = normRel(cand.score);
-      let maxSim = 0;
-      for (const picked of selected) {
-        const sim = pairSimilarity(cand, picked);
-        if (sim > maxSim) maxSim = sim;
-      }
+      const maxSim = maxSimById.get(cand.id) ?? 0;
       const mmr = selected.length === 0
         ? rel
         : lambda * rel - (1 - lambda) * maxSim;
@@ -485,26 +540,38 @@ export function mmrSelect<T extends MmrCandidate>(
     const [chosen] = remaining.splice(bestIdx, 1);
     selected.push(chosen);
     usedChars += chosen.charCost ?? chosen.text.length;
+    maxSimById.delete(chosen.id);
+
+    if (selected.length < maxItems && remaining.length > 0) {
+      for (const cand of remaining) {
+        const sim = pairSimilarity(cand, chosen);
+        const prev = maxSimById.get(cand.id) ?? 0;
+        if (sim > prev) maxSimById.set(cand.id, sim);
+      }
+    }
   }
 
   return selected;
 }
 
-export interface HybridRankOptions {
+export interface HybridRankOptions<T extends HybridRankCandidate = HybridRankCandidate> {
   query: string;
   queries?: readonly string[];
-  /** Visible documents only — caller MUST enforce §3.1 scope filtering beforehand. */
+  /** Visible documents only — caller MUST enforce deterministic scope filtering beforehand. */
   visibleDocs?: readonly OntologyMdDocument[];
   /** Explicit visible doc IDs (defaults to `visibleDocs` IDs when provided). */
   visibleDocIds?: ReadonlySet<string>;
   maxItems?: number;
   maxTotalChars?: number;
+  maxSemanticCandidates?: number;
   mmrLambda?: number;
   enableMmr?: boolean;
   enableGraphDiffusion?: boolean;
   rrfK?: number;
   /** When true, keeps items even if query scores are zero (e.g. L1 standing diversity pruning). */
   includeUnmatched?: boolean;
+  /** Optional hook receiving all matched candidates before `maxItems` / MMR pruning. */
+  onBeforePrune?: (matched: readonly HybridRankedItem<T>[]) => void;
 }
 
 export interface HybridRankedItem<T extends HybridRankCandidate = HybridRankCandidate> {
@@ -536,7 +603,7 @@ function finalizeRanking<T extends HybridRankCandidate>(
   bm25Scores: ReadonlyMap<string, number>,
   semanticScores: ReadonlyMap<string, number>,
   graphScores: ReadonlyMap<string, number>,
-  options: HybridRankOptions,
+  options: HybridRankOptions<T>,
   vectors?: ReadonlyMap<string, number[]>,
 ): HybridRankedItem<T>[] {
   const rrfLists: RrfInputList[] = [
@@ -606,6 +673,7 @@ function finalizeRanking<T extends HybridRankCandidate>(
   }
 
   combined.sort((a, b) => b.score - a.score || a.item.id.localeCompare(b.item.id));
+  options.onBeforePrune?.(combined);
 
   const maxItems = options.maxItems ?? combined.length;
   if (options.enableMmr === false) {
@@ -642,15 +710,15 @@ function finalizeRanking<T extends HybridRankCandidate>(
 }
 
 /**
- * Strictly synchronous P3-1 ranking: BM25 + 1–2 hop visible wikilink graph diffusion + MMR.
+ * Strictly synchronous hybrid ranking: BM25 + 1–2 hop visible wikilink graph diffusion + MMR.
  * Performs zero IO and zero async calls (safe for synchronous `query.ts` & `standing.ts`).
  */
 export function rankOntologyMdItemsSync<T extends HybridRankCandidate>(
   candidates: readonly T[],
-  options: HybridRankOptions,
+  options: HybridRankOptions<T>,
 ): HybridRankedItem<T>[] {
   const visibleDocIds = resolveVisibleDocSet(candidates, options);
-  // §3.1 Guardrail ②: discard any item outside visibleDocIds before ranking/diffusion.
+  // Permission-first guardrail: discard any item outside visibleDocIds before ranking/diffusion.
   const scoped = candidates.filter((c) => visibleDocIds.has(c.docId));
   if (!scoped.length) return [];
 
@@ -671,24 +739,53 @@ export function rankOntologyMdItemsSync<T extends HybridRankCandidate>(
   return finalizeRanking(scoped, bm25Scores, new Map(), graphScores, options);
 }
 
-export interface HybridAsyncRankOptions extends HybridRankOptions {
+export interface HybridAsyncRankOptions<T extends HybridRankCandidate = HybridRankCandidate> extends HybridRankOptions<T> {
   userId?: string;
   embedTexts?: (texts: readonly string[]) => Promise<Array<number[] | null>>;
   useDefaultEmbedder?: boolean;
   minSemanticScore?: number;
+  signal?: AbortSignal;
+  semanticTimeoutMs?: number;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve(null);
+  }
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) resolve(null);
+        else reject(err);
+      },
+    );
+  });
+}
+
+function isValidVector(vec: unknown): vec is number[] {
+  return Array.isArray(vec) && vec.length > 0;
 }
 
 /**
- * Full async P3-1 hybrid ranking: BM25 + Embedding cosine similarity + RRF (k=60) +
+ * Full async hybrid ranking: BM25 + Embedding cosine similarity + RRF (k=60) +
  * 1–2 hop visible wikilink graph diffusion + MMR, with deterministic fallback when embeddings
  * are unavailable.
  */
 export async function rankOntologyMdItemsHybrid<T extends HybridRankCandidate>(
   candidates: readonly T[],
-  options: HybridAsyncRankOptions,
+  options: HybridAsyncRankOptions<T>,
 ): Promise<HybridRankResult<T>> {
   const visibleDocIds = resolveVisibleDocSet(candidates, options);
-  // §3.1 Guardrail ②: discard any item outside visibleDocIds before embedding, ranking, or diffusion.
+  // Permission-first guardrail: discard any item outside visibleDocIds before embedding, ranking, or diffusion.
   const scoped = candidates.filter((c) => visibleDocIds.has(c.docId));
   if (!scoped.length) return { items: [], semanticDegraded: false };
 
@@ -696,50 +793,160 @@ export async function rankOntologyMdItemsHybrid<T extends HybridRankCandidate>(
   const primaryQuery = queries.join(' ').trim();
   const bm25Scores = computeBm25Scores(scoped, queries);
 
+  const maxSemanticCandidates = options.maxSemanticCandidates !== undefined
+    ? Math.max(0, Math.floor(options.maxSemanticCandidates))
+    : DEFAULT_MAX_SEMANTIC_CANDIDATES;
+  const semanticCandidates: T[] = scoped.length <= maxSemanticCandidates
+    ? [...scoped]
+    : scoped
+        .map((cand, index) => ({
+          cand,
+          index,
+          bm25: bm25Scores.get(cand.id) ?? 0,
+          base: cand.baseScore ?? 0,
+        }))
+        .sort((a, b) => {
+          const aLex = a.bm25 > 0 ? 1 : 0;
+          const bLex = b.bm25 > 0 ? 1 : 0;
+          if (aLex !== bLex) return bLex - aLex;
+          if (a.bm25 !== b.bm25) return b.bm25 - a.bm25;
+          if (a.base !== b.base) return b.base - a.base;
+          return a.index - b.index;
+        })
+        .slice(0, maxSemanticCandidates)
+        .map((entry) => entry.cand);
+
   const semanticScores = new Map<string, number>();
   const vectors = new Map<string, number[]>();
   let semanticDegraded = false;
-  const minSemanticScore = options.minSemanticScore ?? 0.5;
+  const minSemanticScore = options.minSemanticScore ?? DEFAULT_MIN_SEMANTIC_SCORE;
+  const usingDefaultZhEmbedder = !options.embedTexts && Boolean(options.userId) && options.useDefaultEmbedder !== false;
+  const queryHasCjk = HAS_CJK_RE.test(primaryQuery);
 
-  if (primaryQuery) {
+  if (primaryQuery && semanticCandidates.length > 0 && (options.embedTexts || usingDefaultZhEmbedder)) {
+    const timeoutMs = options.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS;
+    const timeoutController = timeoutMs > 0 ? new AbortController() : null;
+    const timer = timeoutController
+      ? setTimeout(() => timeoutController.abort(), timeoutMs)
+      : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const combinedSignal = options.signal && timeoutController
+      ? AbortSignal.any([options.signal, timeoutController.signal])
+      : (options.signal ?? timeoutController?.signal);
+    let stopped = false;
+
     try {
-      let queryVec: number[] | null = null;
-      const candVecs: Array<number[] | null> = [];
-
-      if (options.embedTexts) {
-        const all = await options.embedTexts([primaryQuery, ...scoped.map((c) => c.text)]);
-        queryVec = all[0] ?? null;
-        for (let i = 0; i < scoped.length; i += 1) {
-          candVecs.push(all[i + 1] ?? null);
-        }
-      } else if (options.userId && options.useDefaultEmbedder !== false) {
-        queryVec = await embedForDedup(options.userId, primaryQuery);
-        if (queryVec) {
-          for (const c of scoped) {
-            candVecs.push(await embedForDedup(options.userId, c.text));
-          }
-        }
-      }
-
-      if (!queryVec) {
-        semanticDegraded = Boolean(options.embedTexts || (options.userId && options.useDefaultEmbedder !== false));
+      if (combinedSignal?.aborted) {
+        semanticDegraded = true;
       } else {
-        let measured = 0;
-        for (let i = 0; i < scoped.length; i += 1) {
-          const vec = candVecs[i];
-          if (!vec) continue;
-          const cos = cosineScore(queryVec, vec);
-          if (!Number.isFinite(cos)) continue;
-          measured += 1;
-          vectors.set(scoped[i].id, vec);
-          if (cos >= minSemanticScore) {
-            semanticScores.set(scoped[i].id, cos);
+        let queryVec: number[] | null = null;
+        const candVecs: Array<number[] | null> = [];
+
+        if (options.embedTexts) {
+          const all = await raceWithAbort(
+            options.embedTexts([primaryQuery, ...semanticCandidates.map((c) => c.text)]),
+            combinedSignal,
+          );
+          if (all && !stopped && !combinedSignal?.aborted) {
+            queryVec = isValidVector(all[0]) ? all[0] : null;
+            for (let i = 0; i < semanticCandidates.length; i += 1) {
+              const v = all[i + 1];
+              candVecs.push(isValidVector(v) ? v : null);
+            }
+          }
+        } else if (usingDefaultZhEmbedder && options.userId) {
+          // Bundled `fast-bge-small-zh-v1.5` uses an uncased Chinese WordPiece vocab with
+          // `do_lower_case: false`, so uppercase ASCII tokens collapse to `[UNK]`. Lowercasing
+          // leaves CJK untouched while fixing ASCII/mixed-case embeddings.
+          const userId = options.userId;
+          const normQuery = primaryQuery.toLowerCase();
+          const rawQueryVec = await raceWithAbort(
+            embedForDedup(userId, normQuery, combinedSignal),
+            combinedSignal,
+          );
+          queryVec = isValidVector(rawQueryVec) ? rawQueryVec : null;
+          if (queryVec && !stopped && !combinedSignal?.aborted) {
+            const candNormTexts = semanticCandidates.map((c) => c.text.toLowerCase());
+            const uniqueList = [...new Set(candNormTexts)];
+            const embeddedByText = new Map<string, number[] | null>();
+            const uncached: string[] = [];
+
+            for (const text of uniqueList) {
+              if (text === normQuery) {
+                embeddedByText.set(text, queryVec);
+                continue;
+              }
+              const cached = hybridCacheGet(userId, text);
+              if (cached && cached.length === queryVec.length) {
+                embeddedByText.set(text, cached);
+              } else {
+                uncached.push(text);
+              }
+            }
+
+            // Batch uncached candidates in chunks of <= 32 via `embedTexts`.
+            // Pad any 1-item chunk with `normQuery` so every candidate call has `texts.length >= 2`,
+            // preserving `kb_embed.ts`'s worker-only guard (no main-thread fallback on worker failure).
+            for (let offset = 0; offset < uncached.length; offset += HYBRID_EMBED_BATCH_SIZE) {
+              if (stopped || combinedSignal?.aborted) break;
+              const chunk = uncached.slice(offset, offset + HYBRID_EMBED_BATCH_SIZE);
+              const padded = chunk.length === 1;
+              const batch = padded ? [normQuery, chunk[0]] : chunk;
+              const rawVecs = await raceWithAbort(
+                embedTextsViaWorker(batch, combinedSignal ? { signal: combinedSignal } : {}),
+                combinedSignal,
+              );
+              if (!rawVecs || stopped || combinedSignal?.aborted) {
+                semanticDegraded = true;
+                break;
+              }
+              const vecStart = padded ? 1 : 0;
+              for (let i = 0; i < chunk.length; i += 1) {
+                const vec = rawVecs[vecStart + i];
+                const valid = isValidVector(vec) ? vec : null;
+                embeddedByText.set(chunk[i], valid);
+                if (valid) hybridCacheSet(userId, chunk[i], valid);
+              }
+            }
+
+            if (!stopped && !combinedSignal?.aborted && !semanticDegraded) {
+              for (const text of candNormTexts) {
+                candVecs.push(embeddedByText.get(text) ?? null);
+              }
+            }
           }
         }
-        if (measured === 0) semanticDegraded = true;
+
+        if (stopped || combinedSignal?.aborted || !queryVec || semanticDegraded) {
+          semanticDegraded = true;
+        } else {
+          let measured = 0;
+          for (let i = 0; i < semanticCandidates.length; i += 1) {
+            const vec = candVecs[i];
+            if (!vec || vec.length !== queryVec.length) continue;
+            const cos = cosineScore(queryVec, vec);
+            if (!Number.isFinite(cos)) continue;
+            measured += 1;
+            vectors.set(semanticCandidates[i].id, vec);
+            const effectiveThreshold = usingDefaultZhEmbedder
+              && options.minSemanticScore === undefined
+              && !queryHasCjk
+              && !HAS_CJK_RE.test(semanticCandidates[i].text)
+              ? Math.max(minSemanticScore, DEFAULT_PURE_ASCII_MIN_SEMANTIC_SCORE)
+              : minSemanticScore;
+            if (cos >= effectiveThreshold) {
+              semanticScores.set(semanticCandidates[i].id, cos);
+            }
+          }
+          if (measured === 0) semanticDegraded = true;
+        }
       }
     } catch {
       semanticDegraded = true;
+    } finally {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      timeoutController?.abort();
     }
   }
 

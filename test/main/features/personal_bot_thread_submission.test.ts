@@ -88,7 +88,7 @@ async function createPersonalConversation(agentId: string, spaceId?: string | nu
 
 async function createMarkedDefault(agentId: string) {
   const chats = await import('../../../src/main/features/chats');
-  return chats.ensurePersonalBotConversation(UID, agentId, null, { requireExplicitDefault: true });
+  return chats.ensurePersonalBotConversation(UID, agentId, null, {});
 }
 
 function submissionClaim(
@@ -328,6 +328,116 @@ describe('T03 request pin, lifecycle admission and full-payload conflict', () =>
     })).rejects.toThrow(/attachment.*changed/i);
   });
 
+  it('pins the current main conversation over older imported history and refuses a stale destination before pinning or replay', async () => {
+    const mod = requireAdapter();
+    const agentId = await createAssistant('独立会话');
+    const spaceId = await createSpaceWithAgent(agentId);
+    const previous = await createPersonalConversation(agentId, spaceId);
+    const { openPersonalBotConversation } = await import('../../../src/main/features/personal_bot');
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2000 });
+    const current = await createPersonalConversation(agentId, spaceId).finally(() => vi.useRealTimers());
+    const opened = await openPersonalBotConversation(UID, { agentId, mode: 'new', spaceId });
+    expect(opened.conversation_id).toBe(current.conversation_id);
+    const oldCid = previous.conversation_id;
+    expect(opened.conversation_id).not.toBe(oldCid);
+    const request = { requestId: 'req-open-new', target: { kind: 'new-work' as const, assistantId: agentId, spaceId }, content: 'first message' };
+    const stale = { ...request, expectedCid: oldCid };
+    await expect(mod.pinPersonalBotThreadSubmission(UID, stale)).rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CHANGED' });
+    const pinned = await mod.pinPersonalBotThreadSubmission(UID, { ...request, expectedCid: opened.conversation_id });
+    expect(pinned.cid).toBe(opened.conversation_id);
+    await expect(mod.pinPersonalBotThreadSubmission(UID, stale)).rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CHANGED' });
+  });
+
+  it('resumes the selected session without redirecting to newer work, including on replay and dispatch', async () => {
+    const mod = requireAdapter();
+    const assistantId = await createAssistant('原会话');
+    const { listPersonalBotSessions } = await import('../../../src/main/features/personal_bot');
+    const spaceId = await createSpaceWithAgent(assistantId);
+    const cid = (await createPersonalConversation(assistantId, spaceId)).conversation_id;
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3000 });
+    const latest = await createPersonalConversation(assistantId, spaceId).finally(() => vi.useRealTimers());
+    const target = { kind: 'resume-session', assistantId, spaceId, cid };
+    const request = { requestId: 'resume-original', target, content: '接着上次聊' };
+    expect((await listPersonalBotSessions(UID, assistantId))[0].conversation_id).toBe(latest.conversation_id);
+    const receipt = await mod.pinPersonalBotThreadSubmission(UID, request);
+    expect(receipt).toMatchObject({ cid, target, created: false });
+    await expect(mod.pinPersonalBotThreadSubmission(UID, request)).resolves.toEqual(receipt);
+    await expect(mod.readPersonalBotThreadSubmission(UID, request.requestId)).resolves.toMatchObject({ cid, target });
+    await expect(mod.pinPersonalBotThreadSubmission(UID, { ...request, target: { ...target, cid: latest.conversation_id } }))
+      .rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CONFLICT' });
+    const payload = { cid, text: request.content };
+    const verify = await mod.capturePersonalBotThreadDispatch(UID, request.requestId, payload);
+    expect(verify()).toBe(true);
+    await expect(mod.capturePersonalBotThreadDispatch(UID, request.requestId, { ...payload, cid: latest.conversation_id }))
+      .rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CONFLICT' });
+    await mutateStoredConversation(cid, { deleted_at: new Date().toISOString() });
+    expect(() => verify()).toThrow();
+    await expect(mod.pinPersonalBotThreadSubmission(UID, request)).rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_SOURCE_INVALID' });
+  });
+
+  it('never creates or retargets a session for a missing, unscoped, foreign or invalid resume request', async () => {
+    const mod = requireAdapter();
+    const assistantId = await createAssistant('历史归属');
+    const { listPersonalBotSessions } = await import('../../../src/main/features/personal_bot');
+    const legacy = await createPersonalConversation(assistantId);
+    const foreign = await createMarkedDefault(await createAssistant('其他助手'));
+    const scoped = await createPersonalConversation(assistantId, await createSpaceWithAgent(assistantId));
+    const before = await listPersonalBotSessions(UID, assistantId);
+    expect(before.find(row => row.conversation_id === legacy.conversation_id)?.resumable).toBeUndefined();
+    expect(before.find(row => row.conversation_id === scoped.conversation_id)?.resumable).toBe(true);
+    for (const cid of ['missing-session', legacy.conversation_id, foreign.conversation.conversation_id, scoped.conversation_id, '../bad']) {
+      const request = { requestId: 'invalid-resume', target: { kind: 'resume-session', assistantId, spaceId: null, cid }, content: 'should fail' };
+      await expect(mod.pinPersonalBotThreadSubmission(UID, request)).rejects.toMatchObject({
+        code: cid === '../bad' ? 'E_PERSONAL_BOT_THREAD_INVALID_TARGET' : 'E_PERSONAL_BOT_THREAD_SOURCE_INVALID',
+      });
+    }
+    expect(await mod.readPersonalBotThreadSubmission(UID, 'invalid-resume')).toBeNull();
+    expect(await listPersonalBotSessions(UID, assistantId)).toEqual(before);
+  });
+
+  it('rejects attempts to choose another same-space history before pinning and on replay', async () => {
+    const agentId = await createAssistant('同空间助手');
+    const spaceId = await createSpaceWithAgent(agentId);
+    const { openPersonalBotConversation } = await import('../../../src/main/features/personal_bot');
+    const target = { kind: 'new-work' as const, assistantId: agentId, spaceId };
+    const request = { requestId: 'req-same-space', target, content: 'a scoped message' };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const a = await createPersonalConversation(agentId, spaceId);
+      const b = await createPersonalConversation(agentId, spaceId);
+      const [main, other] = [a.conversation_id, b.conversation_id].sort();
+      const stale = { ...request, expectedCid: other };
+      await expect(adapter.pinPersonalBotThreadSubmission(UID, stale)).rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CHANGED' });
+      const opened = await openPersonalBotConversation(UID, { agentId, mode: 'new', spaceId });
+      expect(opened.conversation_id).toBe(main);
+      const outside = await openPersonalBotConversation(UID, { agentId, spaceId: null });
+      await expect(adapter.pinPersonalBotThreadSubmission(UID, { ...request, expectedCid: outside.conversation_id }))
+        .rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CHANGED' });
+      const pinned = await adapter.pinPersonalBotThreadSubmission(UID, { ...request, expectedCid: main });
+      expect(pinned.cid).toBe(main);
+      await expect(adapter.pinPersonalBotThreadSubmission(UID, stale)).rejects.toMatchObject({ code: 'E_PERSONAL_BOT_THREAD_CHANGED' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares one durable destination between concurrent first sends and a legacy open', async () => {
+    const assistantId = await createAssistant('双窗口');
+    const spaceId = await createSpaceWithAgent(assistantId);
+    const { openPersonalBotConversation } = await import('../../../src/main/features/personal_bot');
+    const target = { kind: 'new-work' as const, assistantId, spaceId };
+    const send = (requestId: string) => adapter.pinPersonalBotThreadSubmission(UID, { requestId, target, content: requestId });
+    const [one, two, opened] = await Promise.all([
+      send('first-window'), send('other-window'), openPersonalBotConversation(UID, { agentId: assistantId, spaceId, mode: 'new' }),
+    ]);
+    expect([one.cid, two.cid]).toEqual([opened.conversation_id, opened.conversation_id]);
+    expect([one.created, two.created, opened.created].filter(Boolean)).toHaveLength(1);
+    expect((await send('first-window')).created).toBe(false);
+    const chats = await import('../../../src/main/features/chats');
+    await chats.createConversation(UID, { agentId: assistantId, personalBotAgentId: assistantId, spaceId, originAutoTaskId: 'routine' });
+    expect((await send('after-routine')).cid).toBe(one.cid);
+  });
+
   it('reuses the first marked default cid and ignores a later strict-eligible segment', async () => {
     const mod = requireAdapter();
     const agentId = await createAssistant('路由 助手');
@@ -358,6 +468,7 @@ describe('T03 request pin, lifecycle admission and full-payload conflict', () =>
     const replay = await mod.pinPersonalBotThreadSubmission(UID, request);
     expect(replay).toMatchObject({ cid: marked.conversation.conversation_id, created: false });
     expect(replay.fingerprint).toBe(first.fingerprint);
+    expect((await mod.pinPersonalBotThreadSubmission(UID, { ...request, requestId: 'req-pin-2' })).cid).toBe(first.cid);
   });
 
   it('conflicts on the same request key for target, text, attachments, references, selections, recipient, members, mentions and execution config', async () => {
@@ -976,14 +1087,18 @@ describe('composer batch', () => {
   }
 
   let activeCid: string | undefined;
+  function listPinFiles(dir: string): string[] {
+    return fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.endsWith('.json') && !name.startsWith('.')) : [];
+  }
+
   async function dispatch(request: Awaited<ReturnType<typeof setup>>) {
     const group = await import('../../../src/main/features/group_chat');
-    const recall = await import('../../../src/main/features/recall/context-projection');
+    const pinned = await import('../../../src/main/features/cognition/pinned-context');
     const { cid } = await adapter.pinPersonalBotThreadSubmission(UID, request);
     activeCid = cid;
     const wire = { cid, text: request.content, submit_request_id: request.requestId, composer_references: request.composerReferences };
     const isCurrent = await adapter.capturePersonalBotThreadDispatch(UID, request.requestId, wire);
-    return { cid, group, recall, send: () => group.send({ userId: UID, ...wire, isCurrent }) };
+    return { cid, group, pinned, send: () => group.send({ userId: UID, ...wire, isCurrent }) };
   }
 
   it('binds all references to the request before dispatch and rejects duplicates and overflow', async () => {
@@ -1000,10 +1115,11 @@ describe('composer batch', () => {
   it('rejects a missing last asset without leaving a claim or a partial projection', async () => {
     const request = await setup(2);
     request.composerReferences.push({ kind: 'asset', source: 'missing' });
-    const { send, group, recall, cid } = await dispatch(request);
+    const { send, group, pinned, cid } = await dispatch(request);
     expect(await send()).toMatchObject({ ok: false, error: 'E_COMPOSER_REFERENCE_INVALID' });
     expect(await group._readSubmitClaimStrict(UID, cid, request.requestId)).toBeNull();
-    expect(await recall.listAllContextProjections(UID)).toEqual([]);
+    expect(await pinned.listConversationPinnedAssets(UID, cid)).toEqual([]);
+    expect(listPinFiles(pinned.pinnedContextDir(UID))).toEqual([]);
   });
 
   it('rejects an existing attachment in another space without publishing the valid asset', async () => {
@@ -1024,14 +1140,15 @@ describe('composer batch', () => {
     fs.writeFileSync(file, JSON.stringify({ id: 'msg-old', from: 'user', to: [request.target.assistantId],
       ts: new Date().toISOString(), text: 'budget', attachments: ['budget.xlsx'] }) + '\n');
     request.composerReferences.push({ kind: 'artifact', source: from, name: 'budget.xlsx' });
-    const { send, recall } = await dispatch(request);
+    const { send, pinned, cid } = await dispatch(request);
     expect(await send()).toMatchObject({ ok: false, error: 'E_COMPOSER_REFERENCE_INVALID' });
-    expect(await recall.listAllContextProjections(UID)).toEqual([]);
+    expect(await pinned.listConversationPinnedAssets(UID, cid)).toEqual([]);
+    expect(listPinFiles(pinned.pinnedContextDir(UID))).toEqual([]);
   });
 
   it('keeps a staged batch invisible when append fails and reconciles only its original message', async () => {
     const request = await setup(2);
-    const { cid, recall, send } = await dispatch(request);
+    const { cid, pinned, send } = await dispatch(request);
     const { conversationMessageFile } = await import('../../../src/main/util/project-layout');
     const file = conversationMessageFile(UID, cid);
     const append = fs.promises.appendFile;
@@ -1046,16 +1163,14 @@ describe('composer batch', () => {
     syncBuiltinESMExports();
     try {
       expect(await send()).toMatchObject({ ok: false, error: 'simulated append failure' });
-      expect(await recall.listAllContextProjections(UID)).toEqual([]);
+      expect(await pinned.listConversationPinnedAssets(UID, cid)).toEqual([]);
     } finally { fault.mockRestore(); syncBuiltinESMExports(); }
     expect(await send()).toMatchObject({ ok: true });
-    const { projectionIdsForConversation } = await import('../../../src/main/features/recall/prompt-injection');
-    const ids = await projectionIdsForConversation(UID, cid);
-    expect(ids).toHaveLength(1);
-    expect(await recall.readContextProjection(UID, ids[0])).toMatchObject({ status: 'confirmed' });
-    expect(await recall.listUserPinnedAssets(UID, cid)).toHaveLength(2);
-    const { buildConfirmedProjectionPromptContext } = await import('../../../src/main/features/recall/prompt-injection');
-    const context = await buildConfirmedProjectionPromptContext(UID, cid, {
+    const listed = await pinned.listConversationPinnedAssets(UID, cid);
+    expect(listed).toHaveLength(2);
+    const pinId = listed[0].projectionId;
+    expect(await pinned.readPinnedContext(UID, pinId)).toMatchObject({ status: 'confirmed' });
+    const context = await pinned.resolveConversationPinnedContext(UID, cid, {
       agentId: request.target.assistantId, workspaceId: request.target.spaceId,
     });
     expect(context.citations.map(c => c.assetId)).toEqual(request.composerReferences.map(r => r.source));
@@ -1073,25 +1188,30 @@ describe('composer batch', () => {
     await vi.waitFor(() => {
       expect(bus.isQuiescent(UID, cid)).toBe(true);
       expect(bus._cidStateForTest(UID, cid)?.backgroundWrites.size ?? 0).toBe(0);
-    }, { timeout: 5000 });
+    }, { timeout: process.platform === 'win32' ? 30_000 : 5000 });
   });
 
   it('publishes all 20 selections once, including on lost acknowledgement and concurrent replay', async () => {
     const request = await setup(20);
-    const { send, group, recall, cid } = await dispatch(request);
+    const { send, group, pinned, cid } = await dispatch(request);
     group._setSubmitPersistenceHooksForTest({ afterMessageAppend: async () => { throw new Error('receipt lost'); } });
     try {
       const results = await Promise.all([send(), send()]);
       expect(results).toMatchObject([{ ok: true }, { ok: true }]);
       const receipt = await adapter.readPersonalBotThreadSubmission(UID, request.requestId);
       expect(receipt?.claim?.state).toBe('accepted');
-      const rows = await recall.listContextProjections(UID, { conversationId: cid });
-      expect(rows.filter(r => r.purpose === 'user_pinned')).toMatchObject([{
-        status: 'confirmed', taskRunId: receipt!.claim!.runId, assetIds: request.composerReferences.map(r => r.source),
-      }]);
-      await recall.revokeUserPinnedProjection(UID, rows.find(r => r.purpose === 'user_pinned')!.id);
+      const listed = await pinned.listConversationPinnedAssets(UID, cid);
+      expect(listed).toHaveLength(20);
+      const pinId = listed[0].projectionId;
+      const pinRecord = await pinned.readPinnedContext(UID, pinId);
+      expect(pinRecord).toMatchObject({
+        status: 'confirmed',
+        taskRunId: receipt!.claim!.runId,
+      });
+      expect(pinRecord?.items.map(i => i.assetId)).toEqual(request.composerReferences.map(r => r.source));
+      await pinned.revokePinnedContext(UID, pinId);
       expect(await send()).toMatchObject({ ok: true });
-      expect(await recall.listUserPinnedAssets(UID, cid)).toEqual([]);
+      expect(await pinned.listConversationPinnedAssets(UID, cid)).toEqual([]);
     } finally { group._setSubmitPersistenceHooksForTest(null); }
   });
 });

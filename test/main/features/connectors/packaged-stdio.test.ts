@@ -24,8 +24,19 @@ const require_ = createRequire(import.meta.url);
 const entries = CONNECTOR_CATALOG.filter(entry => entry.transport_template?.kind === 'stdio'
   && entry.transport_template.command === '${COGSEED_NODE}');
 let temp: string;
+const originalExecPath = process.execPath;
+
+function electronExecutablePath(): string {
+  const dist = path.join(path.dirname(require_.resolve('electron/package.json')), 'dist');
+  if (process.platform === 'win32') return path.join(dist, 'electron.exe');
+  if (process.platform === 'darwin') return path.join(dist, 'Electron.app', 'Contents', 'MacOS', 'Electron');
+  return path.join(dist, 'electron');
+}
 
 beforeAll(async () => {
+  // The packaged child uses Electron-as-Node so its ASAR module loader can resolve
+  // dependencies that remain packed in app.asar. Vitest itself runs under node.exe.
+  process.execPath = electronExecutablePath();
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-packaged-'));
   const source = path.join(temp, 'source');
   const seen = new Set<string>();
@@ -47,9 +58,15 @@ beforeAll(async () => {
   fs.cpSync(path.resolve('bin'), path.join(source, 'bin'), { recursive: true });
   layout.root = path.join(temp, 'app.asar');
   await require_('@electron/asar').createPackageWithOptions(source, layout.root, { unpackDir: 'bin' });
-}, 60_000);
+// Building the dependency closure and ASAR is synchronous on Windows and can
+// exceed one minute under a loaded release-gate runner. Keep the same fixture
+// work and allow a bounded platform-specific setup window.
+}, process.platform === 'win32' ? 180_000 : 60_000);
 
-afterAll(() => { if (temp) fs.rmSync(temp, { recursive: true, force: true }); });
+afterAll(() => {
+  process.execPath = originalExecPath;
+  if (temp) fs.rmSync(temp, { recursive: true, force: true });
+});
 
 it.each(entries.map(entry => [entry.id, entry] as const))('%s starts outside the source tree with ASAR-only dependencies', async (_id, entry) => {
   const transport = applyTemplate(entry, { access_token: 'fixture-not-a-real-token' });

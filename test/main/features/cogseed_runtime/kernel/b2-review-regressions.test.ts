@@ -31,7 +31,6 @@ vi.mock('../../../../../src/main/features/cogseed_backend/runtime-tool-policy', 
  isA2AReceptionRequest: async () => false,
 }));
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/metrics-store', () => ({ appendRuntimeRoundMetric: async () => {}, appendRuntimeToolMetric: async () => {} }));
-vi.mock('../../../../../src/main/features/kstar/step-comparison', () => ({ appendStepComparison: async () => {} }));
 vi.mock('../../../../../src/main/features/meeting_kb_precipitate', () => ({ precipitatePublishedOutputs: async (_uid: string, _cid: string, files: string[]) => files.map(absPath => ({ absPath, added: ['fixture-copy'], skipped: [], failed: [] })) }));
 let root: string;
 let req: RuntimeKernelRequest;
@@ -90,7 +89,7 @@ async function script(name: string, input: Record<string, unknown>, revoke = fal
 it.each(['publish_outputs', 'office_read', 'office_create', 'office_edit', 'office_render', 'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_screenshot', 'ontology_task_query', 'ontology_graph_read', 'search_ability_assets', 'ontology_projection_apply', 'search_mate_kb', 'read_mate_kb', 'messaging_list_targets', 'messaging_send', 'p3394_send', 'cogseed_delegate', 'cogseed_join', 'cogseed_tasks', 'cogseed_cancel', 'cogseed_retry_step', 'cogseed_skip_step', 'cogseed_resume_workflow', 'cogseed_workflow'])('keeps an accepted %s receipt in the next actual payload without repeating the effect', async name => {
  owner.workflow = true;
  const reads = name === 'search_ability_assets'
-  ? vi.spyOn(await import('../../../../../src/main/features/recall/agent-read-accounting'), 'recordAssetAgentReads') : undefined;
+  ? vi.spyOn(await import('../../../../../src/main/features/cognition/agent-read-accounting'), 'recordAssetAgentReads') : undefined;
  const input = name === 'search_ability_assets' ? await seedAbilityRead() : name === 'publish_outputs' ? { paths: [] } : name.startsWith('office_') ? { path: path.join(root, 'out.docx') } : name === 'ontology_projection_apply' ? { record_path: path.join(root, 'meeting.json') } : name === 'browser_open' ? { url: 'https://example.com/' } : name === 'read_mate_kb' ? { source_id: 'fixture-source' } : name === 'ontology_task_query' ? { query: 'fixture' } : {};
  const content = name === 'ontology_task_query' ? await seedOntologyTaskQueryReceipt(input) : `ACCEPTED_${name}`;
  const result = await script(name, input, false, content);

@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 
 const rendererRoot = path.resolve(__dirname, '../../src/renderer');
 const rendererNextRoot = path.resolve(__dirname, '../../src/renderer-next/src');
-const cognitionRoot = path.join(rendererRoot, 'modules/cognition-assets');
 
 function files(dir: string, exts = ['.js']): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
@@ -37,14 +36,25 @@ describe('cognition renderer channels', () => {
     expect(hits).toEqual([]);
   });
 
-  it('does not reference the removed asset library controller', () => {
-    const hits = files(cognitionRoot).filter(file => fs.readFileSync(file, 'utf8').includes('NS.library'));
-    expect(hits.map(file => path.relative(cognitionRoot, file))).toEqual([]);
-  });
-
-  it('uses the canonical cognition read channels for versions and usage', () => {
-    const core = fs.readFileSync(path.join(cognitionRoot, 'core.js'), 'utf8');
-    expect(core).toContain('cognition.assets.versions.list');
-    expect(core).toContain('cognition.assets.usage.list');
+  it('keeps the retired vanilla-JS cognition/recall frontend files physically deleted', () => {
+    const retiredPaths = [
+      'cognition-assets.css',
+      'recall-local.css',
+      'modules/cognition-activity.css',
+      'modules/cognition-assets',
+      'modules/cognition',
+      'modules/personal-ontology.js',
+      'modules/recall-projection-card.js',
+      'modules/cognition-ontology.js',
+      'modules/cognition-ontology.css',
+      'modules/cognition-ontology-document.js',
+      'modules/cognition-ontology-document.css',
+      'modules/cognition-ontology-editor.js',
+      'modules/cognition-ontology-graph.js',
+      'modules/cognition-ontology-graph.css',
+      'modules/cognition-ontology-selection.js',
+    ];
+    const remaining = retiredPaths.filter(rel => fs.existsSync(path.join(rendererRoot, rel)));
+    expect(remaining).toEqual([]);
   });
 });
