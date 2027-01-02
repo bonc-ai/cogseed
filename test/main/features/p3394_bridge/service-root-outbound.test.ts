@@ -107,7 +107,9 @@ function body(result: any) { return JSON.parse(result.content); }
 it('discovers only exact existing imported refs without exposing route tokens, receiver paths or grants for another BOT', async () => {
   const discovery = tools().find(t => t.name === 'p3394_services')!;
   fs.writeFileSync(f.sdkFile, JSON.stringify({ role: 'assistant', turnId: 7, content: [{ type: 'tool_use', id: f.invocation.toolUseId, name: discovery.name, input: {} }] }) + '\n');
-  const result = await discovery.execute({}, { state: {}, invocation: { ...f.invocation, toolName: discovery.name } });
+  const toolResultInlineLedger = { initialTokens: 16000, remainingTokens: 16000 };
+  const result = await discovery.execute({}, { state: { toolResultInlineLedger }, invocation: { ...f.invocation, toolName: discovery.name } });
+  expect(toolResultInlineLedger.remainingTokens).toBe(16000); // The runner charges once after the tool returns.
   expect(result.isError).not.toBe(true); expect(body(result).services.map((r: any) => ({ pinId: r.pinId, grantId: r.grantId, scopeDigest: r.scopeDigest }))).toEqual(f.refs);
   for (const service of body(result).services) {
     expect(service).toMatchObject({ botId: 'remote-bot', accountId: 'cs_peer', applicationId: 'cogseed' });
@@ -117,8 +119,10 @@ it('discovers only exact existing imported refs without exposing route tokens, r
 });
 it('sends from the real root/native/SDK invocation, retains original grant and returns evidence for root review', async () => {
   const acknowledge = vi.fn();
+  const toolResultInlineLedger = { initialTokens: 16000, remainingTokens: 16000 };
   const result = await tools().find(t => t.name === 'p3394_service_send')!.execute({ ...f.refs[0], message: 'Summarize the approved scope', goal: 'summary' },
-    { state: {}, invocation: f.invocation, onDispatched: acknowledge });
+    { state: { toolResultInlineLedger }, invocation: f.invocation, onDispatched: acknowledge });
+  expect(toolResultInlineLedger.remainingTokens).toBe(16000); // The runner charges once after the tool returns.
   expect(result.isError).not.toBe(true); expect(acknowledge).toHaveBeenCalledTimes(1);
   expect(body(result)).toMatchObject({ status: 'evidence', remoteStatus: 'completed', rootMustReview: true, text: 'peer evidence' });
   const call = state.sends[0], binding = call.options.serviceDelivery.serviceBinding;
@@ -296,4 +300,64 @@ it.each(['shape', 'foreign-scope'])('quarantines an invalid retained %s terminal
   const answer = await send(); expect(answer.isError).toBe(true); expect(body(answer).status).toBe('unknown');
   expect(answer.content).not.toContain('untrusted retained text'); expect(state.sends).toHaveLength(1);
   expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+});
+
+// Exercise both service tools through the real SDK and durable completion callbacks.
+// Only the provider and the remote transport are scripted.
+it.each(['completed', 'failed', 'unknown'])('continues after discovery and one service request (%s)', async mode => {
+  state.mode = mode;
+  vi.stubGlobal('fetch', () => { throw new Error('unexpected network request'); });
+  try {
+    vi.spyOn(await import('../../../../src/main/features/auth'), 'pickChatEntryGroupForUser').mockResolvedValue([
+      { entryId: 'fixture', profileId: 'fixture', provider: 'openai', model: 'gpt-4o', apiKey: 'synthetic-not-a-key' },
+    ]);
+    const { cid, runId, sourceMessageId, actorId, rootTaskId, observedTaskId, turnId } = f.host;
+    const { sessionId } = f.invocation;
+    // Replace the direct-call fixture with a fresh transcript written by the runner.
+    fs.writeFileSync(f.sdkFile, '');
+    const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+    const file = conversationLayout(uid, cid).messageFile;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const message = 'Summarize via existing service';
+    fs.appendFileSync(file, JSON.stringify({
+      ts: new Date().toISOString(), id: sourceMessageId, from: 'user', to: [actorId], text: message, run_id: runId,
+    }) + '\n');
+    const { createRunCompletionPolicyCallbacks } = await import('../../../../src/main/features/group_chat/execution-receipts');
+    const completionPolicy = createRunCompletionPolicyCallbacks(uid, {
+      cid, runId, sourceMessageId, actorId, rootTaskId, observedTaskId, uiTurnId: turnId, sessionId,
+    });
+    const { buildRunner } = await import('../../../../src/main/model/core-agent/runner');
+    const built = await buildRunner({
+      userId: uid, sessionId, skillList: [], toolAllowlist: ['p3394_services', 'p3394_service_send'],
+      completionPolicy, extraTools: tools(),
+    });
+    const steps = [
+      { type: 'tool_use', id: 'discover', name: 'p3394_services', input: {} },
+      { type: 'tool_use', id: 'request', name: 'p3394_service_send', input: { ...f.refs[0], message } },
+      { type: 'text', text: 'finished' },
+    ];
+    let calls = 0;
+    vi.spyOn(built.runner.getProviders(), 'get').mockImplementation(() => ({
+      id: built.providerId, name: 'scripted', validateAuth: async () => true,
+      complete: async () => { throw new Error('stream only'); },
+      async *stream() {
+        const step = steps[calls++];
+        yield { type: 'message_end', model: built.modelId, usage: {},
+          stopReason: step.type === 'text' ? 'end_turn' : 'tool_use', content: [step] };
+      },
+    } as any));
+    const { createPostPolicyObserver } = await import('../../../../src/main/model/core-agent/client');
+    const observer = createPostPolicyObserver(sessionId, async () => {}, built.completionPolicy);
+    for await (const event of observer.events(built.runner.runStream({ message }))) {
+      expect(event.type).not.toBe('error');
+    }
+    expect(calls).toBe(3);
+    expect(state.sends).toHaveLength(1);
+    const run = await f.runs.readRun(uid, cid, runId);
+    const statuses = run!.execution_ledger!.parentResults.map(r => JSON.parse(r.result.content).status);
+    expect(statuses).toEqual(['available', mode === 'completed' ? 'evidence' : mode === 'failed' ? 'remote_failed' : 'unknown']);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });

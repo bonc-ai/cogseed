@@ -10,8 +10,7 @@ import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
 import { userLocalRoot } from '../../paths';
 import { fileEditLock } from '../../util/locks';
 import { createReadInputProof } from '../../util/read-input-proof';
-import { DEFAULT_INLINE_RESULT_TOKENS, wrapToolWithCap } from '../../util/tool-result-cap';
-import { captureSessionAccountGuard, toolResultsDirForSession, verifyStoredToolInvocation } from '../../model/core-agent/session-store';
+import { captureSessionAccountGuard, verifyStoredToolInvocation } from '../../model/core-agent/session-store';
 import { capturePersonalBotRootCognition } from '../personal_bot_collaboration';
 import { buildGmemberSessionId } from '../group_chat/state';
 import { readCogSeedTask, readCogSeedTaskByRequestIdStrict } from '../cogseed_backend/task-store';
@@ -226,6 +225,7 @@ export function buildPersonalBotServiceTools(host: Readonly<PersonalBotServiceHo
       }
     },
   };
-  return [discover, send].map(tool => wrapToolWithCap(tool, { maxInlineTokens: DEFAULT_INLINE_RESULT_TOKENS,
-    toolResultsDir: toolResultsDirForSession(owner.uid, sessionId) }));
+  // The runner caps results after recording the pre-completion checkpoint.
+  // Charging here too would change the inline budget between admission and completion.
+  return [discover, send];
 }

@@ -220,7 +220,9 @@ it('actual local root bus mounts the service helper with real native task/source
   await (await import('../../../../src/main/features/chats')).updateConversation(uid, cid, { title: 'Root service seam', title_manually_set: true });
   const sent = await (await import('../../../../src/main/features/group_chat')).send({ userId: uid, cid, text: '你好', submit_request_id: 'root-service-seam' });
   const bus = await import('../../../../src/main/features/group_chat/bus');
-  await vi.waitFor(() => expect(bus.isQuiescent(uid, cid)).toBe(true));
+  // The first real bus turn loads modules lazily alongside other CI workers.
+  // Wait for settlement before asserting the host bindings and task ownership.
+  await vi.waitFor(() => expect(bus.isQuiescent(uid, cid)).toBe(true), { timeout: 5_000 });
   expect(sent.ok).toBe(true); expect(fixture.rootCalls).toHaveLength(1);
   expect(fixture.serviceHosts, JSON.stringify(fixture.logs)).toHaveLength(1);
   const host = fixture.serviceHosts[0], input = fixture.rootCalls[0];
